@@ -54,7 +54,6 @@ jobs:
           - name: quintet-lemmascript
             repo: midspiral/quintet-lemmascript
             branch: main
-            private: false
             source: src/allocator.ts
             spec: specs/quintet.qnt
             main: quintet
@@ -65,7 +64,6 @@ jobs:
           - name: folio-lemmascript
             repo: midspiral/folio-lemmascript
             branch: main
-            private: true
             source: src/core.ts
             spec: specs/folio.qnt
             main: ''
@@ -88,7 +86,7 @@ jobs:
         with:
           repository: ${{ matrix.repo }}
           ref: ${{ matrix.branch }}
-          token: ${{ matrix.private && secrets.LEMMASCRIPT_QUINT_TOKEN || github.token }}
+          token: ${{ secrets.LEMMASCRIPT_QUINT_TOKEN }}
           path: ${{ matrix.name }}
 
       - uses: actions/setup-node@v6
