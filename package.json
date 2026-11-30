@@ -1,0 +1,57 @@
+{
+  "name": "lemmascript-quint",
+  "version": "0.1.0",
+  "description": "Quint contract emission, contract-adequacy mutation testing, and lossless quint-connect MBT for LemmaScript",
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "bin": {
+    "lemmascript-quint": "./dist/cli.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./cli": {
+      "types": "./dist/cli.d.ts",
+      "default": "./dist/cli.js"
+    },
+    "./connect": {
+      "types": "./dist/connect.d.ts",
+      "default": "./dist/connect.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "npm run build && tsx --test test/*.test.ts",
+    "prepublishOnly": "npm run build"
+  },
+  "peerDependencies": {
+    "lemmascript": ">=0.6.17"
+  },
+  "peerDependenciesMeta": {
+    "lemmascript": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@types/node": "^25.5.0",
+    "tsx": "^4.22.4",
+    "typescript": "^5.7.0"
+  },
+  "license": "MIT",
+  "keywords": [
+    "lemmascript",
+    "quint",
+    "formal-verification",
+    "model-checking",
+    "model-based-testing",
+    "contracts"
+  ]
+}

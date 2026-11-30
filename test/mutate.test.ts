@@ -1,0 +1,68 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { existsSync } from "node:fs";
+import path from "node:path";
+import { mutateContracts } from "../src/mutate.js";
+
+function hasQuint(): boolean {
+  try {
+    execFileSync("quint", ["--version"], { stdio: "ignore" });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+test("mutateContracts kills missing completeness clause in Quintet findContiguous", (t) => {
+  const sourcePath = path.resolve("../quintet-lemmascript/src/allocator.ts");
+  const specPath = path.resolve("../quintet-lemmascript/specs/quintet.qnt");
+  if (!hasQuint() || !existsSync(sourcePath) || !existsSync(specPath)) {
+    t.skip("quint CLI or quintet-lemmascript sibling checkout unavailable");
+    return;
+  }
+
+  const report = mutateContracts({
+    sourcePath,
+    specPath,
+    main: "quintet",
+    invariant: "SafetyInv",
+    functions: ["findContiguous"],
+    maxSamples: 100,
+    maxSteps: 25,
+    seed: "0x42",
+  });
+
+  assert.equal(report.baselineOk, true, report.baselineError);
+  assert.ok(report.summary.total >= 4);
+  assert.ok(report.summary.killed >= 1, `expected at least 1 killed clause, got ${JSON.stringify(report.results)}`);
+  // Specifically, dropping completeness must be killed by NoWastedCapacityInv
+  const completeness = report.results.find(r => r.clausePreview.includes("k > 0") && r.clausePreview.includes("(-1)"));
+  assert.ok(completeness, "expected completeness clause in report");
+  assert.equal(completeness.status, "killed");
+});
+
+test("mutateContracts kills missing deletion clause in Folio mergeCell", (t) => {
+  const sourcePath = path.resolve("../folio-lemmascript/src/core.ts");
+  const specPath = path.resolve("../folio-lemmascript/specs/folio.qnt");
+  if (!hasQuint() || !existsSync(sourcePath) || !existsSync(specPath)) {
+    t.skip("quint CLI or folio-lemmascript sibling checkout unavailable");
+    return;
+  }
+
+  const report = mutateContracts({
+    sourcePath,
+    specPath,
+    invariant: "Safety",
+    functions: ["mergeCell"],
+    maxSamples: 80,
+    maxSteps: 20,
+    seed: "0xf0110",
+  });
+
+  assert.equal(report.baselineOk, true, report.baselineError);
+  const delClause = report.results.find(r => r.clausePreview.includes("res.deleted"));
+  assert.ok(delClause, "expected res.deleted clause in report");
+  assert.equal(delClause.status, "killed");
+  assert.ok(delClause.counterexampleSteps && delClause.counterexampleSteps > 0);
+});

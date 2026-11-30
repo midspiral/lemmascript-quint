@@ -1,0 +1,309 @@
+/**
+ * Clause-by-clause contract-adequacy / mutation testing runner.
+ *
+ * Generalizes the manual weakened-contract experiment from Quintet and Folio:
+ *   1. Loads the Typed IR once via `lsc info --typed --bodies`.
+ *   2. Verifies the baseline contracts pass `quint typecheck` + `quint run`.
+ *   3. For each `//@ ensures` clause on each selected function, removes that
+ *      single clause from the Typed IR, regenerates `.contracts.qnt` into an
+ *      isolated temporary copy of the project's spec/contract paths, and runs
+ *      Quint against the target invariant.
+ *   4. Classifies every clause as:
+ *        - `killed`:          Quint found a counterexample violating the invariant.
+ *        - `survived`:        Quint explored all samples with no violation
+ *                             (redundant, unreachable, or masked by the model's domain).
+ *        - `emit-error`:      Removing the clause broke strict Quint emission
+ *                             (e.g. removed a definitional helper needed downstream).
+ *        - `typecheck-error`: Mutated module failed `quint typecheck`.
+ */
+
+import { spawnSync } from "node:child_process";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { emitQuintFile, QuintEmitError } from "./emit.js";
+import { loadTypedInfo, type TypedInfoOutput } from "./typed-info.js";
+
+export type MutationStatus = "killed" | "survived" | "emit-error" | "typecheck-error";
+
+export interface ClauseMutationResult {
+  fn: string;
+  clauseIndex: number;
+  /** Emitted Quint expression of the removed ensures clause (for clear reporting). */
+  clausePreview: string;
+  status: MutationStatus;
+  durationMs: number;
+  counterexampleSteps?: number;
+  detail?: string;
+}
+
+export interface MutationReport {
+  sourceFile: string;
+  specFile: string;
+  main?: string;
+  invariant: string;
+  baselineOk: boolean;
+  baselineError?: string;
+  summary: {
+    total: number;
+    killed: number;
+    survived: number;
+    emitError: number;
+    typecheckError: number;
+  };
+  results: ClauseMutationResult[];
+}
+
+export interface MutateContractsOptions {
+  /** Path to the verified TypeScript source file (e.g. `src/core.ts`). */
+  sourcePath: string;
+  /** Path to the Quint protocol spec (e.g. `specs/folio.qnt`). */
+  specPath: string;
+  /** Quint invariant name to challenge (e.g. `Safety` or `SafetyInv`). */
+  invariant: string;
+  /** Optional `--main` module in `specPath`. */
+  main?: string;
+  /** Optional path where the generated `.contracts.qnt` lives (default: `<dir>/<base>.contracts.qnt`). */
+  contractsPath?: string;
+  /** Optional list of function names to mutate (default: all functions with `ensures`). */
+  functions?: string[];
+  /** Number of Quint simulation samples per mutation (default: 200). */
+  maxSamples?: number;
+  /** Maximum steps per Quint simulation trace (default: 30). */
+  maxSteps?: number;
+  /** Deterministic Quint seed (default: `"0x42"`). */
+  seed?: string;
+  /** Quint simulator backend (default: `"typescript"`). */
+  backend?: "typescript" | "rust";
+  /** Optional explicit path to LemmaScript's `lsc`. */
+  lscPath?: string;
+  /** Working directory for resolving relative paths. */
+  cwd?: string;
+}
+
+function commonAncestorDir(paths: string[]): string {
+  const parts = paths.map(p => path.resolve(p).split(path.sep));
+  const minLen = Math.min(...parts.map(a => a.length));
+  let common: string[] = [];
+  for (let i = 0; i < minLen; i++) {
+    const seg = parts[0][i];
+    if (parts.every(a => a[i] === seg)) common.push(seg);
+    else break;
+  }
+  const joined = common.join(path.sep);
+  return joined || path.sep;
+}
+
+function runQuintOnSandbox(
+  sandboxSpec: string,
+  sandboxContracts: string,
+  opts: { main?: string; invariant: string; maxSamples: number; maxSteps: number; seed: string; backend: string },
+  traceOut: string,
+): { kind: "ok" | "violation" | "typecheck-error" | "error"; output: string; steps?: number } {
+  const tc = spawnSync("quint", ["typecheck", sandboxSpec], { encoding: "utf8" });
+  if (tc.status !== 0) {
+    return { kind: "typecheck-error", output: ((tc.stdout || "") + (tc.stderr || "")).trim() };
+  }
+  // Ensure contracts file itself also typechecks cleanly
+  const tcContracts = spawnSync("quint", ["typecheck", sandboxContracts], { encoding: "utf8" });
+  if (tcContracts.status !== 0) {
+    return { kind: "typecheck-error", output: ((tcContracts.stdout || "") + (tcContracts.stderr || "")).trim() };
+  }
+
+  const args = [
+    "run",
+    sandboxSpec,
+    "--backend", opts.backend,
+    "--invariant", opts.invariant,
+    "--max-samples", String(opts.maxSamples),
+    "--max-steps", String(opts.maxSteps),
+    "--seed", opts.seed,
+    "--out-itf", traceOut,
+    "--verbosity", "1",
+  ];
+  if (opts.main) args.push("--main", opts.main);
+
+  const run = spawnSync("quint", args, { encoding: "utf8" });
+  const output = ((run.stdout || "") + (run.stderr || "")).trim();
+  if (run.status === 0) {
+    return { kind: "ok", output };
+  }
+  if (/(invariant.*violat|Invariant violated|Found an issue)/i.test(output)) {
+    let steps: number | undefined;
+    if (existsSync(traceOut)) {
+      try {
+        const itf = JSON.parse(readFileSync(traceOut, "utf8")) as { states?: unknown[] };
+        steps = itf.states?.length;
+      } catch {
+        // ignore trace parse error
+      }
+    }
+    return { kind: "violation", output, steps };
+  }
+  return { kind: "error", output };
+}
+
+/** Extract emitted `ensures` clause lines for a function from baseline Quint text. */
+function extractClausePreviews(baselineQuint: string, fnName: string): string[] {
+  const re = new RegExp(`pure def ${fnName}_ensures\\([^)]*\\): bool =\\n([\\s\\S]*?)\\n\\n`);
+  const m = baselineQuint.match(re);
+  if (!m) return [];
+  return m[1]
+    .split(" and\n")
+    .map(line => line.trim())
+    .filter(Boolean);
+}
+
+export function mutateContracts(options: MutateContractsOptions): MutationReport {
+  const cwd = options.cwd ?? process.cwd();
+  const absSource = path.resolve(cwd, options.sourcePath);
+  const absSpec = path.resolve(cwd, options.specPath);
+  const sourceBase = path.basename(absSource, ".ts");
+  const absContracts = options.contractsPath
+    ? path.resolve(cwd, options.contractsPath)
+    : path.join(path.dirname(absSource), `${sourceBase}.contracts.qnt`);
+
+  const maxSamples = options.maxSamples ?? 200;
+  const maxSteps = options.maxSteps ?? 30;
+  const seed = options.seed ?? "0x42";
+  const backend = options.backend ?? "typescript";
+
+  const typed = loadTypedInfo(absSource, { lscPath: options.lscPath, bodies: true, cwd });
+  const baselineQnt = emitQuintFile(typed, path.basename(absSource));
+
+  // Build an isolated temp workspace preserving the relative path between spec and contracts.
+  const ancestor = commonAncestorDir([path.dirname(absSpec), path.dirname(absContracts)]);
+  const relSpec = path.relative(ancestor, absSpec);
+  const relContracts = path.relative(ancestor, absContracts);
+
+  const sandbox = mkdtempSync(path.join(tmpdir(), "ls-quint-mutate-"));
+  try {
+    const sandboxSpec = path.join(sandbox, relSpec);
+    const sandboxContracts = path.join(sandbox, relContracts);
+    mkdirSync(path.dirname(sandboxSpec), { recursive: true });
+    mkdirSync(path.dirname(sandboxContracts), { recursive: true });
+    // Copy the directory containing specPath in case the spec imports sibling `.qnt` files.
+    cpSync(path.dirname(absSpec), path.dirname(sandboxSpec), { recursive: true });
+
+    // 1. Baseline check
+    writeFileSync(sandboxContracts, baselineQnt);
+    const baselineTrace = path.join(sandbox, "baseline.itf.json");
+    const baselineRun = runQuintOnSandbox(
+      sandboxSpec,
+      sandboxContracts,
+      { main: options.main, invariant: options.invariant, maxSamples, maxSteps, seed, backend },
+      baselineTrace,
+    );
+    if (baselineRun.kind !== "ok") {
+      return {
+        sourceFile: absSource,
+        specFile: absSpec,
+        main: options.main,
+        invariant: options.invariant,
+        baselineOk: false,
+        baselineError: baselineRun.output,
+        summary: { total: 0, killed: 0, survived: 0, emitError: 0, typecheckError: 0 },
+        results: [],
+      };
+    }
+
+    // 2. Clause-by-clause mutations
+    const fnFilter = options.functions ? new Set(options.functions) : null;
+    const results: ClauseMutationResult[] = [];
+
+    for (let fIdx = 0; fIdx < typed.functions.length; fIdx++) {
+      const fn = typed.functions[fIdx];
+      if (fn.ensures.length === 0) continue;
+      if (fnFilter && !fnFilter.has(fn.name)) continue;
+
+      const previews = extractClausePreviews(baselineQnt, fn.name);
+
+      for (let cIdx = 0; cIdx < fn.ensures.length; cIdx++) {
+        const t0 = Date.now();
+        const preview = previews[cIdx] ?? `ensures[${cIdx}]`;
+
+        const mutated: TypedInfoOutput = {
+          ...typed,
+          functions: typed.functions.map((f, i) =>
+            i === fIdx ? { ...f, ensures: f.ensures.filter((_, j) => j !== cIdx) } : f,
+          ),
+        };
+
+        let mutatedQnt: string;
+        try {
+          mutatedQnt = emitQuintFile(mutated, path.basename(absSource));
+        } catch (err) {
+          results.push({
+            fn: fn.name,
+            clauseIndex: cIdx,
+            clausePreview: preview,
+            status: "emit-error",
+            durationMs: Date.now() - t0,
+            detail: err instanceof QuintEmitError ? err.message : String(err),
+          });
+          continue;
+        }
+
+        writeFileSync(sandboxContracts, mutatedQnt);
+        const traceOut = path.join(sandbox, `mut_${fn.name}_${cIdx}.itf.json`);
+        if (existsSync(traceOut)) rmSync(traceOut);
+
+        const run = runQuintOnSandbox(
+          sandboxSpec,
+          sandboxContracts,
+          { main: options.main, invariant: options.invariant, maxSamples, maxSteps, seed, backend },
+          traceOut,
+        );
+
+        const durationMs = Date.now() - t0;
+        if (run.kind === "violation") {
+          results.push({
+            fn: fn.name,
+            clauseIndex: cIdx,
+            clausePreview: preview,
+            status: "killed",
+            durationMs,
+            counterexampleSteps: run.steps,
+          });
+        } else if (run.kind === "ok") {
+          results.push({
+            fn: fn.name,
+            clauseIndex: cIdx,
+            clausePreview: preview,
+            status: "survived",
+            durationMs,
+          });
+        } else {
+          results.push({
+            fn: fn.name,
+            clauseIndex: cIdx,
+            clausePreview: preview,
+            status: "typecheck-error",
+            durationMs,
+            detail: run.output,
+          });
+        }
+      }
+    }
+
+    const summary = {
+      total: results.length,
+      killed: results.filter(r => r.status === "killed").length,
+      survived: results.filter(r => r.status === "survived").length,
+      emitError: results.filter(r => r.status === "emit-error").length,
+      typecheckError: results.filter(r => r.status === "typecheck-error").length,
+    };
+
+    return {
+      sourceFile: absSource,
+      specFile: absSpec,
+      main: options.main,
+      invariant: options.invariant,
+      baselineOk: true,
+      summary,
+      results,
+    };
+  } finally {
+    rmSync(sandbox, { recursive: true, force: true });
+  }
+}

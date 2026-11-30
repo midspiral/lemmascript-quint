@@ -1,0 +1,173 @@
+#!/usr/bin/env node
+/**
+ * lemmascript-quint CLI
+ *
+ * Subcommands:
+ *   lemmascript-quint emit <file.ts> [flags]
+ *   lemmascript-quint check <file.ts> [flags]
+ *   lemmascript-quint mutate <file.ts> --spec=<spec.qnt> --invariant=<Inv> [flags]
+ */
+
+import { execFileSync } from "node:child_process";
+import { existsSync, unlinkSync, writeFileSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { emitQuint, QuintEmitError } from "./emit.js";
+import { mutateContracts } from "./mutate.js";
+import { loadTypedInfo } from "./typed-info.js";
+
+function usage(): never {
+  console.error("Usage:");
+  console.error("  lemmascript-quint emit <file.ts> [--out=<path>] [--module=<name>] [--include=a,b] [--allow-omitted] [--no-bodies] [--manifest=<path>] [--lsc=<path>]");
+  console.error("  lemmascript-quint check <file.ts> [same flags as emit]   (emit + quint typecheck)");
+  console.error("  lemmascript-quint mutate <file.ts> --spec=<spec.qnt> --invariant=<Inv> [--main=<mod>] [--fn=a,b] [--max-samples=200] [--max-steps=30] [--seed=0x42] [--json] [--lsc=<path>]");
+  process.exit(1);
+}
+
+function getFlagValue(args: string[], prefix: string): string | undefined {
+  const idx = args.findIndex(a => a.startsWith(prefix));
+  if (idx < 0) return undefined;
+  const val = args[idx].slice(prefix.length);
+  args.splice(idx, 1);
+  return val;
+}
+
+function hasFlag(args: string[], name: string): boolean {
+  const idx = args.indexOf(name);
+  if (idx < 0) return false;
+  args.splice(idx, 1);
+  return true;
+}
+
+export function runCli(argv: string[]): void {
+  const args = [...argv];
+  const cmd = args.shift();
+  if (!cmd || cmd === "-h" || cmd === "--help") usage();
+
+  const lscPath = getFlagValue(args, "--lsc=");
+
+  if (cmd === "emit" || cmd === "check") {
+    const outOverride = getFlagValue(args, "--out=");
+    const moduleName = getFlagValue(args, "--module=");
+    const includeRaw = getFlagValue(args, "--include=");
+    const manifestPath = getFlagValue(args, "--manifest=");
+    const configPath = getFlagValue(args, "--config=");
+    const allowOmitted = hasFlag(args, "--allow-omitted");
+    const noBodies = hasFlag(args, "--no-bodies");
+
+    const stray = args.find(a => a.startsWith("-"));
+    if (stray) {
+      console.error(`Unknown flag: ${stray}`);
+      process.exit(1);
+    }
+    const filePath = args[0];
+    if (!filePath) usage();
+
+    const absPath = path.resolve(filePath);
+    const dir = path.dirname(absPath);
+    const base = path.basename(absPath, ".ts");
+    const qntPath = outOverride ? path.resolve(outOverride) : path.join(dir, `${base}.contracts.qnt`);
+
+    const typed = loadTypedInfo(absPath, { lscPath, bodies: !noBodies, configPath });
+    const include = includeRaw ? includeRaw.split(",").map(s => s.trim()).filter(Boolean) : undefined;
+    const res = emitQuint(typed, path.basename(absPath), {
+      moduleName,
+      strict: !allowOmitted,
+      include,
+    });
+
+    if (!allowOmitted && res.diagnostics.some(d => d.severity === "error")) {
+      if (existsSync(qntPath)) unlinkSync(qntPath);
+      console.error(new QuintEmitError(path.basename(absPath), res.diagnostics).message);
+      process.exit(1);
+    }
+
+    writeFileSync(qntPath, res.code);
+    console.log(`Generated: ${qntPath}`);
+
+    if (manifestPath) {
+      const manifest = {
+        source: absPath,
+        lemmascript: typed.lemmascript ?? null,
+        moduleName: res.moduleName,
+        emitted: res.emitted,
+        diagnostics: res.diagnostics,
+      };
+      writeFileSync(path.resolve(manifestPath), JSON.stringify(manifest, null, 2) + "\n");
+      console.log(`Manifest:  ${path.resolve(manifestPath)}`);
+    }
+
+    if (cmd === "check") {
+      console.log("Running quint typecheck...");
+      try {
+        execFileSync("quint", ["typecheck", qntPath], { stdio: "inherit" });
+      } catch {
+        if (existsSync(qntPath)) unlinkSync(qntPath);
+        process.exit(1);
+      }
+    }
+    return;
+  }
+
+  if (cmd === "mutate") {
+    const specPath = getFlagValue(args, "--spec=");
+    const invariant = getFlagValue(args, "--invariant=");
+    const main = getFlagValue(args, "--main=");
+    const contractsPath = getFlagValue(args, "--contracts=");
+    const fnRaw = getFlagValue(args, "--fn=");
+    const maxSamplesRaw = getFlagValue(args, "--max-samples=");
+    const maxStepsRaw = getFlagValue(args, "--max-steps=");
+    const seed = getFlagValue(args, "--seed=");
+    const jsonOut = hasFlag(args, "--json");
+
+    const stray = args.find(a => a.startsWith("-"));
+    if (stray) {
+      console.error(`Unknown flag: ${stray}`);
+      process.exit(1);
+    }
+    const filePath = args[0];
+    if (!filePath || !specPath || !invariant) usage();
+
+    const report = mutateContracts({
+      sourcePath: filePath,
+      specPath,
+      invariant,
+      main,
+      contractsPath,
+      functions: fnRaw ? fnRaw.split(",").map(s => s.trim()).filter(Boolean) : undefined,
+      maxSamples: maxSamplesRaw ? Number(maxSamplesRaw) : undefined,
+      maxSteps: maxStepsRaw ? Number(maxStepsRaw) : undefined,
+      seed,
+      lscPath,
+    });
+
+    if (jsonOut) {
+      console.log(JSON.stringify(report, null, 2));
+    } else {
+      if (!report.baselineOk) {
+        console.error(`Baseline check failed for ${specPath} (invariant=${invariant}):\n${report.baselineError}`);
+        process.exit(1);
+      }
+      console.log(`Contract mutation report (${path.basename(report.sourceFile)} vs ${path.basename(report.specFile)} / ${report.invariant}):`);
+      for (const r of report.results) {
+        const tag = r.status.padEnd(15);
+        const extra = r.counterexampleSteps ? ` (${r.counterexampleSteps}-state counterexample)` : "";
+        console.log(`  [${tag}] ${r.fn}[${r.clauseIndex}]  ${r.clausePreview}${extra}  (${r.durationMs}ms)`);
+      }
+      const s = report.summary;
+      console.log(
+        `Summary: ${s.total} clauses tested — ${s.killed} killed, ${s.survived} survived, ${s.emitError} emit-error, ${s.typecheckError} typecheck-error`,
+      );
+    }
+    if (!report.baselineOk) process.exit(1);
+    return;
+  }
+
+  console.error(`Unknown command: ${cmd}`);
+  usage();
+}
+
+const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (isMain) {
+  runCli(process.argv.slice(2));
+}

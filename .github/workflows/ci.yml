@@ -1,0 +1,135 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  # Switch to `main` (or an npm version) once feat/spec-record-spread and
+  # feat/typed-info-bodies have merged into LemmaScript/main.
+  LEMMASCRIPT_REF: quint
+  QUINT_VERSION: 0.32.0
+
+jobs:
+  unit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          cache: npm
+
+      - uses: actions/checkout@v6
+        with:
+          repository: midspiral/LemmaScript
+          ref: ${{ env.LEMMASCRIPT_REF }}
+          path: .tooling/LemmaScript
+
+      - run: npm ci && npm run build
+        working-directory: .tooling/LemmaScript
+
+      - run: npm ci
+      - run: npm install --global @informalsystems/quint@${{ env.QUINT_VERSION }}
+
+      - name: Typecheck, build, and run unit tests
+        env:
+          LEMMASCRIPT: ${{ github.workspace }}/.tooling/LemmaScript
+        run: npm run typecheck && npm test
+
+  case-studies:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: quintet-lemmascript
+            repo: midspiral/quintet-lemmascript
+            branch: main
+            private: false
+            source: src/allocator.ts
+            spec: specs/quintet.qnt
+            main: quintet
+            invariant: SafetyInv
+            mutateFn: findContiguous
+            seed: '0x42'
+            mbtCmd: npm run test:mbt
+          - name: folio-lemmascript
+            repo: midspiral/folio-lemmascript
+            branch: main
+            private: true
+            source: src/core.ts
+            spec: specs/folio.qnt
+            main: ''
+            invariant: Safety
+            mutateFn: mergeCell
+            seed: '0xf0110'
+            mbtCmd: npm run test:mbt
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          path: lemmascript-quint
+
+      - uses: actions/checkout@v6
+        with:
+          repository: midspiral/LemmaScript
+          ref: ${{ env.LEMMASCRIPT_REF }}
+          path: LemmaScript
+
+      - uses: actions/checkout@v6
+        with:
+          repository: ${{ matrix.repo }}
+          ref: ${{ matrix.branch }}
+          token: ${{ matrix.private && secrets.LEMMASCRIPT_QUINT_TOKEN || github.token }}
+          path: ${{ matrix.name }}
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+
+      - run: npm ci && npm run build
+        working-directory: LemmaScript
+
+      - run: npm ci && npm run build
+        working-directory: lemmascript-quint
+
+      - run: npm ci
+        working-directory: ${{ matrix.name }}
+
+      - run: npm install --global @informalsystems/quint@${{ env.QUINT_VERSION }}
+
+      - name: Emit and typecheck Quint contracts
+        working-directory: ${{ matrix.name }}
+        env:
+          LEMMASCRIPT: ${{ github.workspace }}/LemmaScript
+        run: node ../lemmascript-quint/dist/cli.js check ${{ matrix.source }}
+
+      - name: Run Quint protocol checks and MBT
+        working-directory: ${{ matrix.name }}
+        run: |
+          quint typecheck ${{ matrix.spec }}
+          ${{ matrix.mbtCmd }}
+
+      - name: Run contract mutation check
+        working-directory: ${{ matrix.name }}
+        env:
+          LEMMASCRIPT: ${{ github.workspace }}/LemmaScript
+        run: |
+          MAIN_FLAG=""
+          if [ -n "${{ matrix.main }}" ]; then MAIN_FLAG="--main=${{ matrix.main }}"; fi
+          node ../lemmascript-quint/dist/cli.js mutate ${{ matrix.source }} \
+            --spec=${{ matrix.spec }} \
+            $MAIN_FLAG \
+            --invariant=${{ matrix.invariant }} \
+            --fn=${{ matrix.mutateFn }} \
+            --max-samples=100 \
+            --max-steps=25 \
+            --seed=${{ matrix.seed }}
