@@ -71,6 +71,16 @@ jobs:
             mutateFn: mergeCell
             seed: '0xf0110'
             mbtCmd: npm run test:mbt
+          - name: baton-lemmascript
+            repo: midspiral/baton-lemmascript
+            branch: main
+            source: src/queue.ts
+            spec: specs/baton.qnt
+            main: baton
+            invariant: SafetyInv
+            mutateFn: pickNextReady,findByKey
+            seed: '0x42'
+            mbtCmd: npm run test:mbt
     steps:
       - uses: actions/checkout@v6
         with:
