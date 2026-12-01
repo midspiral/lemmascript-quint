@@ -22,14 +22,18 @@ import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, write
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { emitQuintFile, QuintEmitError } from "./emit.js";
-import { loadTypedInfo, type TypedInfoOutput } from "./typed-info.js";
+import { loadTypedInfo, type TExpr, type TypedInfoOutput } from "./typed-info.js";
 
 export type MutationStatus = "killed" | "survived" | "emit-error" | "typecheck-error";
 
 export interface ClauseMutationResult {
   fn: string;
   clauseIndex: number;
-  /** Emitted Quint expression of the removed ensures clause (for clear reporting). */
+  /** Present when mutating an individual conjunct inside a definitional `\result === (A && B && ...)` clause. */
+  subClauseIndex?: number;
+  /** Display label such as `fn[0]` or `fn[0.2]` for sub-conjunct mutations. */
+  clauseLabel?: string;
+  /** Emitted Quint expression of the removed ensures clause or conjunct (for clear reporting). */
   clausePreview: string;
   status: MutationStatus;
   durationMs: number;
@@ -154,6 +158,128 @@ function extractClausePreviews(baselineQuint: string, fnName: string): string[] 
     .filter(Boolean);
 }
 
+function isResultVar(e: TExpr): boolean {
+  return e.kind === "var" && (e as { name: string }).name === "\\result";
+}
+
+function flattenConjuncts(e: TExpr): TExpr[] {
+  if (e.kind === "binop" && (e as { op: string }).op === "&&") {
+    const b = e as Extract<TExpr, { kind: "binop" }>;
+    return [...flattenConjuncts(b.left), ...flattenConjuncts(b.right)];
+  }
+  return [e];
+}
+
+function rebuildConjunction(items: TExpr[]): TExpr {
+  return items.reduce((left, right): TExpr => ({
+    kind: "binop",
+    op: "&&",
+    left,
+    right,
+    ty: { kind: "bool" },
+  }));
+}
+
+function extractDefinitionalEquality(
+  clause: TExpr,
+): { resultOnLeft: boolean; op: string; rhs: TExpr; ty: TExpr["ty"] } | null {
+  if (clause.kind !== "binop") return null;
+  const b = clause as Extract<TExpr, { kind: "binop" }>;
+  if (b.op !== "===" && b.op !== "==" && b.op !== "<==>") return null;
+  if (isResultVar(b.left)) {
+    return { resultOnLeft: true, op: b.op, rhs: b.right, ty: b.ty };
+  }
+  if (isResultVar(b.right)) {
+    return { resultOnLeft: false, op: b.op, rhs: b.left, ty: b.ty };
+  }
+  return null;
+}
+
+function formatExprPreview(e: TExpr): string {
+  switch (e.kind) {
+    case "var":
+      return (e as Extract<TExpr, { kind: "var" }>).name;
+    case "num":
+      return String((e as Extract<TExpr, { kind: "num" }>).value);
+    case "bigint":
+      return String((e as Extract<TExpr, { kind: "bigint" }>).value);
+    case "str":
+      return JSON.stringify((e as Extract<TExpr, { kind: "str" }>).value);
+    case "bool":
+      return String((e as Extract<TExpr, { kind: "bool" }>).value);
+    case "field": {
+      const f = e as Extract<TExpr, { kind: "field" }>;
+      return `${formatExprPreview(f.obj)}.${f.field}`;
+    }
+    case "index": {
+      const ix = e as Extract<TExpr, { kind: "index" }>;
+      return `${formatExprPreview(ix.obj)}[${formatExprPreview(ix.idx)}]`;
+    }
+    case "unop": {
+      const u = e as Extract<TExpr, { kind: "unop" }>;
+      return `${u.op}${formatExprPreview(u.expr)}`;
+    }
+    case "binop": {
+      const b = e as Extract<TExpr, { kind: "binop" }>;
+      return `(${formatExprPreview(b.left)} ${b.op} ${formatExprPreview(b.right)})`;
+    }
+    case "call": {
+      const c = e as Extract<TExpr, { kind: "call" }>;
+      return `${formatExprPreview(c.fn)}(${c.args.map(formatExprPreview).join(", ")})`;
+    }
+    default:
+      return e.kind;
+  }
+}
+
+interface MutationCandidate {
+  clauseIndex: number;
+  subClauseIndex?: number;
+  clauseLabel: string;
+  clausePreview: string;
+  mutatedEnsures: TExpr[];
+}
+
+function buildFunctionMutations(fnName: string, ensures: TExpr[], previews: string[]): MutationCandidate[] {
+  const out: MutationCandidate[] = [];
+  for (let cIdx = 0; cIdx < ensures.length; cIdx++) {
+    const clause = ensures[cIdx];
+    const defEq = extractDefinitionalEquality(clause);
+    if (defEq) {
+      const conjuncts = flattenConjuncts(defEq.rhs);
+      if (conjuncts.length >= 2) {
+        for (let subIdx = 0; subIdx < conjuncts.length; subIdx++) {
+          const remaining = rebuildConjunction(conjuncts.filter((_, j) => j !== subIdx));
+          const resultVar: TExpr = { kind: "var", name: "\\result", ty: { kind: "bool" } };
+          const mutatedClause: TExpr = {
+            kind: "binop",
+            op: defEq.op,
+            left: defEq.resultOnLeft ? resultVar : remaining,
+            right: defEq.resultOnLeft ? remaining : resultVar,
+            ty: defEq.ty ?? { kind: "bool" },
+          };
+          out.push({
+            clauseIndex: cIdx,
+            subClauseIndex: subIdx,
+            clauseLabel: `${fnName}[${cIdx}.${subIdx}]`,
+            clausePreview: `drop conjunct ${formatExprPreview(conjuncts[subIdx])}`,
+            mutatedEnsures: ensures.map((e, j) => (j === cIdx ? mutatedClause : e)),
+          });
+        }
+        continue;
+      }
+    }
+
+    out.push({
+      clauseIndex: cIdx,
+      clauseLabel: `${fnName}[${cIdx}]`,
+      clausePreview: previews[cIdx] ?? `ensures[${cIdx}]`,
+      mutatedEnsures: ensures.filter((_, j) => j !== cIdx),
+    });
+  }
+  return out;
+}
+
 export function mutateContracts(options: MutateContractsOptions): MutationReport {
   const cwd = options.cwd ?? process.cwd();
   const absSource = path.resolve(cwd, options.sourcePath);
@@ -217,15 +343,15 @@ export function mutateContracts(options: MutateContractsOptions): MutationReport
       if (fnFilter && !fnFilter.has(fn.name)) continue;
 
       const previews = extractClausePreviews(baselineQnt, fn.name);
+      const candidates = buildFunctionMutations(fn.name, fn.ensures, previews);
 
-      for (let cIdx = 0; cIdx < fn.ensures.length; cIdx++) {
+      for (const cand of candidates) {
         const t0 = Date.now();
-        const preview = previews[cIdx] ?? `ensures[${cIdx}]`;
 
         const mutated: TypedInfoOutput = {
           ...typed,
           functions: typed.functions.map((f, i) =>
-            i === fIdx ? { ...f, ensures: f.ensures.filter((_, j) => j !== cIdx) } : f,
+            i === fIdx ? { ...f, ensures: cand.mutatedEnsures } : f,
           ),
         };
 
@@ -235,8 +361,10 @@ export function mutateContracts(options: MutateContractsOptions): MutationReport
         } catch (err) {
           results.push({
             fn: fn.name,
-            clauseIndex: cIdx,
-            clausePreview: preview,
+            clauseIndex: cand.clauseIndex,
+            subClauseIndex: cand.subClauseIndex,
+            clauseLabel: cand.clauseLabel,
+            clausePreview: cand.clausePreview,
             status: "emit-error",
             durationMs: Date.now() - t0,
             detail: err instanceof QuintEmitError ? err.message : String(err),
@@ -245,7 +373,8 @@ export function mutateContracts(options: MutateContractsOptions): MutationReport
         }
 
         writeFileSync(sandboxContracts, mutatedQnt);
-        const traceOut = path.join(sandbox, `mut_${fn.name}_${cIdx}.itf.json`);
+        const traceSuffix = cand.subClauseIndex !== undefined ? `${cand.clauseIndex}_${cand.subClauseIndex}` : `${cand.clauseIndex}`;
+        const traceOut = path.join(sandbox, `mut_${fn.name}_${traceSuffix}.itf.json`);
         if (existsSync(traceOut)) rmSync(traceOut);
 
         const run = runQuintOnSandbox(
@@ -259,8 +388,10 @@ export function mutateContracts(options: MutateContractsOptions): MutationReport
         if (run.kind === "violation") {
           results.push({
             fn: fn.name,
-            clauseIndex: cIdx,
-            clausePreview: preview,
+            clauseIndex: cand.clauseIndex,
+            subClauseIndex: cand.subClauseIndex,
+            clauseLabel: cand.clauseLabel,
+            clausePreview: cand.clausePreview,
             status: "killed",
             durationMs,
             counterexampleSteps: run.steps,
@@ -268,16 +399,20 @@ export function mutateContracts(options: MutateContractsOptions): MutationReport
         } else if (run.kind === "ok") {
           results.push({
             fn: fn.name,
-            clauseIndex: cIdx,
-            clausePreview: preview,
+            clauseIndex: cand.clauseIndex,
+            subClauseIndex: cand.subClauseIndex,
+            clauseLabel: cand.clauseLabel,
+            clausePreview: cand.clausePreview,
             status: "survived",
             durationMs,
           });
         } else {
           results.push({
             fn: fn.name,
-            clauseIndex: cIdx,
-            clausePreview: preview,
+            clauseIndex: cand.clauseIndex,
+            subClauseIndex: cand.subClauseIndex,
+            clauseLabel: cand.clauseLabel,
+            clausePreview: cand.clausePreview,
             status: "typecheck-error",
             durationMs,
             detail: run.output,

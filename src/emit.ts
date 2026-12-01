@@ -875,7 +875,7 @@ class QuintEmitter {
   private tryEmitRepeatList(fn: TypedFnInfo): string | null {
     const stmts = fn.body;
     if (!stmts || stmts.length !== 2) return null;
-    if (fn.returnTy.kind !== "array" || fn.params.length !== 1) return null;
+    if (fn.returnTy.kind !== "array" || fn.params.length === 0) return null;
     const nName = fn.params[0].name;
     if (fn.params[0].ty.kind !== "int" && fn.params[0].ty.kind !== "nat") return null;
     const [s0, s1] = stmts;
@@ -896,13 +896,18 @@ class QuintEmitter {
         rhs.kind === "call" &&
         (rhs.fn as TExpr).kind === "var" &&
         (rhs.fn as Extract<TExpr, { kind: "var" }>).name === fn.name &&
-        (rhs.args as TExpr[]).length === 1 &&
-        this.isSubNum((rhs.args as TExpr[])[0], nName, 1),
+        (rhs.args as TExpr[]).length === fn.params.length &&
+        this.isSubNum((rhs.args as TExpr[])[0], nName, 1) &&
+        this.matchesUnchangedParams(rhs.args as TExpr[], fn.params, 1),
     );
     if (!elem || this.mentionsVar(elem, nName) || this.mentionsVar(elem, fn.name)) return null;
+    const paramRenames: Record<string, string> = {};
+    for (const p of fn.params) paramRenames[p.name] = safeParamName(p.name);
     const nParam = safeParamName(nName);
     try {
-      return `range(0, ${nParam}).foldl([], (_acc, _i) => _acc.append(${this.emitExpr(elem)}))`;
+      return this.withRenames(paramRenames, () =>
+        `range(0, ${nParam}).foldl([], (_acc, _i) => _acc.append(${this.emitExpr(elem)}))`,
+      );
     } catch {
       return null;
     }

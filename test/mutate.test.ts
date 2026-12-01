@@ -66,3 +66,35 @@ test("mutateContracts kills missing deletion clause in Folio mergeCell", (t) => 
   assert.equal(delClause.status, "killed");
   assert.ok(delClause.counterexampleSteps && delClause.counterexampleSteps > 0);
 });
+
+test("mutateContracts splits definitional boolean conjunctions into sub-conjuncts (Baton canAcceptToken)", (t) => {
+  const sourcePath = path.resolve("../baton-lemmascript/src/queue.ts");
+  const specPath = path.resolve("../baton-lemmascript/specs/baton.qnt");
+  if (!hasQuint() || !existsSync(sourcePath) || !existsSync(specPath)) {
+    t.skip("quint CLI or baton-lemmascript sibling checkout unavailable");
+    return;
+  }
+
+  const report = mutateContracts({
+    sourcePath,
+    specPath,
+    main: "baton",
+    invariant: "SafetyInv",
+    functions: ["canAcceptToken"],
+    maxSamples: 150,
+    maxSteps: 25,
+    seed: "0x42",
+  });
+
+  assert.equal(report.baselineOk, true, report.baselineError);
+  assert.equal(report.summary.emitError, 0, `expected zero emit-errors on sub-conjunct mutation: ${JSON.stringify(report.results)}`);
+  assert.equal(report.results.length, 4, `expected 4 sub-conjuncts for canAcceptToken, got ${report.results.length}`);
+  assert.ok(
+    report.results.every(r => r.subClauseIndex !== undefined && r.clauseLabel?.startsWith("canAcceptToken[0.")),
+    "expected sub-conjunct indices and labels",
+  );
+  const deadlineConjunct = report.results.find(r => r.clausePreview.includes("leaseUntil"));
+  assert.ok(deadlineConjunct, `expected leaseUntil conjunct in report: ${JSON.stringify(report.results)}`);
+  assert.equal(deadlineConjunct.status, "killed");
+  assert.ok(deadlineConjunct.counterexampleSteps && deadlineConjunct.counterexampleSteps > 0);
+});

@@ -9,8 +9,8 @@ Satellite package connecting **LemmaScript** (unbounded Hoare-logic proofs on Ty
 
 1. **Strict Quint Contract Emitter (`emit` / `check`):**
    Compiles LemmaScript types, `//@ requires`, `//@ ensures`, definitional helpers, verified structural list folds, and bounded nondeterministic `<fn>_valid` oracles into `<file>.contracts.qnt`. Fails closed on unsupported constructs and removes stale artifacts on error.
-2. **Clause-by-Clause Contract Adequacy / Mutation Runner (`mutate`):**
-   Drops each `//@ ensures` clause one by one (at the Typed IR level, without touching your source files), regenerates `.contracts.qnt` into an isolated temp workspace, and runs Quint to report which clauses are *killed* by a system invariant vs. *survived* (redundant, unreachable, or masked by the model’s finite candidate domain).
+2. **Clause-by-Clause & Sub-Conjunct Contract Adequacy / Mutation Runner (`mutate`):**
+   Drops each `//@ ensures` clause one by one (and automatically splits definitional boolean conjunctions like `\result === (A && B && C)` into individual sub-conjunct mutations at the Typed IR level, without touching your source files), regenerates `.contracts.qnt` into an isolated temp workspace, and runs Quint to report which clauses are *killed* by a system invariant vs. *survived* (redundant, unreachable, or masked by the model’s finite candidate domain).
 3. **Lossless `quint-connect` MBT Harness (`lemmascript-quint/connect`):**
    Shared TypeScript runner for `quint run --mbt --out-itf=...` with exact `bigint` ITF decoding (no `Number` truncation), distinct `Set`/`Map`/`List` handling, canonical state comparison (`canonicalStringify`), and required action-coverage checks.
 

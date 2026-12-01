@@ -78,7 +78,7 @@ jobs:
             spec: specs/baton.qnt
             main: baton
             invariant: SafetyInv
-            mutateFn: pickNextReady,findByKey
+            mutateFn: pickNextReady,findByKey,canAcceptToken
             seed: '0x42'
             mbtCmd: npm run test:mbt
     steps:

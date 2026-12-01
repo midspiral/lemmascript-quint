@@ -151,8 +151,9 @@ export function runCli(argv: string[]): void {
       console.log(`Contract mutation report (${path.basename(report.sourceFile)} vs ${path.basename(report.specFile)} / ${report.invariant}):`);
       for (const r of report.results) {
         const tag = r.status.padEnd(15);
+        const label = r.clauseLabel ?? `${r.fn}[${r.clauseIndex}]`;
         const extra = r.counterexampleSteps ? ` (${r.counterexampleSteps}-state counterexample)` : "";
-        console.log(`  [${tag}] ${r.fn}[${r.clauseIndex}]  ${r.clausePreview}${extra}  (${r.durationMs}ms)`);
+        console.log(`  [${tag}] ${label}  ${r.clausePreview}${extra}  (${r.durationMs}ms)`);
       }
       const s = report.summary;
       console.log(

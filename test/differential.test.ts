@@ -1,0 +1,247 @@
+/**
+ * Differential translation tests: verify that every Quint construct lowered by
+ * `lemmascript-quint` (`emit.ts`) evaluates identically in Quint (`quint test`)
+ * and in JavaScript runtime execution across boundary inputs.
+ */
+
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { emitQuintFile, loadTypedInfo } from "../src/index.js";
+
+function hasQuint(): boolean {
+  try {
+    execFileSync("quint", ["--version"], { stdio: "ignore" });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+interface Item {
+  id: number;
+  tag: "open" | "closed";
+  score: number;
+}
+
+const FIXTURE_TS = `
+export type Tag = "open" | "closed";
+
+export interface Item {
+  id: number;
+  tag: Tag;
+  score: number;
+}
+
+export function arith(a: number, b: number): number {
+  //@ ensures \\result === (a * 3) - (b + 1)
+  return a * 3 - (b + 1);
+}
+
+export function boolLogic(a: boolean, b: boolean, c: boolean): boolean {
+  //@ ensures \\result === ((a ==> b) && (b <==> c) || !a)
+  return ((!a || b) && (b === c)) || !a;
+}
+
+export function bumpItem(it: Item, delta: number): Item {
+  //@ ensures \\result === (it.tag === "open" ? { ...it, score: it.score + delta } : it)
+  return it.tag === "open" ? { ...it, score: it.score + delta } : it;
+}
+
+export function countOpen(xs: Item[]): number {
+  //@ decreases xs.length
+  if (xs.length === 0) return 0;
+  const h = xs[0];
+  return (h.tag === "open" ? 1 : 0) + countOpen(xs.slice(1));
+}
+
+export function sumScores(xs: Item[]): number {
+  //@ decreases xs.length
+  if (xs.length === 0) return 0;
+  return xs[0].score + sumScores(xs.slice(1));
+}
+
+export function closeBelow(xs: Item[], cutoff: number): Item[] {
+  //@ decreases xs.length
+  if (xs.length === 0) return [];
+  const h = xs[0];
+  const rest = closeBelow(xs.slice(1), cutoff);
+  if (h.tag === "open" && h.score < cutoff) {
+    return [{ ...h, tag: "closed" }, ...rest];
+  }
+  return [h, ...rest];
+}
+
+export function repeatVal(n: number, v: number): number[] {
+  //@ requires n >= 0
+  //@ decreases n
+  if (n === 0) return [];
+  return [v, ...repeatVal(n - 1, v)];
+}
+
+export function paintSlice(xs: number[], start: number, k: number, val: number): number[] {
+  //@ requires start >= 0 && k >= 0
+  //@ decreases xs.length
+  if (xs.length === 0) return [];
+  if (start === 0) {
+    if (k === 0) return xs;
+    return [val, ...paintSlice(xs.slice(1), 0, k - 1, val)];
+  }
+  return [xs[0], ...paintSlice(xs.slice(1), start - 1, k, val)];
+}
+
+export function allPositive(xs: number[]): boolean {
+  //@ ensures \\result === forall(i, 0 <= i && i < xs.length ==> xs[i] > 0)
+  for (let i = 0; i < xs.length; i++) {
+    if (xs[i] <= 0) return false;
+  }
+  return true;
+}
+
+export function anyMatch(xs: number[], target: number): boolean {
+  //@ ensures \\result === exists(i, 0 <= i && i < xs.length && xs[i] === target)
+  for (let i = 0; i < xs.length; i++) {
+    if (xs[i] === target) return true;
+  }
+  return false;
+}
+`;
+
+// Matching JS reference implementations (exact mirror of FIXTURE_TS)
+const js = {
+  arith: (a: number, b: number) => a * 3 - (b + 1),
+  boolLogic: (a: boolean, b: boolean, c: boolean) => ((!a || b) && b === c) || !a,
+  bumpItem: (it: Item, delta: number): Item => (it.tag === "open" ? { ...it, score: it.score + delta } : it),
+  countOpen: (xs: Item[]): number => xs.reduce((acc, h) => acc + (h.tag === "open" ? 1 : 0), 0),
+  sumScores: (xs: Item[]): number => xs.reduce((acc, h) => acc + h.score, 0),
+  closeBelow: (xs: Item[], cutoff: number): Item[] =>
+    xs.map(h => (h.tag === "open" && h.score < cutoff ? { ...h, tag: "closed" } : h)),
+  repeatVal: (n: number, v: number): number[] => Array.from({ length: n }, () => v),
+  paintSlice: (xs: number[], start: number, k: number, val: number): number[] =>
+    xs.map((x, i) => (i >= start && i < start + k ? val : x)),
+  allPositive: (xs: number[]): boolean => xs.every(x => x > 0),
+  anyMatch: (xs: number[], target: number): boolean => xs.includes(target),
+};
+
+function toQuintVal(v: unknown): string {
+  if (typeof v === "boolean" || typeof v === "number") return String(v);
+  if (typeof v === "string") return JSON.stringify(v);
+  if (Array.isArray(v)) return `[${v.map(toQuintVal).join(", ")}]`;
+  if (v && typeof v === "object") {
+    const entries = Object.entries(v as Record<string, unknown>).map(([k, val]) => `${k}: ${toQuintVal(val)}`);
+    return `{ ${entries.join(", ")} }`;
+  }
+  throw new Error(`Unsupported value: ${String(v)}`);
+}
+
+test("differential translation: emitted Quint definitions match JS evaluation on all core constructs", (t) => {
+  if (!hasQuint()) {
+    t.skip("quint CLI not installed");
+    return;
+  }
+
+  const dir = mkdtempSync(path.join(tmpdir(), "lsq-diff-"));
+  try {
+    const tsPath = path.join(dir, "diff_fixture.ts");
+    const contractsPath = path.join(dir, "diff_fixture.contracts.qnt");
+    const harnessPath = path.join(dir, "diff_harness.qnt");
+    writeFileSync(tsPath, FIXTURE_TS);
+
+    const typed = loadTypedInfo(tsPath, { bodies: true });
+    const qntContracts = emitQuintFile(typed, "diff_fixture.ts");
+    writeFileSync(contractsPath, qntContracts);
+
+    const assertions: string[] = [];
+
+    // 1. Arithmetic over positive, zero, negative inputs
+    for (const [a, b] of [[0, 0], [5, 2], [-4, 7], [-3, -9]]) {
+      assertions.push(`arith(${a}, ${b}) == ${toQuintVal(js.arith(a, b))}`);
+    }
+
+    // 2. Boolean logic over full 2^3 truth table
+    for (const a of [false, true]) {
+      for (const b of [false, true]) {
+        for (const c of [false, true]) {
+          assertions.push(`boolLogic(${a}, ${b}, ${c}) == ${toQuintVal(js.boolLogic(a, b, c))}`);
+        }
+      }
+    }
+
+    // 3. Record spreads + conditional
+    const items: Item[] = [
+      { id: 1, tag: "open", score: 10 },
+      { id: 2, tag: "closed", score: 5 },
+      { id: 3, tag: "open", score: -2 },
+    ];
+    for (const it of items) {
+      for (const d of [-3, 0, 4]) {
+        assertions.push(`bumpItem(${toQuintVal(it)}, ${d}) == ${toQuintVal(js.bumpItem(it, d))}`);
+      }
+    }
+
+    // 4. Structural folds (countOpen, sumScores) + structural list-map (closeBelow)
+    const itemLists: Item[][] = [[], [items[0]], [items[1]], items];
+    for (const xs of itemLists) {
+      assertions.push(`countOpen(${toQuintVal(xs)}) == ${toQuintVal(js.countOpen(xs))}`);
+      assertions.push(`sumScores(${toQuintVal(xs)}) == ${toQuintVal(js.sumScores(xs))}`);
+      for (const cutoff of [-5, 5, 11]) {
+        assertions.push(`closeBelow(${toQuintVal(xs)}, ${cutoff}) == ${toQuintVal(js.closeBelow(xs, cutoff))}`);
+      }
+    }
+
+    // 5. Repeat list + slice update
+    for (const [n, v] of [[0, 7], [1, -2], [4, 9]]) {
+      assertions.push(`repeatVal(${n}, ${v}) == ${toQuintVal(js.repeatVal(n, v))}`);
+    }
+    const base = [1, 2, 3, 4];
+    for (const [xs, start, k, val] of [
+      [[], 0, 0, 9],
+      [base, 0, 0, 9],
+      [base, 0, 2, 9],
+      [base, 1, 2, 9],
+      [base, 3, 5, 9],
+    ] as [number[], number, number, number][]) {
+      assertions.push(
+        `paintSlice(${toQuintVal(xs)}, ${start}, ${k}, ${val}) == ${toQuintVal(js.paintSlice(xs, start, k, val))}`,
+      );
+    }
+
+    // 6. Bounded quantifiers (forall / exists)
+    const numLists = [[], [1, 2, 3], [1, 0, 3], [-1, 5]];
+    for (const xs of numLists) {
+      assertions.push(`allPositive(${toQuintVal(xs)}) == ${toQuintVal(js.allPositive(xs))}`);
+      for (const target of [-1, 0, 3, 9]) {
+        assertions.push(`anyMatch(${toQuintVal(xs)}, ${target}) == ${toQuintVal(js.anyMatch(xs, target))}`);
+      }
+    }
+
+    const harness = [
+      "module diff_harness {",
+      '  import diff_fixture_contracts.* from "./diff_fixture.contracts"',
+      "  var _dummy: int",
+      "  action init = _dummy' = 0",
+      "  action step = _dummy' = _dummy",
+      "  run differentialAgreementTest = {",
+      "    init.expect(",
+      assertions.map(a => `      (${a})`).join(" and\n"),
+      "    )",
+      "  }",
+      "}",
+      "",
+    ].join("\n");
+    writeFileSync(harnessPath, harness);
+
+    const out = execFileSync(
+      "quint",
+      ["test", harnessPath, "--main=diff_harness", "--backend=typescript", "--max-samples=1"],
+      { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
+    );
+    assert.match(out, /differentialAgreementTest/);
+    assert.match(out, /1 passing/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
