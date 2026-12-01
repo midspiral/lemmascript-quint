@@ -104,7 +104,6 @@ jobs:
         with:
           repository: ${{ matrix.repo }}
           ref: ${{ matrix.branch }}
-          token: ${{ secrets.LEMMASCRIPT_QUINT_TOKEN }}
           path: ${{ matrix.name }}
 
       - uses: actions/setup-node@v6
