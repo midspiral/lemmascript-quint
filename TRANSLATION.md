@@ -18,7 +18,7 @@ Therefore, the emitter does **not** try to compile arbitrary TypeScript function
 1. **Shared data types** (records, discriminated unions, and helper accessors).
 2. **Contract predicates** (`<fn>_requires` and `<fn>_ensures`) directly from `//@ requires` and `//@ ensures`.
 3. **Nondeterministic contract oracles** (`<fn>_valid`) whenever a function’s postcondition pins its return value into a finite scalar set—so Quint explores *every* return value the LemmaScript contract permits, catching contracts that are too weak even when the implementation is correct.
-4. **Pure non-recursive helpers** (`<fn>`) *only* when the function is either defined directly by its contract (`//@ ensures \result === E`) or matches one of four strictly-checked structural list-fold patterns.
+4. **Pure non-recursive helpers** (`<fn>`) *only* when the function is either defined directly by its contract (`//@ ensures \result === E`) or matches one of five strictly-checked structural list-fold patterns.
 
 If an implementation uses complex recursion or loops (such as a search loop or CRDT collection merge), its body is simply not emitted—only its contract predicates and (when bounded) its oracle are exported.
 
@@ -73,20 +73,22 @@ the emitter generates:
 ### Operators and Records
 
 - Equality/logic: `===` → `==`, `!==` → `!=`, `&&` → `and`, `||` → `or`, `!x` → `not(x)`, `==>` → `implies`, `<==>` → `iff`.
-- Membership (`x in C`):
-  - On `Set[T]` → `x.in(C)`
-  - On `K -> V` (Map) → `x.in(C.keys())`
-  - On `List[T]` → `C.indices().exists(_idx => (C[_idx] == x))`
-- Collection sizes: `arr.length` → `arr.length()`, `setOrMap.size` → `setOrMap.size()`.
+- Membership (`x in C`) and collection methods:
+  - On `Set[T]`: `x in s` and `s.has(x)` → `x.in(s)`
+  - On `K -> V` (Map): `k in m` and `m.has(k)` → `k.in(m.keys())`; `m.get(k)` / `m.get(k)!` → `m.get(k)`; `m.keys()` → `m.keys()`
+  - On `List[T]`: `x in xs` and `xs.includes(x)` → `xs.indices().exists(_idx => (xs[_idx] == x))`
+- Collection sizes: `arr.length` → `arr.length()`, `set.size` → `set.size()`, `map.size` → `map.keys().size()`.
 - Conditionals: `c ? a : b` → `(if (c) a else b)`.
 - Record updates/spreads: `{ ...c, text, clock: n }` → `{ ...c, text: text, clock: n }`; an empty override `{ ...c }` emits `c`.
 - Quint reserved words used as parameter names (such as `item`, `all`, `val`, `result`) are safely prefixed (`_item`, `_all`, …).
 
 ### Bounded Quantifiers (`forall` and `exists`)
 
-Quint requires every quantifier to iterate over an explicit finite `Set`. The emitter inspects the guard of `forall(v, guard ==> body)` or the conjuncts of `exists(v, guard)` to extract a finite integer set for `v`:
+Quint requires every quantifier to iterate over an explicit finite `Set`. The emitter inspects the guard of `forall(v, guard ==> body)` or the conjuncts of `exists(v, guard)` to extract a finite domain for `v`:
 
+- **Array index domain:** `0 <= v && v < xs.length` → `xs.indices()` (idiomatic Quint and supported natively by Apalache as well as TLC).
 - **Interval bounds:** `lo <= v && v < hi` → `lo.to(hi - 1)`; `lo <= v && v <= hi` → `lo.to(hi)`; shifted upper bounds like `v + k <= n` → `lo.to(n - k)`.
+- **Collection membership domains:** `v in s` / `s.has(v)` → `s`; `v in m` / `m.has(v)` → `m.keys()`; `v in xs` / `xs.includes(v)` → `xs.foldl(Set(), (_s, _el) => _s.union(Set(_el)))`.
 - **Point equality:** `v === val` → `Set(val)`.
 - **Disjunctions of bounded ranges (frame conditions):**
   `(0 <= i && i < start) || (start + k <= i && i < seats.length)` → `0.to(start - 1).union((start + k).to(seats.length() - 1))`.
@@ -109,11 +111,12 @@ Quint protocol specs often call pure helpers (like `isFreeBlock`, `stampGe`, `co
   If any postcondition directly equates `\result` to a non-recursive expression `E` (that does not mention `\result` or `fn`), `fn` is emitted straight from `E`.
   - *Example (Folio):* `changeText` has `//@ ensures \result === (c.deleted ? c : { ...c, text, textClock: clock, textActor: actor })` → emitted directly as `pure def changeText(...)`.
 - **Path B — Verified Structural List Folds (requires `--bodies`):**
-  If there is no definitional contract, the emitter checks whether `fn`’s TypeScript body matches one of four exact, strictly verified structural recursion schemas—and rejects (fails closed) if *any* argument, base case, or variable reference deviates:
-  1. **List-sum fold** (`countFree`, `countHeldBy`): base `xs.length === 0 => base`, recursive step `term(xs[0]) + fn(xs.slice(1), unchanged...)` → `xs.foldl(base, (_acc, _el) => _acc + term)`.
-  2. **Repeat-list constructor** (`makeFreeSeats`): base `n === 0 => []`, recursive step `[elem, ...fn(n - 1)]` (where `elem` doesn’t depend on `n`) → `range(0, n).foldl([], (_acc, _i) => _acc.append(elem))`.
-  3. **Structural list map** (`confirmSeats`, `releaseSeats`): base `xs.length === 0 => []`, `const h = xs[0]; const rest = fn(xs.slice(1), unchanged...)`, pure element branches returning `[expr(h), ...rest]` → `xs.foldl([], (_acc, h) => _acc.append(...))`.
-  4. **Index-range slice update** (`holdBlock`): base `xs.length === 0 => []`, `start === 0` replaces `k` elements with constant `newElem` via `fn(xs.slice(1), 0, k - 1, unchanged...)`, else preserves `xs[0]` via `fn(xs.slice(1), start - 1, k, unchanged...)` → `range(0, xs.length()).foldl([], ...)`.
+  If there is no definitional contract, the emitter checks whether `fn`’s TypeScript body matches one of five exact, strictly verified structural recursion schemas—and rejects (fails closed) if *any* argument, base case, or variable reference deviates:
+  1. **List-sum fold** (`countFree`, `countHeldBy`, `countVotesFor`, `sumActiveVotes`): base `xs.length === 0 => base`, recursive step `term(xs[0]) + fn(xs.slice(1), unchanged...)` → `xs.foldl(base, (_acc, _el) => _acc + term)`.
+  2. **First-match scan** (`firstActiveChoice`): base `xs.length === 0 => base`, `if (cond(h)) return val(h); return fn(xs.slice(1), unchanged...)` → `xs.foldl({ _found: false, _val: base }, (_acc, h) => if (_acc._found) _acc else if (cond) { _found: true, _val: val } else _acc)._val` (unconditionally sound even if `val` can equal `base`).
+  3. **Repeat-list constructor** (`makeFreeSeats`, `repeatVal`): base `n === 0 => []`, recursive step `[elem, ...fn(n - 1, unchanged...)]` (where `elem` doesn’t depend on `n`) → `range(0, n).foldl([], (_acc, _i) => _acc.append(elem))`.
+  4. **Structural list map** (`confirmSeats`, `releaseSeats`, `reclaimExpired`): base `xs.length === 0 => []`, `const h = xs[0]; const rest = fn(xs.slice(1), unchanged...)`, pure element branches returning `[expr(h), ...rest]` → `xs.foldl([], (_acc, h) => _acc.append(...))`.
+  5. **Index-range slice update** (`holdBlock`): base `xs.length === 0 => []`, `start === 0` replaces `k` elements with constant `newElem` via `fn(xs.slice(1), 0, k - 1, unchanged...)`, else preserves `xs[0]` via `fn(xs.slice(1), start - 1, k, unchanged...)` → `range(0, xs.length()).foldl([], ...)`.
 
 If a function matches neither Path A nor Path B (e.g., `mergeCell` or recursive `lookup`/`merge` in Folio, or `findContiguous` in Quintet), no body-based `pure def` is emitted.
 
@@ -221,3 +224,13 @@ pure def changeText(c: Cell, text: str, clock: int, actor: int): Cell =
 pure def changeText_ensures(c: Cell, text: str, clock: int, actor: int, res: Cell): bool =
   ((res == (if (c.deleted) c else { ...c, text: text, textClock: clock, textActor: actor })))
 ```
+
+---
+
+## 8. Simulation vs. Exhaustive Verification (`quint verify`)
+
+Generated `.contracts.qnt` modules work with Quint's simulator (`quint run`), its unit-test runner (`quint test`), and its exhaustive model-checking front-end (`lemmascript-quint verify` / `quint verify`):
+
+- **TLC (`--verifier=tlc`):** Explicit-state exhaustive model checking over finite-state protocol modules (e.g., Runoff's `runoff_exhaustive` proves all 20,561 transitions / 1,539 distinct states in ~1.2 s). Supports dynamic ranges such as `0.to(res - 1)` from leftmost-uniqueness contracts.
+- **Apalache (`--verifier=apalache`):** Symbolic SMT bounded model checking. Emitting `xs.indices()` for `0 <= i && i < xs.length` avoids Apalache's constant-range restriction on array scans, though contracts containing symbolic upper bounds like `0.to(res - 1)` currently require TLC rather than Apalache.
+

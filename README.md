@@ -2,6 +2,7 @@
 
 Satellite package connecting **LemmaScript** (unbounded Hoare-logic proofs on TypeScript) and **Quint** (multi-actor temporal protocol checking & model-based testing (MBT)).
 
+- **Introductory blog post:** [BLOG.md](BLOG.md) — motivation, architecture, real bugs caught, and walkthrough across all 4 case studies.
 - **Plain-English translation reference:** [TRANSLATION.md](TRANSLATION.md)
 - **Zero coupling to LemmaScript internals:** reads LemmaScript’s versioned `lsc info --typed --bodies` JSON contract.
 
