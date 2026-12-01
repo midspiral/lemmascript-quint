@@ -66,15 +66,3 @@ Four full case studies are verified continuously against `lemmascript-quint` in 
 - `lemmascript` >= 0.6.17 (with `lsc info --typed --bodies`; set `LEMMASCRIPT=/path/to/LemmaScript` or use a sibling `../LemmaScript` checkout during local dev)
 - `quint` CLI on `PATH` for `check`, `mutate`, and `runQuintMBT`
 
-## Private CI Setup (`LEMMASCRIPT_QUINT_TOKEN`)
-
-While `lemmascript-quint` and private case studies (such as `folio-lemmascript`) remain private, use a single fine-grained PAT named **`LEMMASCRIPT_QUINT_TOKEN`** (stored as an org secret on `midspiral` or repo secret on the participating repos):
-
-- **Resource owner:** `midspiral`
-- **Repository access:** `lemmascript-quint` + all private Quint case-study repos
-- **Permissions:** `Contents: Read-only`
-
-The same secret works in both directions:
-- [`.github/workflows/ci.yml`](.github/workflows/ci.yml) uses `LEMMASCRIPT_QUINT_TOKEN` to check out private case studies in the integration matrix.
-- Private case studies use `LEMMASCRIPT_QUINT_TOKEN` to check out `midspiral/lemmascript-quint` into `.tooling/lemmascript-quint`.
-
