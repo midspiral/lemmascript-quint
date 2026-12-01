@@ -1,7 +1,7 @@
 {
   "name": "lemmascript-quint",
   "version": "0.1.0",
-  "description": "Quint contract emitter, contract-adequacy mutator, and lossless MBT harness for LemmaScript",
+  "description": "Bridge LemmaScript proofs and Quint protocol verification: contract emission, mutation testing, and MBT",
   "author": "midspiral",
   "license": "MIT",
   "homepage": "https://github.com/midspiral/lemmascript-quint#readme",
