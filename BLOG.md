@@ -42,20 +42,34 @@ For the full mechanics of how types, quantifiers, and folds lower cleanly into Q
 
 ## What this catches in practice
 
-The payoff isn’t theoretical. When we wired `lemmascript-quint/connect` up to [**Folio**](https://folio.lemmascript.app/) — an offline-first shared checklist whose browser sync shell already had passing unit tests and a Cloudflare Worker integration test — the very first model-based testing run crashed inside production `Sync.send()`:
+The payoff isn’t theoretical. Take [**Folio**](https://folio.lemmascript.app/), an offline-first shared checklist. Your edits are saved locally in the browser first, and a small `Sync` class pushes them to the server over a WebSocket whenever you’re online. Folio’s merge logic was already proven in LemmaScript, and its sync client already had passing unit tests and a real server integration test.
+
+Whenever you edit the checklist, `Sync.send()` checks that the WebSocket is open, reads the latest local changes from storage, and sends them to the server. In simplified form, it looked like this:
 
 ```ts
 private async send() {
+  // 1. Guard: bail out if the WebSocket isn't open
   if (!this.ready || this.ws?.readyState !== WebSocket.OPEN || this.stopped) return;
+
+  // 2. Pause while reading the latest edits from local storage
   const list = await store.load(this.id);
+
+  // 3. Push them over the WebSocket
   if (list?.dirty && !list.revoked) {
-    this.status("saving");
-    this.ws.send(encode({ type: "sync", cells: list.cells })); // TypeError: ws is undefined!
+    this.ws.send(encode({ type: "sync", cells: list.cells }));
   }
 }
 ```
 
-Quint generated a trace where a local edit started `send()`, and while `await store.load()` yielded to IndexedDB, a link revocation closed the WebSocket. One microtask later, `this.ws` was `undefined`. Re-checking the socket state after the `await` fixed a real race that hand-written tests had missed.
+At a glance, step 1 looks completely safe: we checked `this.ws` before using it. Yet the very first time we wired `lemmascript-quint/connect` up to the real `Sync` class, model-based testing crashed on step 3 with `TypeError: Cannot read properties of undefined (reading 'send')`.
+
+Quint had generated a short sequence of events our hand-written tests never tried:
+
+1. The user makes an edit while connected. `send()` starts, passes the guard in step 1, and pauses at `await store.load(this.id)`.
+2. While `send()` is waiting on local storage, the list owner revokes the share link. The server closes the WebSocket, and the socket’s `onclose` handler clears `this.ws = undefined`.
+3. `store.load()` finishes and `send()` resumes at step 3 — where `this.ws` is now `undefined`, crashing the sync client.
+
+The fix was a single line: re-check that the WebSocket is still open *after* the `await`. Hand-written tests missed it because they tested edits and link revocations one after the other; Quint generated overlapping schedules automatically, and `lemmascript-quint/connect` replayed that exact sequence against the real TypeScript code.
 
 ---
 
