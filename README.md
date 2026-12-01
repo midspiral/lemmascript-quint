@@ -48,6 +48,17 @@ const report = await runQuintMBT({
 });
 ```
 
+## Case Studies
+
+Four full case studies are verified continuously against `lemmascript-quint` in CI:
+
+| App | Live Demo | Domain | Verification Highlights |
+|---|---|---|---|
+| [**Quintet**](https://github.com/midspiral/quintet-lemmascript) | [Live App](https://midspiral.github.io/quintet-lemmascript/) | Contiguous seat holds & FIFO waitlist | 41 Dafny VCs, slice-update & repeat folds, 1,860-step MBT |
+| [**Folio**](https://github.com/midspiral/folio-lemmascript) | [folio.lemmascript.app](https://folio.lemmascript.app/) | Offline-first CRDT checklist (Cloudflare Workers + DO) | 40 Dafny VCs, record spreads, 128-bit `bigint` MBT + real async `Sync` MBT (1,560 steps) + negative controls |
+| [**Baton**](https://github.com/midspiral/baton-lemmascript) | [Live App](https://midspiral.github.io/baton-lemmascript/) | Lease-based job queue with monotonic fencing tokens | 40 Dafny VCs, structural list-map (`reclaimExpired`), sub-conjunct mutation on `canAcceptToken`, 1,860-step async MBT |
+| [**Runoff**](https://github.com/midspiral/runoff-lemmascript) | [runoff.lemmascript.app](https://runoff.lemmascript.app/) | Ranked-choice Instant-Runoff polls (Cloudflare Workers + DO) | 47 Dafny VCs, `Set`/4-variant ADT lowering, **exhaustive TLC proof** (20,561 transitions / 1,539 states), 1,560-step MBT |
+
 ## Requirements
 
 - Node.js >= 20

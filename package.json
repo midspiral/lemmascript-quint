@@ -1,7 +1,17 @@
 {
   "name": "lemmascript-quint",
   "version": "0.1.0",
-  "description": "Quint contract emission, contract-adequacy mutation testing, and lossless quint-connect MBT for LemmaScript",
+  "description": "Quint contract emitter, contract-adequacy mutator, and lossless MBT harness for LemmaScript",
+  "author": "midspiral",
+  "license": "MIT",
+  "homepage": "https://github.com/midspiral/lemmascript-quint#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/midspiral/lemmascript-quint.git"
+  },
+  "bugs": {
+    "url": "https://github.com/midspiral/lemmascript-quint/issues"
+  },
   "type": "module",
   "engines": {
     "node": ">=20"
@@ -24,7 +34,10 @@
     }
   },
   "files": [
-    "dist"
+    "dist",
+    "TRANSLATION.md",
+    "README.md",
+    "LICENSE"
   ],
   "scripts": {
     "build": "tsc -p tsconfig.json",
@@ -45,7 +58,6 @@
     "tsx": "^4.22.4",
     "typescript": "^5.7.0"
   },
-  "license": "MIT",
   "keywords": [
     "lemmascript",
     "quint",
