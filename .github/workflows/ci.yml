@@ -10,9 +10,7 @@ permissions:
   contents: read
 
 env:
-  # Switch to `main` (or an npm version) once feat/spec-record-spread and
-  # feat/typed-info-bodies have merged into LemmaScript/main.
-  LEMMASCRIPT_REF: quint
+  LEMMASCRIPT_REF: main
   QUINT_VERSION: 0.32.0
 
 jobs:
