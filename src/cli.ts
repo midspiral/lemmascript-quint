@@ -20,7 +20,8 @@ function usage(): never {
   console.error("Usage:");
   console.error("  lemmascript-quint emit <file.ts> [--out=<path>] [--module=<name>] [--include=a,b] [--allow-omitted] [--no-bodies] [--manifest=<path>] [--lsc=<path>]");
   console.error("  lemmascript-quint check <file.ts> [same flags as emit]   (emit + quint typecheck)");
-  console.error("  lemmascript-quint mutate <file.ts> --spec=<spec.qnt> --invariant=<Inv> [--main=<mod>] [--fn=a,b] [--max-samples=200] [--max-steps=30] [--seed=0x42] [--json] [--lsc=<path>]");
+  console.error("  lemmascript-quint verify <spec.qnt> --invariant=<Inv> [--main=<mod>] [--max-steps=10] [--verifier=apalache|tlc] [--out-itf=<path>]");
+  console.error("  lemmascript-quint mutate <file.ts> --spec=<spec.qnt> --invariant=<Inv> [--main=<mod>] [--fn=a,b] [--mode=simulate|verify] [--verifier=apalache|tlc] [--max-samples=200] [--max-steps=30] [--seed=0x42] [--json] [--lsc=<path>]");
   process.exit(1);
 }
 
@@ -109,12 +110,49 @@ export function runCli(argv: string[]): void {
     return;
   }
 
+  if (cmd === "verify") {
+    const invariant = getFlagValue(args, "--invariant=");
+    const main = getFlagValue(args, "--main=");
+    const maxStepsRaw = getFlagValue(args, "--max-steps=");
+    const verifier = getFlagValue(args, "--verifier=") || "apalache";
+    const outItf = getFlagValue(args, "--out-itf=");
+
+    const stray = args.find(a => a.startsWith("-"));
+    if (stray) {
+      console.error(`Unknown flag: ${stray}`);
+      process.exit(1);
+    }
+    const specPath = args[0];
+    if (!specPath || !invariant) usage();
+    if (verifier !== "apalache" && verifier !== "tlc") {
+      console.error(`Invalid --verifier=${verifier}; expected 'apalache' or 'tlc'`);
+      process.exit(1);
+    }
+
+    const absSpec = path.resolve(specPath);
+    const vArgs = [
+      "verify",
+      absSpec,
+      "--backend", verifier,
+      "--invariant", invariant,
+      "--max-steps", maxStepsRaw || "10",
+    ];
+    if (main) vArgs.push("--main", main);
+    if (outItf) vArgs.push("--out-itf", path.resolve(outItf));
+
+    execFileSync("quint", ["typecheck", absSpec], { stdio: "inherit" });
+    execFileSync("quint", vArgs, { stdio: "inherit" });
+    return;
+  }
+
   if (cmd === "mutate") {
     const specPath = getFlagValue(args, "--spec=");
     const invariant = getFlagValue(args, "--invariant=");
     const main = getFlagValue(args, "--main=");
     const contractsPath = getFlagValue(args, "--contracts=");
     const fnRaw = getFlagValue(args, "--fn=");
+    const modeRaw = getFlagValue(args, "--mode=");
+    const verifierRaw = getFlagValue(args, "--verifier=");
     const maxSamplesRaw = getFlagValue(args, "--max-samples=");
     const maxStepsRaw = getFlagValue(args, "--max-steps=");
     const seed = getFlagValue(args, "--seed=");
@@ -128,6 +166,9 @@ export function runCli(argv: string[]): void {
     const filePath = args[0];
     if (!filePath || !specPath || !invariant) usage();
 
+    const mode = modeRaw === "verify" ? "verify" : "simulate";
+    const verifier = verifierRaw === "tlc" ? "tlc" : "apalache";
+
     const report = mutateContracts({
       sourcePath: filePath,
       specPath,
@@ -135,6 +176,8 @@ export function runCli(argv: string[]): void {
       main,
       contractsPath,
       functions: fnRaw ? fnRaw.split(",").map(s => s.trim()).filter(Boolean) : undefined,
+      mode,
+      verifier,
       maxSamples: maxSamplesRaw ? Number(maxSamplesRaw) : undefined,
       maxSteps: maxStepsRaw ? Number(maxStepsRaw) : undefined,
       seed,

@@ -30,6 +30,10 @@ interface Item {
 const FIXTURE_TS = `
 export type Tag = "open" | "closed";
 
+export type Outcome =
+  | { tag: "winner"; who: string; votes: number }
+  | { tag: "tie" };
+
 export interface Item {
   id: number;
   tag: Tag;
@@ -108,6 +112,50 @@ export function anyMatch(xs: number[], target: number): boolean {
   }
   return false;
 }
+
+export function setAndMapOps(s: ReadonlySet<string>, m: ReadonlyMap<string, number>, k: string): boolean {
+  //@ ensures \\result === (s.has(k) && m.has(k) && s.size <= m.size && m.get(k) > 0)
+  return s.has(k) && m.has(k) && s.size <= m.size && (m.get(k) ?? 0) > 0;
+}
+
+export function allSetPositive(s: ReadonlySet<string>, m: ReadonlyMap<string, number>): boolean {
+  //@ ensures \\result === forall(k, k in s ==> (m.has(k) && m.get(k) > 0))
+  for (const k of s) {
+    if (!m.has(k) || (m.get(k) ?? 0) <= 0) return false;
+  }
+  return true;
+}
+
+export function existsMapAbove(m: ReadonlyMap<string, number>, threshold: number): boolean {
+  //@ ensures \\result === exists(k, k in m && m.get(k) >= threshold)
+  for (const [, v] of m) {
+    if (v >= threshold) return true;
+  }
+  return false;
+}
+
+export function arrayHas(xs: string[], needle: string): boolean {
+  //@ ensures \\result === xs.includes(needle)
+  return xs.includes(needle);
+}
+
+export function makeOutcome(who: string, votes: number): Outcome {
+  //@ ensures \\result === (votes > 0 ? { tag: "winner", who, votes } : { tag: "tie" })
+  return votes > 0 ? { tag: "winner", who, votes } : { tag: "tie" };
+}
+
+export function isWinnerOutcome(o: Outcome): boolean {
+  //@ ensures \\result === (o.tag === "winner" && o.votes >= 2)
+  return o.tag === "winner" && o.votes >= 2;
+}
+
+export function firstActive(ranking: string[], eliminated: ReadonlySet<string>): string {
+  //@ decreases ranking.length
+  if (ranking.length === 0) return "";
+  const h = ranking[0];
+  if (!eliminated.has(h)) return h;
+  return firstActive(ranking.slice(1), eliminated);
+}
 `;
 
 // Matching JS reference implementations (exact mirror of FIXTURE_TS)
@@ -124,11 +172,28 @@ const js = {
     xs.map((x, i) => (i >= start && i < start + k ? val : x)),
   allPositive: (xs: number[]): boolean => xs.every(x => x > 0),
   anyMatch: (xs: number[], target: number): boolean => xs.includes(target),
+  setAndMapOps: (s: Set<string>, m: Map<string, number>, k: string): boolean =>
+    s.has(k) && m.has(k) && s.size <= m.size && (m.get(k) ?? 0) > 0,
+  allSetPositive: (s: Set<string>, m: Map<string, number>): boolean =>
+    [...s].every(k => m.has(k) && (m.get(k) ?? 0) > 0),
+  existsMapAbove: (m: Map<string, number>, threshold: number): boolean =>
+    [...m.values()].some(v => v >= threshold),
+  arrayHas: (xs: string[], needle: string): boolean => xs.includes(needle),
+  makeOutcome: (who: string, votes: number) =>
+    votes > 0 ? ({ tag: "winner" as const, who, votes }) : ({ tag: "tie" as const }),
+  isWinnerOutcome: (o: { tag: "winner"; who: string; votes: number } | { tag: "tie" }) =>
+    o.tag === "winner" && o.votes >= 2,
+  firstActive: (ranking: string[], eliminated: Set<string>): string =>
+    ranking.find(c => !eliminated.has(c)) ?? "",
 };
 
 function toQuintVal(v: unknown): string {
   if (typeof v === "boolean" || typeof v === "number") return String(v);
   if (typeof v === "string") return JSON.stringify(v);
+  if (v instanceof Set) return `Set(${[...v].map(toQuintVal).join(", ")})`;
+  if (v instanceof Map) {
+    return `Map(${[...v.entries()].map(([k, val]) => `${toQuintVal(k)} -> ${toQuintVal(val)}`).join(", ")})`;
+  }
   if (Array.isArray(v)) return `[${v.map(toQuintVal).join(", ")}]`;
   if (v && typeof v === "object") {
     const entries = Object.entries(v as Record<string, unknown>).map(([k, val]) => `${k}: ${toQuintVal(val)}`);
@@ -215,6 +280,48 @@ test("differential translation: emitted Quint definitions match JS evaluation on
       assertions.push(`allPositive(${toQuintVal(xs)}) == ${toQuintVal(js.allPositive(xs))}`);
       for (const target of [-1, 0, 3, 9]) {
         assertions.push(`anyMatch(${toQuintVal(xs)}, ${target}) == ${toQuintVal(js.anyMatch(xs, target))}`);
+      }
+    }
+
+    // 7. Set, Map, Set/Map-domain quantifiers, and array.includes
+    const sets = [new Set<string>(), new Set(["a"]), new Set(["a", "b"]), new Set(["a", "c"])];
+    const maps = [
+      new Map<string, number>(),
+      new Map([["a", 2], ["b", 0]]),
+      new Map([["a", 3], ["b", 1]]),
+    ];
+    for (const s of sets) {
+      for (const m of maps) {
+        assertions.push(`allSetPositive(${toQuintVal(s)}, ${toQuintVal(m)}) == ${toQuintVal(js.allSetPositive(s, m))}`);
+        for (const k of ["a", "b", "c"]) {
+          assertions.push(
+            `setAndMapOps(${toQuintVal(s)}, ${toQuintVal(m)}, ${toQuintVal(k)}) == ${toQuintVal(js.setAndMapOps(s, m, k))}`,
+          );
+        }
+      }
+    }
+    for (const m of maps) {
+      for (const thresh of [0, 2, 4]) {
+        assertions.push(`existsMapAbove(${toQuintVal(m)}, ${thresh}) == ${toQuintVal(js.existsMapAbove(m, thresh))}`);
+      }
+    }
+    for (const xs of [[], ["a"], ["a", "b"]]) {
+      for (const needle of ["a", "b", "z"]) {
+        assertions.push(`arrayHas(${toQuintVal(xs)}, ${toQuintVal(needle)}) == ${toQuintVal(js.arrayHas(xs, needle))}`);
+      }
+    }
+
+    // 8. Discriminated-union ADT construction & discriminant/field narrowing
+    for (const [who, votes] of [["alice", 0], ["alice", 1], ["bob", 3]] as [string, number][]) {
+      const expected = js.isWinnerOutcome(js.makeOutcome(who, votes));
+      assertions.push(`isWinnerOutcome(makeOutcome(${toQuintVal(who)}, ${votes})) == ${toQuintVal(expected)}`);
+    }
+
+    // 9. First-match structural fold over Set membership
+    const rankings = [[], ["a"], ["a", "b", "c"], ["c", "b"]];
+    for (const r of rankings) {
+      for (const el of [new Set<string>(), new Set(["a"]), new Set(["a", "b"]), new Set(["a", "b", "c"])]) {
+        assertions.push(`firstActive(${toQuintVal(r)}, ${toQuintVal(el)}) == ${toQuintVal(js.firstActive(r, el))}`);
       }
     }
 

@@ -77,8 +77,12 @@ export interface MutateContractsOptions {
   maxSteps?: number;
   /** Deterministic Quint seed (default: `"0x42"`). */
   seed?: string;
-  /** Quint simulator backend (default: `"typescript"`). */
+  /** Simulator backend when `mode === "simulate"` (default: `"typescript"`). */
   backend?: "typescript" | "rust";
+  /** Checking mode: `"simulate"` (`quint run`, default) or `"verify"` (`quint verify` via Apalache/TLC). */
+  mode?: "simulate" | "verify";
+  /** Symbolic verifier backend when `mode === "verify"` (default: `"apalache"`). */
+  verifier?: "apalache" | "tlc";
   /** Optional explicit path to LemmaScript's `lsc`. */
   lscPath?: string;
   /** Working directory for resolving relative paths. */
@@ -101,7 +105,16 @@ function commonAncestorDir(paths: string[]): string {
 function runQuintOnSandbox(
   sandboxSpec: string,
   sandboxContracts: string,
-  opts: { main?: string; invariant: string; maxSamples: number; maxSteps: number; seed: string; backend: string },
+  opts: {
+    main?: string;
+    invariant: string;
+    maxSamples: number;
+    maxSteps: number;
+    seed: string;
+    backend: string;
+    mode: "simulate" | "verify";
+    verifier: "apalache" | "tlc";
+  },
   traceOut: string,
 ): { kind: "ok" | "violation" | "typecheck-error" | "error"; output: string; steps?: number } {
   const tc = spawnSync("quint", ["typecheck", sandboxSpec], { encoding: "utf8" });
@@ -114,17 +127,28 @@ function runQuintOnSandbox(
     return { kind: "typecheck-error", output: ((tcContracts.stdout || "") + (tcContracts.stderr || "")).trim() };
   }
 
-  const args = [
-    "run",
-    sandboxSpec,
-    "--backend", opts.backend,
-    "--invariant", opts.invariant,
-    "--max-samples", String(opts.maxSamples),
-    "--max-steps", String(opts.maxSteps),
-    "--seed", opts.seed,
-    "--out-itf", traceOut,
-    "--verbosity", "1",
-  ];
+  const args =
+    opts.mode === "verify"
+      ? [
+          "verify",
+          sandboxSpec,
+          "--backend", opts.verifier,
+          "--invariant", opts.invariant,
+          "--max-steps", String(opts.maxSteps),
+          "--out-itf", traceOut,
+          "--verbosity", "1",
+        ]
+      : [
+          "run",
+          sandboxSpec,
+          "--backend", opts.backend,
+          "--invariant", opts.invariant,
+          "--max-samples", String(opts.maxSamples),
+          "--max-steps", String(opts.maxSteps),
+          "--seed", opts.seed,
+          "--out-itf", traceOut,
+          "--verbosity", "1",
+        ];
   if (opts.main) args.push("--main", opts.main);
 
   const run = spawnSync("quint", args, { encoding: "utf8" });
@@ -132,7 +156,7 @@ function runQuintOnSandbox(
   if (run.status === 0) {
     return { kind: "ok", output };
   }
-  if (/(invariant.*violat|Invariant violated|Found an issue)/i.test(output)) {
+  if (/(invariant.*violat|Invariant violated|Found an issue|violation)/i.test(output)) {
     let steps: number | undefined;
     if (existsSync(traceOut)) {
       try {
@@ -290,7 +314,9 @@ export function mutateContracts(options: MutateContractsOptions): MutationReport
     : path.join(path.dirname(absSource), `${sourceBase}.contracts.qnt`);
 
   const maxSamples = options.maxSamples ?? 200;
-  const maxSteps = options.maxSteps ?? 30;
+  const mode = options.mode ?? "simulate";
+  const verifier = options.verifier ?? "apalache";
+  const maxSteps = options.maxSteps ?? (mode === "verify" ? 10 : 30);
   const seed = options.seed ?? "0x42";
   const backend = options.backend ?? "typescript";
 
@@ -317,7 +343,7 @@ export function mutateContracts(options: MutateContractsOptions): MutationReport
     const baselineRun = runQuintOnSandbox(
       sandboxSpec,
       sandboxContracts,
-      { main: options.main, invariant: options.invariant, maxSamples, maxSteps, seed, backend },
+      { main: options.main, invariant: options.invariant, maxSamples, maxSteps, seed, backend, mode, verifier },
       baselineTrace,
     );
     if (baselineRun.kind !== "ok") {
@@ -380,7 +406,7 @@ export function mutateContracts(options: MutateContractsOptions): MutationReport
         const run = runQuintOnSandbox(
           sandboxSpec,
           sandboxContracts,
-          { main: options.main, invariant: options.invariant, maxSamples, maxSteps, seed, backend },
+          { main: options.main, invariant: options.invariant, maxSamples, maxSteps, seed, backend, mode, verifier },
           traceOut,
         );
 

@@ -572,10 +572,70 @@ class QuintEmitter {
     return null;
   }
 
+  private extractCollectionDomain(v: string, guard: TExpr): { domain: string; extra: TExpr[] } | null {
+    const conjuncts = this.splitAnd(guard);
+    let domain: string | null = null;
+    const extra: TExpr[] = [];
+
+    for (const c of conjuncts) {
+      if (domain === null && c.kind === "binop" && c.op === "in") {
+        const left = c.left as TExpr;
+        const right = c.right as TExpr;
+        if (this.isVarNamed(left, v) && !this.mentionsVar(right, v)) {
+          const rStr = this.emitExpr(right);
+          if (right.ty?.kind === "set") {
+            domain = rStr;
+            continue;
+          }
+          if (right.ty?.kind === "map") {
+            domain = `${rStr}.keys()`;
+            continue;
+          }
+          if (right.ty?.kind === "array") {
+            domain = `${rStr}.foldl(Set(), (_s, _el) => _s.union(Set(_el)))`;
+            continue;
+          }
+        }
+      }
+      if (domain === null && c.kind === "call") {
+        const bid = (c as { builtinId?: string }).builtinId;
+        const fnE = c.fn as TExpr;
+        const args = c.args as TExpr[];
+        if (
+          (bid === "set.has" || bid === "map.has" || bid === "array.includes") &&
+          fnE.kind === "field" &&
+          args.length === 1 &&
+          this.isVarNamed(args[0], v) &&
+          !this.mentionsVar(fnE.obj as TExpr, v)
+        ) {
+          const objStr = this.emitExpr(fnE.obj as TExpr);
+          if (bid === "set.has") {
+            domain = objStr;
+            continue;
+          }
+          if (bid === "map.has") {
+            domain = `${objStr}.keys()`;
+            continue;
+          }
+          if (bid === "array.includes") {
+            domain = `${objStr}.foldl(Set(), (_s, _el) => _s.union(Set(_el)))`;
+            continue;
+          }
+        }
+      }
+      extra.push(c);
+    }
+
+    if (domain !== null) {
+      return { domain, extra };
+    }
+    return null;
+  }
+
   private emitQuantifier(kind: "forall" | "exists", v: string, body: TExpr): string {
     const qv = safeParamName(v);
     if (kind === "forall" && body.kind === "binop" && body.op === "==>") {
-      const dom = this.extractIntDomain(v, body.left as TExpr);
+      const dom = this.extractIntDomain(v, body.left as TExpr) ?? this.extractCollectionDomain(v, body.left as TExpr);
       if (dom) {
         const rhs = this.withRenames({ [v]: qv }, () => {
           const concl = this.emitExpr(body.right as TExpr);
@@ -587,7 +647,7 @@ class QuintEmitter {
       }
     }
     if (kind === "exists") {
-      const dom = this.extractIntDomain(v, body);
+      const dom = this.extractIntDomain(v, body) ?? this.extractCollectionDomain(v, body);
       if (dom) {
         const pred = this.withRenames({ [v]: qv }, () => {
           if (dom.extra.length === 0) return "true";
@@ -652,7 +712,8 @@ class QuintEmitter {
         const field = e.field as string;
         const objStr = this.emitExpr(obj);
         if (field === "length" && obj.ty?.kind === "array") return `${objStr}.length()`;
-        if (field === "size" && (obj.ty?.kind === "set" || obj.ty?.kind === "map")) return `${objStr}.size()`;
+        if (field === "size" && obj.ty?.kind === "set") return `${objStr}.size()`;
+        if (field === "size" && obj.ty?.kind === "map") return `${objStr}.keys().size()`;
         if (obj.ty?.kind === "user") {
           const meta = this.unions.get(obj.ty.name);
           if (meta && meta.fieldOwners.has(field)) {
@@ -662,11 +723,36 @@ class QuintEmitter {
         return `${objStr}.${field}`;
       }
       case "call": {
-        const args = (e.args as TExpr[]).map(a => this.emitExpr(a)).join(", ");
+        const bid = (e as { builtinId?: string }).builtinId;
         const fnE = e.fn as TExpr;
+        const rawArgs = e.args as TExpr[];
+        if (fnE.kind === "field") {
+          const obj = fnE.obj as TExpr;
+          const objStr = this.emitExpr(obj);
+          const method = fnE.field as string;
+          if ((bid === "set.has" || (obj.ty?.kind === "set" && method === "has")) && rawArgs.length === 1) {
+            return `(${this.emitExpr(rawArgs[0])}).in(${objStr})`;
+          }
+          if ((bid === "map.has" || (obj.ty?.kind === "map" && method === "has")) && rawArgs.length === 1) {
+            return `(${this.emitExpr(rawArgs[0])}).in(${objStr}.keys())`;
+          }
+          if ((bid === "map.get" || (obj.ty?.kind === "map" && method === "get")) && rawArgs.length === 1) {
+            return `${objStr}.get(${this.emitExpr(rawArgs[0])})`;
+          }
+          if ((bid === "map.keys" || (obj.ty?.kind === "map" && method === "keys")) && rawArgs.length === 0) {
+            return `${objStr}.keys()`;
+          }
+          if ((bid === "array.includes" || (obj.ty?.kind === "array" && method === "includes")) && rawArgs.length === 1) {
+            const needle = this.emitExpr(rawArgs[0]);
+            return `${objStr}.indices().exists(_idx => (${objStr}[_idx] == ${needle}))`;
+          }
+        }
+        const args = rawArgs.map(a => this.emitExpr(a)).join(", ");
         if (fnE.kind === "var") return `${fnE.name}(${args})`;
         return `${this.emitExpr(fnE)}(${args})`;
       }
+      case "checkedUnwrap":
+        return this.emitExpr(e.expr as TExpr);
       case "arrayLiteral":
         return `[${(e.elems as TExpr[]).map(x => this.emitExpr(x)).join(", ")}]`;
       case "record": {
@@ -791,6 +877,86 @@ class QuintEmitter {
       }
     };
     return rewrite(e);
+  }
+
+  private tryEmitFirstMatchFold(fn: TypedFnInfo): string | null {
+    const stmts = fn.body;
+    if (!stmts || stmts.length < 3) return null;
+    if (fn.params.length === 0 || fn.params[0].ty.kind !== "array") return null;
+    const xsName = fn.params[0].name;
+
+    const s0 = stmts[0];
+    if (
+      s0.kind !== "if" ||
+      (s0.else as TStmt[]).length !== 0 ||
+      (s0.then as TStmt[]).length !== 1 ||
+      (s0.then as TStmt[])[0].kind !== "return" ||
+      !this.isLengthZeroCheck(s0.cond as TExpr, xsName)
+    ) return null;
+    const baseExpr = ((s0.then as TStmt[])[0] as Extract<TStmt, { kind: "return" }>).value;
+    if (this.mentionsVar(baseExpr, xsName) || this.mentionsVar(baseExpr, fn.name)) return null;
+
+    let idx = 1;
+    let headAlias: string | null = null;
+    const st1 = stmts[idx];
+    if (
+      st1.kind === "let" &&
+      (st1.init as TExpr).kind === "index" &&
+      this.isVarNamed((st1.init as Extract<TExpr, { kind: "index" }>).obj, xsName) &&
+      this.isNumLit((st1.init as Extract<TExpr, { kind: "index" }>).idx, 0)
+    ) {
+      headAlias = st1.name as string;
+      idx++;
+    }
+    if (idx !== stmts.length - 2) return null;
+
+    const branchStmt = stmts[idx];
+    const lastStmt = stmts[stmts.length - 1];
+    if (
+      branchStmt.kind !== "if" ||
+      (branchStmt.else as TStmt[]).length !== 0 ||
+      (branchStmt.then as TStmt[]).length !== 1 ||
+      (branchStmt.then as TStmt[])[0].kind !== "return" ||
+      lastStmt.kind !== "return"
+    ) return null;
+
+    const recVal = lastStmt.value as TExpr;
+    if (
+      recVal.kind !== "call" ||
+      (recVal.fn as TExpr).kind !== "var" ||
+      (recVal.fn as Extract<TExpr, { kind: "var" }>).name !== fn.name ||
+      (recVal.args as TExpr[]).length !== fn.params.length ||
+      !this.isSlice1((recVal.args as TExpr[])[0], xsName) ||
+      !this.matchesUnchangedParams(recVal.args as TExpr[], fn.params, 1)
+    ) return null;
+
+    const matchCondRaw = branchStmt.cond as TExpr;
+    const matchValRaw = ((branchStmt.then as TStmt[])[0] as Extract<TStmt, { kind: "return" }>).value;
+
+    const elemName = headAlias ?? "_h";
+    const cond = headAlias
+      ? (!this.mentionsVar(matchCondRaw, xsName) && !this.mentionsVar(matchCondRaw, fn.name) ? matchCondRaw : null)
+      : this.rewriteHeadStrict(matchCondRaw, xsName, fn.name);
+    const val = headAlias
+      ? (!this.mentionsVar(matchValRaw, xsName) && !this.mentionsVar(matchValRaw, fn.name) ? matchValRaw : null)
+      : this.rewriteHeadStrict(matchValRaw, xsName, fn.name);
+    if (!cond || !val) return null;
+
+    const paramRenames: Record<string, string> = {};
+    for (const p of fn.params) paramRenames[p.name] = safeParamName(p.name);
+    paramRenames[elemName] = safeParamName(elemName);
+
+    try {
+      return this.withRenames(paramRenames, () => {
+        const baseStr = this.emitExpr(baseExpr);
+        const condStr = this.emitExpr(cond);
+        const valStr = this.emitExpr(val);
+        const elemParam = safeParamName(elemName);
+        return `${safeParamName(xsName)}.foldl({ _found: false, _val: ${baseStr} }, (_acc, ${elemParam}) => if (_acc._found) _acc else if (${condStr}) { _found: true, _val: ${valStr} } else _acc)._val`;
+      });
+    } catch {
+      return null;
+    }
   }
 
   private tryEmitStructuralFold(fn: TypedFnInfo): string | null {
@@ -1214,6 +1380,7 @@ class QuintEmitter {
       } else {
         const foldBody =
           this.tryEmitStructuralFold(fn) ??
+          this.tryEmitFirstMatchFold(fn) ??
           this.tryEmitRepeatList(fn) ??
           this.tryEmitStructuralListMap(fn) ??
           this.tryEmitSliceUpdate(fn);
