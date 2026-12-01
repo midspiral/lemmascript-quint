@@ -31,12 +31,16 @@ mkdirSync(packDir, { recursive: true });
 mkdirSync(appDir, { recursive: true });
 mkdirSync(localProjectDir, { recursive: true });
 
+const childEnv = { ...process.env };
+delete childEnv.npm_config_dry_run;
+delete childEnv.NPM_CONFIG_DRY_RUN;
+
 try {
-  // 1. Pack tarball
+  // 1. Pack tarball (explicitly disable dry-run in case invoked from `npm publish --dry-run`)
   const packOut = execFileSync(
     "npm",
-    ["pack", "--pack-destination", packDir, "--cache", cacheDir, "--silent"],
-    { cwd: pkgRoot, encoding: "utf8" },
+    ["pack", "--dry-run=false", "--pack-destination", packDir, "--cache", cacheDir, "--silent"],
+    { cwd: pkgRoot, encoding: "utf8", env: childEnv },
   ).trim();
   const tgzName = packOut.split(/\r?\n/).pop();
   assert.ok(tgzName && tgzName.endsWith(".tgz"), `Expected .tgz filename from npm pack, got: ${packOut}`);
@@ -51,6 +55,7 @@ try {
     "npm",
     [
       "install",
+      "--dry-run=false",
       "--offline",
       "--no-audit",
       "--no-fund",
@@ -59,7 +64,7 @@ try {
       cacheDir,
       tgzPath,
     ],
-    { cwd: appDir, stdio: "pipe" },
+    { cwd: appDir, stdio: "pipe", env: childEnv },
   );
 
   // 3. Execute CLI through the real npm symlink
