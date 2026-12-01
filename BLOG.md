@@ -1,4 +1,4 @@
-# Introducing `lemmascript-quint`: Closing the Loop Between Proofs and Real Systems
+# `lemmascript-quint`: Checking LemmaScript Contracts Against Quint Protocols
 
 *A small toolkit connecting **[LemmaScript](https://github.com/midspiral/LemmaScript)** and **[Quint](https://quint-lang.org/)** — illustrated across four live TypeScript apps.*
 
@@ -13,11 +13,11 @@ When you verify a real application, you quickly run into two very different kind
 
 The awkward part of using both tools side by side is the gap in the middle. You write your logic once in TypeScript and again in Quint, hope your LemmaScript contracts are actually strong enough to support your system invariants, and hope your real app still matches the Quint model next week.
 
-**[`lemmascript-quint`](https://github.com/midspiral/lemmascript-quint)** is a standalone companion package that closes that loop.
+**[`lemmascript-quint`](https://github.com/midspiral/lemmascript-quint)** is a standalone companion package that bridges the two.
 
 ---
 
-## One loop, three tools
+## Three commands
 
 Instead of trying to transpile arbitrary TypeScript into Quint, `lemmascript-quint` reads LemmaScript’s resolved contracts (`lsc info --typed --bodies`) and gives you three commands:
 
@@ -42,7 +42,32 @@ For the full mechanics of how types, quantifiers, and folds lower cleanly into Q
 
 ## What this catches in practice
 
-The payoff isn’t theoretical. Take [**Folio**](https://folio.lemmascript.app/), an offline-first shared checklist. Your edits are saved locally in the browser first, and a small `Sync` class pushes them to the server over a WebSocket whenever you’re online. Folio’s merge logic was already proven in LemmaScript, and its sync client already had passing unit tests and a real server integration test.
+Two real examples from our case studies show both sides of the bridge — catching a gap in a LemmaScript contract, and catching a race in the unverified code around it.
+
+### 1. A missing check in a LemmaScript contract ([Baton](https://midspiral.github.io/baton-lemmascript/))
+
+[**Baton**](https://midspiral.github.io/baton-lemmascript/) is a lease-based job queue. When a worker claims a job, the broker hands it a time-limited lease and a monotonically increasing fencing token. Before the worker can renew or complete the job, a verified TypeScript guard checks whether its token is still valid:
+
+```ts
+export function canAcceptToken(j: Job, worker: string, token: number, now: number): boolean {
+  //@ verify
+  //@ ensures \result === (j.status === "leased" && j.worker === worker && j.token === token && now < j.leaseUntil)
+  return j.status === "leased" && j.worker === worker && j.token === token && now < j.leaseUntil;
+}
+```
+
+If you accidentally omit `now < j.leaseUntil` from both the contract and the body, LemmaScript’s prover will still pass with **0 errors** — a weaker guard is easy to prove.
+
+Because `lemmascript-quint check` exports `canAcceptToken`’s `//@ ensures` contract directly into Quint, running `lemmascript-quint mutate` tests each of the four checks one by one against Baton’s protocol invariant:
+
+- **Dropping `now < j.leaseUntil` is caught in 17 states:** Quint finds a schedule where a worker’s lease expires and the worker still commits the job before a background sweeper reclaims it.
+- **Dropping `j.worker === worker` survives:** Not because of a missing invariant, but because Baton’s strictly monotonic fencing tokens are already globally unique across workers — matching `j.token === token` already identifies the owner.
+
+That is the payoff of connecting the two tools: LemmaScript proves your TypeScript code matches its contracts for any queue size, while Quint tells you which clauses in those contracts your system’s safety actually depends on.
+
+### 2. An async race in the unverified shell ([Folio](https://folio.lemmascript.app/))
+
+Even when your core logic is proven, the stateful shell around it can still break. Take [**Folio**](https://folio.lemmascript.app/), an offline-first shared checklist. Your edits are saved locally in the browser first, and a small `Sync` class pushes them to the server over a WebSocket whenever you’re online. Folio’s merge logic was already proven in LemmaScript, and its sync client already had passing unit tests and a real server integration test.
 
 Whenever you edit the checklist, `Sync.send()` checks that the WebSocket is open, reads the latest local changes from storage, and sends them to the server. In simplified form, it looked like this:
 
