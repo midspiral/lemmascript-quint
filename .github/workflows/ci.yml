@@ -81,6 +81,16 @@ jobs:
             mutateFn: pickNextReady,findByKey,canAcceptToken
             seed: '0x42'
             mbtCmd: npm run test:mbt
+          - name: runoff-lemmascript
+            repo: midspiral/runoff-lemmascript
+            branch: main
+            source: src/tally.ts
+            spec: specs/runoff.qnt
+            main: runoff
+            invariant: RunoffSafety
+            mutateFn: canAcceptBallot,findVoter,findMajorityWinner,findLowestActive
+            seed: '0x42'
+            mbtCmd: npm run test:mbt
     steps:
       - uses: actions/checkout@v6
         with:

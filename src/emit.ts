@@ -490,8 +490,16 @@ class QuintEmitter {
     let loExpr: TExpr | null = null;
     let hi: string | null = null;
     let hiExpr: TExpr | null = null;
+    let hiLenObj: string | null = null;
     let eqVal: string | null = null;
     const extra: TExpr[] = [];
+
+    const arrayLengthOwner = (expr: TExpr): string | null => {
+      if (expr.kind === "field" && expr.field === "length" && (expr.obj as TExpr).ty?.kind === "array") {
+        return this.emitExpr(expr.obj as TExpr);
+      }
+      return null;
+    };
 
     for (const c of conjuncts) {
       if (c.kind === "binop") {
@@ -523,7 +531,11 @@ class QuintEmitter {
           continue;
         }
         if (op === "<" && this.isVarNamed(left, v) && !this.mentionsVar(right, v)) {
-          if (hi === null) { hi = `(${this.emitExpr(right)} - 1)`; hiExpr = c; } else extra.push(c);
+          if (hi === null) {
+            hi = `(${this.emitExpr(right)} - 1)`;
+            hiExpr = c;
+            hiLenObj = arrayLengthOwner(right);
+          } else extra.push(c);
           continue;
         }
         if (op === "<=" && this.isVarNamed(left, v) && !this.mentionsVar(right, v)) {
@@ -531,7 +543,11 @@ class QuintEmitter {
           continue;
         }
         if (op === ">" && this.isVarNamed(right, v) && !this.mentionsVar(left, v)) {
-          if (hi === null) { hi = `(${this.emitExpr(left)} - 1)`; hiExpr = c; } else extra.push(c);
+          if (hi === null) {
+            hi = `(${this.emitExpr(left)} - 1)`;
+            hiExpr = c;
+            hiLenObj = arrayLengthOwner(left);
+          } else extra.push(c);
           continue;
         }
         if (op === ">=" && this.isVarNamed(right, v) && !this.mentionsVar(left, v)) {
@@ -567,6 +583,9 @@ class QuintEmitter {
       return { domain: `Set(${eqVal})`, extra: preserved };
     }
     if (lo !== null && hi !== null) {
+      if (lo === "0" && hiLenObj !== null) {
+        return { domain: `${hiLenObj}.indices()`, extra };
+      }
       return { domain: `${lo}.to(${hi})`, extra };
     }
     return null;

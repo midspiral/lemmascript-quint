@@ -199,7 +199,7 @@ export function hasBoth(s: Set<number>, a: number, b: number): boolean {
 }
 `,
   );
-  assert.match(qnt, /0\.to\(\(xs\.length\(\) - 1\)\)\.forall\(i => \(\(\(\(lo2 <= i\)\) and \(\(i <= hi2\)\)\) implies/);
+  assert.match(qnt, /xs\.indices\(\)\.forall\(i => \(\(\(\(lo2 <= i\)\) and \(\(i <= hi2\)\)\) implies/);
   assert.match(qnt, /Set\(0\)\.forall\(i => \(\(\(\(i < xs\.length\(\)\)\)\) implies/);
   assert.match(qnt, /pure def splitEnsuresBounds_valid\(n: int\): Set\[int\] =\s+0\.to\(n\)\.filter/);
   assert.match(qnt, /\(res iff \(a\.in\(s\) and b\.in\(s\)\)\)/);
