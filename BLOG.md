@@ -1,6 +1,6 @@
 # Introducing `lemmascript-quint`: Closing the Loop Between Unbounded Proofs and Multi-Actor Systems
 
-*A standalone satellite toolkit connecting **[LemmaScript](https://github.com/midspiral/LemmaScript)** and **[Quint](https://quint-lang.org/)** — contract emission, automated contract-adequacy mutation testing, exhaustive model checking, and lossless model-based testing (MBT), stress-tested across four real TypeScript applications.*
+*A standalone satellite toolkit connecting **[LemmaScript](https://github.com/midspiral/LemmaScript)** and **[Quint](https://quint-lang.org/)** — contract emission, automated contract-adequacy mutation testing, exhaustive model checking, and lossless model-based testing (MBT), illustrated across four real TypeScript applications.*
 
 ---
 
