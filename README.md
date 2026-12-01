@@ -45,6 +45,12 @@ lemmascript-quint mutate src/core.ts \
   --fn=mergeCell \
   --max-samples=200 \
   --seed=0xf0110
+
+# Exhaustively verify a finite Quint module with TLC or Apalache
+lemmascript-quint verify specs/runoff.qnt \
+  --main=runoff_exhaustive \
+  --invariant=RunoffSafety \
+  --verifier=tlc
 ```
 
 ## Library Usage (`quint-connect` MBT)

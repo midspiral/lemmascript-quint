@@ -52,6 +52,18 @@ function hasFlag(args: string[], name: string): boolean {
   return true;
 }
 
+function runQuintOrExit(quintArgs: string[], onFailure?: () => void): void {
+  try {
+    execFileSync("quint", quintArgs, { stdio: "inherit" });
+  } catch (err) {
+    onFailure?.();
+    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+      console.error("Error: `quint` CLI not found on PATH. Install it with: npm install -g @informalsystems/quint");
+    }
+    process.exit(1);
+  }
+}
+
 export function runCli(argv: string[]): void {
   const args = [...argv];
   const cmd = args.shift();
@@ -117,12 +129,9 @@ export function runCli(argv: string[]): void {
 
     if (cmd === "check") {
       console.log("Running quint typecheck...");
-      try {
-        execFileSync("quint", ["typecheck", qntPath], { stdio: "inherit" });
-      } catch {
+      runQuintOrExit(["typecheck", qntPath], () => {
         if (existsSync(qntPath)) unlinkSync(qntPath);
-        process.exit(1);
-      }
+      });
     }
     return;
   }
@@ -157,8 +166,8 @@ export function runCli(argv: string[]): void {
     if (main) vArgs.push("--main", main);
     if (outItf) vArgs.push("--out-itf", path.resolve(outItf));
 
-    execFileSync("quint", ["typecheck", absSpec], { stdio: "inherit" });
-    execFileSync("quint", vArgs, { stdio: "inherit" });
+    runQuintOrExit(["typecheck", absSpec]);
+    runQuintOrExit(vArgs);
     return;
   }
 
