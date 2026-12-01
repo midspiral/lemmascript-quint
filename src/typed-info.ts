@@ -124,7 +124,7 @@ export interface LscInvocation {
  * Resolve how to invoke LemmaScript's `lsc` CLI:
  *   1. Explicit path (`options.lscPath`)
  *   2. `LEMMASCRIPT` or `LEMMASCRIPT_ROOT` env var (`<root>/tools/dist/lsc.js`)
- *   3. Installed `lemmascript` peer dependency (`lemmascript/tools/dist/lsc.js`)
+ *   3. Installed `lemmascript` in `cwd`'s `node_modules` or peer dependency tree (`lemmascript/tools/dist/lsc.js`)
  *   4. Sibling checkout (`../LemmaScript/tools/dist/lsc.js`)
  *   5. `lsc` on `PATH`
  */
@@ -147,12 +147,14 @@ export function resolveLsc(explicitPath?: string, cwd = process.cwd()): LscInvoc
     }
   }
 
-  try {
-    const req = createRequire(import.meta.url);
-    const resolved = req.resolve("lemmascript/tools/dist/lsc.js");
-    return { command: process.execPath, prefixArgs: [resolved] };
-  } catch {
-    // peer not installed; check sibling checkout before PATH
+  for (const base of [path.join(cwd, "package.json"), import.meta.url]) {
+    try {
+      const req = createRequire(base);
+      const resolved = req.resolve("lemmascript/tools/dist/lsc.js");
+      return { command: process.execPath, prefixArgs: [resolved] };
+    } catch {
+      // try next resolution root
+    }
   }
 
   const pkgDir = path.dirname(fileURLToPath(import.meta.url));

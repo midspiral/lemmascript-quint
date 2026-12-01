@@ -15,6 +15,20 @@ Satellite package connecting **LemmaScript** (unbounded Hoare-logic proofs on Ty
 3. **Lossless `quint-connect` MBT Harness (`lemmascript-quint/connect`):**
    Shared TypeScript runner for `quint run --mbt --out-itf=...` with exact `bigint` ITF decoding (no `Number` truncation), distinct `Set`/`Map`/`List` handling, canonical state comparison (`canonicalStringify`), and required action-coverage checks.
 
+## Install
+
+Requires Node.js >= 20, [LemmaScript](https://github.com/midspiral/LemmaScript) >= 0.6.18, and the [Quint](https://quint-lang.org/) CLI on `PATH`:
+
+```sh
+npm install --save-dev lemmascript lemmascript-quint
+```
+
+Or install globally:
+
+```sh
+npm install -g lemmascript lemmascript-quint
+```
+
 ## CLI Usage
 
 ```sh
@@ -63,6 +77,6 @@ Four full case studies are verified continuously against `lemmascript-quint` in 
 ## Requirements
 
 - Node.js >= 20
-- `lemmascript` >= 0.6.17 (with `lsc info --typed --bodies`; set `LEMMASCRIPT=/path/to/LemmaScript` or use a sibling `../LemmaScript` checkout during local dev)
-- `quint` CLI on `PATH` for `check`, `mutate`, and `runQuintMBT`
+- `lemmascript` >= 0.6.18 (with `lsc info --typed --bodies`; set `LEMMASCRIPT=/path/to/LemmaScript` or use a sibling `../LemmaScript` checkout during local dev)
+- `quint` CLI on `PATH` for `check`, `verify`, `mutate`, and `runQuintMBT`
 

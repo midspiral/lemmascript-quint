@@ -2,12 +2,12 @@
   "name": "lemmascript-quint",
   "version": "0.1.0",
   "description": "Bridge LemmaScript proofs and Quint protocol verification: contract emission, mutation testing, and model-based testing",
-  "author": "midspiral",
+  "author": "midspiral <hello@midspiral.com>",
   "license": "MIT",
   "homepage": "https://github.com/midspiral/lemmascript-quint#readme",
   "repository": {
     "type": "git",
-    "url": "https://github.com/midspiral/lemmascript-quint.git"
+    "url": "git+https://github.com/midspiral/lemmascript-quint.git"
   },
   "bugs": {
     "url": "https://github.com/midspiral/lemmascript-quint/issues"
@@ -17,7 +17,7 @@
     "node": ">=20"
   },
   "bin": {
-    "lemmascript-quint": "./dist/cli.js"
+    "lemmascript-quint": "dist/cli.js"
   },
   "exports": {
     ".": {
@@ -36,17 +36,22 @@
   "files": [
     "dist",
     "TRANSLATION.md",
+    "BLOG.md",
     "README.md",
     "LICENSE"
   ],
+  "publishConfig": {
+    "access": "public"
+  },
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "npm run build && tsx --test test/*.test.ts",
-    "prepublishOnly": "npm run build"
+    "test:package": "npm run build && node scripts/package-smoke.mjs",
+    "prepublishOnly": "npm run typecheck && npm run test:package"
   },
   "peerDependencies": {
-    "lemmascript": ">=0.6.17"
+    "lemmascript": ">=0.6.18"
   },
   "peerDependenciesMeta": {
     "lemmascript": {

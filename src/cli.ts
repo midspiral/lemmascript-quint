@@ -9,20 +9,32 @@
  */
 
 import { execFileSync } from "node:child_process";
-import { existsSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync, unlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { emitQuint, QuintEmitError } from "./emit.js";
 import { mutateContracts } from "./mutate.js";
 import { loadTypedInfo } from "./typed-info.js";
 
-function usage(): never {
-  console.error("Usage:");
-  console.error("  lemmascript-quint emit <file.ts> [--out=<path>] [--module=<name>] [--include=a,b] [--allow-omitted] [--no-bodies] [--manifest=<path>] [--lsc=<path>]");
-  console.error("  lemmascript-quint check <file.ts> [same flags as emit]   (emit + quint typecheck)");
-  console.error("  lemmascript-quint verify <spec.qnt> --invariant=<Inv> [--main=<mod>] [--max-steps=10] [--verifier=apalache|tlc] [--out-itf=<path>]");
-  console.error("  lemmascript-quint mutate <file.ts> --spec=<spec.qnt> --invariant=<Inv> [--main=<mod>] [--fn=a,b] [--mode=simulate|verify] [--verifier=apalache|tlc] [--max-samples=200] [--max-steps=30] [--seed=0x42] [--json] [--lsc=<path>]");
-  process.exit(1);
+function readPackageVersion(): string {
+  try {
+    const pkgPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../package.json");
+    const parsed = JSON.parse(readFileSync(pkgPath, "utf8")) as { version?: string };
+    return parsed.version ?? "0.0.0";
+  } catch {
+    return "0.0.0";
+  }
+}
+
+function usage(exitCode = 1): never {
+  const log = exitCode === 0 ? console.log : console.error;
+  log("Usage:");
+  log("  lemmascript-quint emit <file.ts> [--out=<path>] [--module=<name>] [--include=a,b] [--allow-omitted] [--no-bodies] [--manifest=<path>] [--lsc=<path>]");
+  log("  lemmascript-quint check <file.ts> [same flags as emit]   (emit + quint typecheck)");
+  log("  lemmascript-quint verify <spec.qnt> --invariant=<Inv> [--main=<mod>] [--max-steps=10] [--verifier=apalache|tlc] [--out-itf=<path>]");
+  log("  lemmascript-quint mutate <file.ts> --spec=<spec.qnt> --invariant=<Inv> [--main=<mod>] [--fn=a,b] [--mode=simulate|verify] [--verifier=apalache|tlc] [--max-samples=200] [--max-steps=30] [--seed=0x42] [--json] [--lsc=<path>]");
+  log("  lemmascript-quint --version | --help");
+  process.exit(exitCode);
 }
 
 function getFlagValue(args: string[], prefix: string): string | undefined {
@@ -43,7 +55,12 @@ function hasFlag(args: string[], name: string): boolean {
 export function runCli(argv: string[]): void {
   const args = [...argv];
   const cmd = args.shift();
-  if (!cmd || cmd === "-h" || cmd === "--help") usage();
+  if (!cmd) usage(1);
+  if (cmd === "-h" || cmd === "--help") usage(0);
+  if (cmd === "-v" || cmd === "--version") {
+    console.log(readPackageVersion());
+    return;
+  }
 
   const lscPath = getFlagValue(args, "--lsc=");
 
@@ -211,7 +228,16 @@ export function runCli(argv: string[]): void {
   usage();
 }
 
-const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
-if (isMain) {
+function isMainModule(): boolean {
+  if (!process.argv[1]) return false;
+  const selfPath = fileURLToPath(import.meta.url);
+  try {
+    return realpathSync(process.argv[1]) === realpathSync(selfPath);
+  } catch {
+    return path.resolve(process.argv[1]) === selfPath;
+  }
+}
+
+if (isMainModule()) {
   runCli(process.argv.slice(2));
 }

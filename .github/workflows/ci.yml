@@ -37,10 +37,10 @@ jobs:
       - run: npm ci
       - run: npm install --global @informalsystems/quint@${{ env.QUINT_VERSION }}
 
-      - name: Typecheck, build, and run unit tests
+      - name: Typecheck, build, unit tests, and package smoke test
         env:
           LEMMASCRIPT: ${{ github.workspace }}/.tooling/LemmaScript
-        run: npm run typecheck && npm test
+        run: npm run typecheck && npm test && npm run test:package
 
   case-studies:
     runs-on: ubuntu-latest
