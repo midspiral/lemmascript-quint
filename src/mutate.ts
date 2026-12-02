@@ -15,6 +15,8 @@
  *        - `emit-error`:      Removing the clause broke strict Quint emission
  *                             (e.g. removed a definitional helper needed downstream).
  *        - `typecheck-error`: Mutated module failed `quint typecheck`.
+ *        - `runtime-error`:   Mutated module typechecked, but Quint exited with a
+ *                             runtime error during checking (e.g. out-of-bounds index).
  */
 
 import { spawnSync } from "node:child_process";
@@ -24,7 +26,7 @@ import path from "node:path";
 import { emitQuintFile, QuintEmitError } from "./emit.js";
 import { loadTypedInfo, type TExpr, type TypedInfoOutput } from "./typed-info.js";
 
-export type MutationStatus = "killed" | "survived" | "emit-error" | "typecheck-error";
+export type MutationStatus = "killed" | "survived" | "emit-error" | "typecheck-error" | "runtime-error";
 
 export interface ClauseMutationResult {
   fn: string;
@@ -54,6 +56,7 @@ export interface MutationReport {
     survived: number;
     emitError: number;
     typecheckError: number;
+    runtimeError: number;
   };
   results: ClauseMutationResult[];
 }
@@ -102,6 +105,12 @@ function commonAncestorDir(paths: string[]): string {
   return joined || path.sep;
 }
 
+function spawnOutput(res: ReturnType<typeof spawnSync>): string {
+  const combined = ((res.stdout ? String(res.stdout) : "") + (res.stderr ? String(res.stderr) : "")).trim();
+  if (combined) return combined;
+  return res.error ? res.error.message : `quint exited with status ${res.status ?? "null"}`;
+}
+
 function runQuintOnSandbox(
   sandboxSpec: string,
   sandboxContracts: string,
@@ -119,12 +128,12 @@ function runQuintOnSandbox(
 ): { kind: "ok" | "violation" | "typecheck-error" | "error"; output: string; steps?: number } {
   const tc = spawnSync("quint", ["typecheck", sandboxSpec], { encoding: "utf8" });
   if (tc.status !== 0) {
-    return { kind: "typecheck-error", output: ((tc.stdout || "") + (tc.stderr || "")).trim() };
+    return { kind: "typecheck-error", output: spawnOutput(tc) };
   }
   // Ensure contracts file itself also typechecks cleanly
   const tcContracts = spawnSync("quint", ["typecheck", sandboxContracts], { encoding: "utf8" });
   if (tcContracts.status !== 0) {
-    return { kind: "typecheck-error", output: ((tcContracts.stdout || "") + (tcContracts.stderr || "")).trim() };
+    return { kind: "typecheck-error", output: spawnOutput(tcContracts) };
   }
 
   const args =
@@ -152,7 +161,7 @@ function runQuintOnSandbox(
   if (opts.main) args.push("--main", opts.main);
 
   const run = spawnSync("quint", args, { encoding: "utf8" });
-  const output = ((run.stdout || "") + (run.stderr || "")).trim();
+  const output = spawnOutput(run);
   if (run.status === 0) {
     return { kind: "ok", output };
   }
@@ -354,7 +363,7 @@ export function mutateContracts(options: MutateContractsOptions): MutationReport
         invariant: options.invariant,
         baselineOk: false,
         baselineError: baselineRun.output,
-        summary: { total: 0, killed: 0, survived: 0, emitError: 0, typecheckError: 0 },
+        summary: { total: 0, killed: 0, survived: 0, emitError: 0, typecheckError: 0, runtimeError: 0 },
         results: [],
       };
     }
@@ -432,7 +441,7 @@ export function mutateContracts(options: MutateContractsOptions): MutationReport
             status: "survived",
             durationMs,
           });
-        } else {
+        } else if (run.kind === "typecheck-error") {
           results.push({
             fn: fn.name,
             clauseIndex: cand.clauseIndex,
@@ -440,6 +449,17 @@ export function mutateContracts(options: MutateContractsOptions): MutationReport
             clauseLabel: cand.clauseLabel,
             clausePreview: cand.clausePreview,
             status: "typecheck-error",
+            durationMs,
+            detail: run.output,
+          });
+        } else {
+          results.push({
+            fn: fn.name,
+            clauseIndex: cand.clauseIndex,
+            subClauseIndex: cand.subClauseIndex,
+            clauseLabel: cand.clauseLabel,
+            clausePreview: cand.clausePreview,
+            status: "runtime-error",
             durationMs,
             detail: run.output,
           });
@@ -453,6 +473,7 @@ export function mutateContracts(options: MutateContractsOptions): MutationReport
       survived: results.filter(r => r.status === "survived").length,
       emitError: results.filter(r => r.status === "emit-error").length,
       typecheckError: results.filter(r => r.status === "typecheck-error").length,
+      runtimeError: results.filter(r => r.status === "runtime-error").length,
     };
 
     return {

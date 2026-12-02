@@ -1,7 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import { mutateContracts } from "../src/mutate.js";
 
@@ -97,4 +98,92 @@ test("mutateContracts splits definitional boolean conjunctions into sub-conjunct
   assert.ok(deadlineConjunct, `expected leaseUntil conjunct in report: ${JSON.stringify(report.results)}`);
   assert.equal(deadlineConjunct.status, "killed");
   assert.ok(deadlineConjunct.counterexampleSteps && deadlineConjunct.counterexampleSteps > 0);
+});
+
+test("mutateContracts classifies Quint runtime errors as runtime-error (not typecheck-error) and CLI prints reason", (t) => {
+  if (!hasQuint()) {
+    t.skip("quint CLI unavailable");
+    return;
+  }
+
+  const root = mkdtempSync(path.join(tmpdir(), "lsq-mutate-runtime-"));
+  try {
+    mkdirSync(path.join(root, "src"));
+    mkdirSync(path.join(root, "specs"));
+    const sourcePath = path.join(root, "src/singleton.ts");
+    const specPath = path.join(root, "specs/singleton.qnt");
+
+    writeFileSync(
+      sourcePath,
+      [
+        "export function wrap(x: number): number[] {",
+        "  //@ ensures \\result.length === 1",
+        "  //@ ensures \\result[0] === x",
+        "  return [x];",
+        "}",
+        "",
+      ].join("\n"),
+    );
+
+    writeFileSync(
+      specPath,
+      [
+        "module singleton {",
+        '  import singleton_contracts.* from "../src/singleton.contracts"',
+        "  var xs: List[int]",
+        "  action init = { xs' = [1] }",
+        "  action step = {",
+        "    val cands = Set([], [1], [2]).filter(r => wrap_ensures(1, r))",
+        "    nondet picked = cands.oneOf()",
+        "    xs' = picked",
+        "  }",
+        "  val Inv = xs == [1]",
+        "}",
+        "",
+      ].join("\n"),
+    );
+
+    const report = mutateContracts({
+      sourcePath,
+      specPath,
+      main: "singleton",
+      invariant: "Inv",
+      maxSamples: 20,
+      maxSteps: 5,
+      seed: "0x42",
+    });
+
+    assert.equal(report.baselineOk, true, report.baselineError);
+    assert.equal(report.summary.total, 2);
+    assert.equal(report.summary.typecheckError, 0);
+    assert.equal(report.summary.runtimeError, 1);
+    assert.equal(report.summary.killed, 1);
+
+    const lenClause = report.results.find(r => r.clauseIndex === 0);
+    const elemClause = report.results.find(r => r.clauseIndex === 1);
+    assert.equal(lenClause?.status, "runtime-error");
+    assert.ok(lenClause?.detail && lenClause.detail.length > 0, "expected runtime error detail");
+    assert.equal(elemClause?.status, "killed");
+
+    // Verify CLI output shows [runtime-error  ] with a concise reason and summary count
+    const cliOut = execFileSync(
+      process.execPath,
+      [
+        path.resolve("dist/cli.js"),
+        "mutate",
+        sourcePath,
+        `--spec=${specPath}`,
+        "--main=singleton",
+        "--invariant=Inv",
+        "--max-samples=20",
+        "--max-steps=5",
+        "--seed=0x42",
+      ],
+      { encoding: "utf8" },
+    );
+    assert.match(cliOut, /\[runtime-error\s+\]\s+wrap\[0\].*—\s+\S+/);
+    assert.match(cliOut, /1 runtime-error/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });

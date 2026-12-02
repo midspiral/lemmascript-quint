@@ -221,12 +221,16 @@ export function runCli(argv: string[]): void {
       for (const r of report.results) {
         const tag = r.status.padEnd(15);
         const label = r.clauseLabel ?? `${r.fn}[${r.clauseIndex}]`;
-        const extra = r.counterexampleSteps ? ` (${r.counterexampleSteps}-state counterexample)` : "";
+        const extra = r.counterexampleSteps
+          ? ` (${r.counterexampleSteps}-state counterexample)`
+          : r.detail && (r.status === "emit-error" || r.status === "typecheck-error" || r.status === "runtime-error")
+            ? ` — ${firstErrorLine(r.detail)}`
+            : "";
         console.log(`  [${tag}] ${label}  ${r.clausePreview}${extra}  (${r.durationMs}ms)`);
       }
       const s = report.summary;
       console.log(
-        `Summary: ${s.total} clauses tested — ${s.killed} killed, ${s.survived} survived, ${s.emitError} emit-error, ${s.typecheckError} typecheck-error`,
+        `Summary: ${s.total} clauses tested — ${s.killed} killed, ${s.survived} survived, ${s.emitError} emit-error, ${s.typecheckError} typecheck-error, ${s.runtimeError} runtime-error`,
       );
     }
     if (!report.baselineOk) process.exit(1);
@@ -235,6 +239,15 @@ export function runCli(argv: string[]): void {
 
   console.error(`Unknown command: ${cmd}`);
   usage();
+}
+
+function firstErrorLine(detail: string): string {
+  const lines = detail
+    .split(/\r?\n/)
+    .map(l => l.trim())
+    .filter(Boolean);
+  const preferred = lines.find(l => /(?:^error:|Error\b|QNT\d+)/i.test(l)) ?? lines[0] ?? "";
+  return preferred.length > 120 ? preferred.slice(0, 117) + "..." : preferred;
 }
 
 function isMainModule(): boolean {
