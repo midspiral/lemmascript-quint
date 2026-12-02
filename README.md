@@ -1,6 +1,6 @@
 # `lemmascript-quint`
 
-Satellite package connecting **LemmaScript** (unbounded Hoare-logic proofs on TypeScript) and **Quint** (multi-actor temporal protocol checking & model-based testing (MBT)).
+Satellite package connecting [**LemmaScript**](https://lemmascript.org/) (unbounded Hoare-logic proofs on TypeScript) and [**Quint**](https://quint.sh/) (multi-actor temporal protocol checking & model-based testing (MBT)).
 
 - **Introductory blog post:** [BLOG.md](BLOG.md) — motivation, architecture, real bugs caught, and walkthrough across all 4 case studies.
 - **Plain-English translation reference:** [TRANSLATION.md](TRANSLATION.md)
