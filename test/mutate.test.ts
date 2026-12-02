@@ -259,3 +259,102 @@ test("mutateContracts copies sibling .contracts.qnt files for multi-module specs
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("mutateContracts supports --include to scope emission and mutation to selected functions", (t) => {
+  if (!hasQuint()) {
+    t.skip("quint CLI unavailable");
+    return;
+  }
+
+  const root = mkdtempSync(path.join(tmpdir(), "lsq-mutate-include-"));
+  try {
+    mkdirSync(path.join(root, "src"));
+    mkdirSync(path.join(root, "specs"));
+    const sourcePath = path.join(root, "src/mixed.ts");
+    const specPath = path.join(root, "specs/mixed.qnt");
+
+    // Contains an un-lowerable imperative pure helper referenced by `legacy` alongside `clamp`
+    writeFileSync(
+      sourcePath,
+      [
+        "//@ pure",
+        "export function sumLoop(xs: number[]): number {",
+        "  //@ ensures \\result >= 0",
+        "  let s = 0;",
+        "  for (let i = 0; i < xs.length; i++) {",
+        "    //@ invariant 0 <= i && i <= xs.length",
+        "    //@ invariant s >= 0",
+        "    if (xs[i] > 0) s += xs[i];",
+        "  }",
+        "  return s;",
+        "}",
+        "",
+        "export function legacy(xs: number[]): boolean {",
+        "  //@ ensures \\result ==> sumLoop(xs) >= 0",
+        "  return sumLoop(xs) >= 0;",
+        "}",
+        "",
+        "export function clamp(x: number): number {",
+        "  //@ ensures \\result === 0 || \\result === 1",
+        "  //@ ensures x > 0 ==> \\result === 1",
+        "  return x > 0 ? 1 : 0;",
+        "}",
+        "",
+      ].join("\n"),
+    );
+
+    writeFileSync(
+      specPath,
+      [
+        "module mixed {",
+        '  import mixed_contracts.* from "../src/mixed.contracts"',
+        "  var out: int",
+        "  action init = { out' = 1 }",
+        "  action step = {",
+        "    nondet c = clamp_valid(5).oneOf()",
+        "    out' = c",
+        "  }",
+        "  val Inv = out == 1",
+        "}",
+        "",
+      ].join("\n"),
+    );
+
+    const report = mutateContracts({
+      sourcePath,
+      specPath,
+      main: "mixed",
+      invariant: "Inv",
+      include: ["clamp"],
+      maxSamples: 30,
+      maxSteps: 5,
+      seed: "0x42",
+    });
+
+    assert.equal(report.baselineOk, true, report.baselineError);
+    assert.equal(report.summary.total, 2);
+    assert.ok(report.results.every(r => r.fn === "clamp"));
+    assert.equal(report.results.find(r => r.clauseIndex === 1)?.status, "killed");
+
+    // Also verify the CLI accepts --include=clamp
+    const cliOut = execFileSync(
+      process.execPath,
+      [
+        path.resolve("dist/cli.js"),
+        "mutate",
+        sourcePath,
+        `--spec=${specPath}`,
+        "--main=mixed",
+        "--invariant=Inv",
+        "--include=clamp",
+        "--max-samples=30",
+        "--max-steps=5",
+        "--seed=0x42",
+      ],
+      { encoding: "utf8" },
+    );
+    assert.match(cliOut, /\[killed\s+\]\s+clamp\[1\]/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

@@ -32,7 +32,7 @@ function usage(exitCode = 1): never {
   log("  lemmascript-quint emit <file.ts> [--out=<path>] [--module=<name>] [--include=a,b] [--allow-omitted] [--no-bodies] [--manifest=<path>] [--lsc=<path>]");
   log("  lemmascript-quint check <file.ts> [same flags as emit]   (emit + quint typecheck)");
   log("  lemmascript-quint verify <spec.qnt> --invariant=<Inv> [--main=<mod>] [--max-steps=10] [--verifier=apalache|tlc] [--out-itf=<path>]");
-  log("  lemmascript-quint mutate <file.ts> --spec=<spec.qnt> --invariant=<Inv> [--main=<mod>] [--fn=a,b] [--mode=simulate|verify] [--verifier=apalache|tlc] [--max-samples=200] [--max-steps=30] [--seed=0x42] [--json] [--lsc=<path>]");
+  log("  lemmascript-quint mutate <file.ts> --spec=<spec.qnt> --invariant=<Inv> [--main=<mod>] [--include=a,b] [--fn=a,b] [--mode=simulate|verify] [--verifier=apalache|tlc] [--max-samples=200] [--max-steps=30] [--seed=0x42] [--json] [--lsc=<path>]");
   log("  lemmascript-quint --version | --help");
   process.exit(exitCode);
 }
@@ -176,6 +176,7 @@ export function runCli(argv: string[]): void {
     const invariant = getFlagValue(args, "--invariant=");
     const main = getFlagValue(args, "--main=");
     const contractsPath = getFlagValue(args, "--contracts=");
+    const includeRaw = getFlagValue(args, "--include=");
     const fnRaw = getFlagValue(args, "--fn=");
     const modeRaw = getFlagValue(args, "--mode=");
     const verifierRaw = getFlagValue(args, "--verifier=");
@@ -201,6 +202,7 @@ export function runCli(argv: string[]): void {
       invariant,
       main,
       contractsPath,
+      include: includeRaw ? includeRaw.split(",").map(s => s.trim()).filter(Boolean) : undefined,
       functions: fnRaw ? fnRaw.split(",").map(s => s.trim()).filter(Boolean) : undefined,
       mode,
       verifier,

@@ -72,7 +72,9 @@ export interface MutateContractsOptions {
   main?: string;
   /** Optional path where the generated `.contracts.qnt` lives (default: `<dir>/<base>.contracts.qnt`). */
   contractsPath?: string;
-  /** Optional list of function names to mutate (default: all functions with `ensures`). */
+  /** Optional list of function names to emit into `.contracts.qnt` (passed through to `emitQuintFile`). */
+  include?: string[];
+  /** Optional list of function names to mutate (default: all emitted functions with `ensures`). */
   functions?: string[];
   /** Number of Quint simulation samples per mutation (default: 200). */
   maxSamples?: number;
@@ -329,8 +331,9 @@ export function mutateContracts(options: MutateContractsOptions): MutationReport
   const seed = options.seed ?? "0x42";
   const backend = options.backend ?? "typescript";
 
+  const emitOpts = options.include ? { include: options.include } : undefined;
   const typed = loadTypedInfo(absSource, { lscPath: options.lscPath, bodies: true, cwd });
-  const baselineQnt = emitQuintFile(typed, path.basename(absSource));
+  const baselineQnt = emitQuintFile(typed, path.basename(absSource), emitOpts);
 
   // Build an isolated temp workspace preserving the relative path between spec and contracts.
   const ancestor = commonAncestorDir([path.dirname(absSpec), path.dirname(absContracts)]);
@@ -379,6 +382,7 @@ export function mutateContracts(options: MutateContractsOptions): MutationReport
     }
 
     // 2. Clause-by-clause mutations
+    const includeSet = options.include ? new Set(options.include) : null;
     const fnFilter = options.functions ? new Set(options.functions) : null;
     const results: ClauseMutationResult[] = [];
 
@@ -386,6 +390,7 @@ export function mutateContracts(options: MutateContractsOptions): MutationReport
       const fn = typed.functions[fIdx];
       if (fn.ensures.length === 0) continue;
       if (fnFilter && !fnFilter.has(fn.name)) continue;
+      if (!fnFilter && includeSet && !includeSet.has(fn.name)) continue;
 
       const previews = extractClausePreviews(baselineQnt, fn.name);
       const candidates = buildFunctionMutations(fn.name, fn.ensures, previews);
@@ -402,7 +407,7 @@ export function mutateContracts(options: MutateContractsOptions): MutationReport
 
         let mutatedQnt: string;
         try {
-          mutatedQnt = emitQuintFile(mutated, path.basename(absSource));
+          mutatedQnt = emitQuintFile(mutated, path.basename(absSource), emitOpts);
         } catch (err) {
           results.push({
             fn: fn.name,
