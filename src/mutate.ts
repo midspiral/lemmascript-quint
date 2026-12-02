@@ -20,7 +20,7 @@
  */
 
 import { spawnSync } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { emitQuintFile, QuintEmitError } from "./emit.js";
@@ -345,6 +345,16 @@ export function mutateContracts(options: MutateContractsOptions): MutationReport
     mkdirSync(path.dirname(sandboxContracts), { recursive: true });
     // Copy the directory containing specPath in case the spec imports sibling `.qnt` files.
     cpSync(path.dirname(absSpec), path.dirname(sandboxSpec), { recursive: true });
+    // Copy sibling `.qnt` files alongside contractsPath (e.g. other `.contracts.qnt` modules
+    // imported by multi-module specs) before overwriting sandboxContracts.
+    const contractsDir = path.dirname(absContracts);
+    if (existsSync(contractsDir)) {
+      for (const entry of readdirSync(contractsDir, { withFileTypes: true })) {
+        if (entry.isFile() && entry.name.endsWith(".qnt")) {
+          cpSync(path.join(contractsDir, entry.name), path.join(path.dirname(sandboxContracts), entry.name));
+        }
+      }
+    }
 
     // 1. Baseline check
     writeFileSync(sandboxContracts, baselineQnt);

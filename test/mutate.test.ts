@@ -187,3 +187,75 @@ test("mutateContracts classifies Quint runtime errors as runtime-error (not type
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("mutateContracts copies sibling .contracts.qnt files for multi-module specs", (t) => {
+  if (!hasQuint()) {
+    t.skip("quint CLI unavailable");
+    return;
+  }
+
+  const root = mkdtempSync(path.join(tmpdir(), "lsq-mutate-sibling-"));
+  try {
+    mkdirSync(path.join(root, "src"));
+    mkdirSync(path.join(root, "specs"));
+    const aPath = path.join(root, "src/a.ts");
+    const bContractsPath = path.join(root, "src/b.contracts.qnt");
+    const specPath = path.join(root, "specs/combined.qnt");
+
+    writeFileSync(
+      aPath,
+      [
+        "export function clamp(x: number): number {",
+        "  //@ ensures \\result === 0 || \\result === 1",
+        "  //@ ensures x > 0 ==> \\result === 1",
+        "  return x > 0 ? 1 : 0;",
+        "}",
+        "",
+      ].join("\n"),
+    );
+
+    writeFileSync(
+      bContractsPath,
+      [
+        "module b_contracts {",
+        "  pure def helper(v: int): int = v + 1",
+        "}",
+        "",
+      ].join("\n"),
+    );
+
+    writeFileSync(
+      specPath,
+      [
+        "module combined {",
+        '  import a_contracts.* from "../src/a.contracts"',
+        '  import b_contracts.* from "../src/b.contracts"',
+        "  var out: int",
+        "  action init = { out' = helper(1) }",
+        "  action step = {",
+        "    nondet c = clamp_valid(5).oneOf()",
+        "    out' = helper(c)",
+        "  }",
+        "  val PosInv = out == 2",
+        "}",
+        "",
+      ].join("\n"),
+    );
+
+    const report = mutateContracts({
+      sourcePath: aPath,
+      specPath,
+      main: "combined",
+      invariant: "PosInv",
+      maxSamples: 30,
+      maxSteps: 5,
+      seed: "0x42",
+    });
+
+    assert.equal(report.baselineOk, true, report.baselineError);
+    const posClause = report.results.find(r => r.clauseIndex === 1);
+    assert.equal(posClause?.status, "killed");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
