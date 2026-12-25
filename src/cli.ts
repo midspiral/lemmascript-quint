@@ -29,10 +29,10 @@ function readPackageVersion(): string {
 function usage(exitCode = 1): never {
   const log = exitCode === 0 ? console.log : console.error;
   log("Usage:");
-  log("  lemmascript-quint emit <file.ts> [--out=<path>] [--module=<name>] [--include=a,b] [--allow-omitted] [--no-bodies] [--manifest=<path>] [--lsc=<path>]");
+  log("  lemmascript-quint emit <file.ts> [--out=<path>] [--module=<name>] [--include=a,b] [--candidates=a,b] [--allow-omitted] [--no-bodies] [--manifest=<path>] [--lsc=<path>]");
   log("  lemmascript-quint check <file.ts> [same flags as emit]   (emit + quint typecheck)");
   log("  lemmascript-quint verify <spec.qnt> --invariant=<Inv> [--main=<mod>] [--max-steps=10] [--verifier=apalache|tlc] [--out-itf=<path>]");
-  log("  lemmascript-quint mutate <file.ts> --spec=<spec.qnt> --invariant=<Inv> [--main=<mod>] [--include=a,b] [--fn=a,b] [--mode=simulate|verify] [--verifier=apalache|tlc] [--max-samples=200] [--max-steps=30] [--seed=0x42] [--json] [--lsc=<path>]");
+  log("  lemmascript-quint mutate <file.ts> --spec=<spec.qnt> --invariant=<Inv> [--main=<mod>] [--include=a,b] [--candidates=a,b] [--fn=a,b] [--mode=simulate|verify] [--verifier=apalache|tlc] [--max-samples=200] [--max-steps=30] [--seed=0x42] [--json] [--lsc=<path>]");
   log("  lemmascript-quint --version | --help");
   process.exit(exitCode);
 }
@@ -50,6 +50,16 @@ function hasFlag(args: string[], name: string): boolean {
   if (idx < 0) return false;
   args.splice(idx, 1);
   return true;
+}
+
+function parseCsvFlag(raw: string | undefined, flagName: string): string[] | undefined {
+  if (raw === undefined) return undefined;
+  const values = raw.split(",").map(s => s.trim()).filter(Boolean);
+  if (values.length === 0) {
+    console.error(`${flagName} requires at least one function name`);
+    process.exit(1);
+  }
+  return values;
 }
 
 function runQuintOrExit(quintArgs: string[], onFailure?: () => void): void {
@@ -80,6 +90,7 @@ export function runCli(argv: string[]): void {
     const outOverride = getFlagValue(args, "--out=");
     const moduleName = getFlagValue(args, "--module=");
     const includeRaw = getFlagValue(args, "--include=");
+    const candidatesRaw = getFlagValue(args, "--candidates=");
     const manifestPath = getFlagValue(args, "--manifest=");
     const configPath = getFlagValue(args, "--config=");
     const allowOmitted = hasFlag(args, "--allow-omitted");
@@ -100,10 +111,12 @@ export function runCli(argv: string[]): void {
 
     const typed = loadTypedInfo(absPath, { lscPath, bodies: !noBodies, configPath });
     const include = includeRaw ? includeRaw.split(",").map(s => s.trim()).filter(Boolean) : undefined;
+    const candidates = parseCsvFlag(candidatesRaw, "--candidates");
     const res = emitQuint(typed, path.basename(absPath), {
       moduleName,
       strict: !allowOmitted,
       include,
+      candidates,
     });
 
     if (!allowOmitted && res.diagnostics.some(d => d.severity === "error")) {
@@ -177,6 +190,7 @@ export function runCli(argv: string[]): void {
     const main = getFlagValue(args, "--main=");
     const contractsPath = getFlagValue(args, "--contracts=");
     const includeRaw = getFlagValue(args, "--include=");
+    const candidatesRaw = getFlagValue(args, "--candidates=");
     const fnRaw = getFlagValue(args, "--fn=");
     const modeRaw = getFlagValue(args, "--mode=");
     const verifierRaw = getFlagValue(args, "--verifier=");
@@ -195,22 +209,33 @@ export function runCli(argv: string[]): void {
 
     const mode = modeRaw === "verify" ? "verify" : "simulate";
     const verifier = verifierRaw === "tlc" ? "tlc" : "apalache";
+    const candidates = parseCsvFlag(candidatesRaw, "--candidates");
 
-    const report = mutateContracts({
-      sourcePath: filePath,
-      specPath,
-      invariant,
-      main,
-      contractsPath,
-      include: includeRaw ? includeRaw.split(",").map(s => s.trim()).filter(Boolean) : undefined,
-      functions: fnRaw ? fnRaw.split(",").map(s => s.trim()).filter(Boolean) : undefined,
-      mode,
-      verifier,
-      maxSamples: maxSamplesRaw ? Number(maxSamplesRaw) : undefined,
-      maxSteps: maxStepsRaw ? Number(maxStepsRaw) : undefined,
-      seed,
-      lscPath,
-    });
+    let report;
+    try {
+      report = mutateContracts({
+        sourcePath: filePath,
+        specPath,
+        invariant,
+        main,
+        contractsPath,
+        include: includeRaw ? includeRaw.split(",").map(s => s.trim()).filter(Boolean) : undefined,
+        candidates,
+        functions: fnRaw ? fnRaw.split(",").map(s => s.trim()).filter(Boolean) : undefined,
+        mode,
+        verifier,
+        maxSamples: maxSamplesRaw ? Number(maxSamplesRaw) : undefined,
+        maxSteps: maxStepsRaw ? Number(maxStepsRaw) : undefined,
+        seed,
+        lscPath,
+      });
+    } catch (err) {
+      if (err instanceof QuintEmitError) {
+        console.error(err.message);
+        process.exit(1);
+      }
+      throw err;
+    }
 
     if (jsonOut) {
       console.log(JSON.stringify(report, null, 2));

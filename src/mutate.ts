@@ -23,7 +23,14 @@ import { spawnSync } from "node:child_process";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { emitQuintFile, QuintEmitError } from "./emit.js";
+import {
+  emitQuintWithMetadata,
+  QuintEmitError,
+  type FrozenCandidateUniverse,
+  type InternalQuintEmitOptions,
+  type QuintEmitMetadata,
+  type QuintEmitResult,
+} from "./emit.js";
 import { loadTypedInfo, type TExpr, type TypedInfoOutput } from "./typed-info.js";
 
 export type MutationStatus = "killed" | "survived" | "emit-error" | "typecheck-error" | "runtime-error";
@@ -74,6 +81,8 @@ export interface MutateContractsOptions {
   contractsPath?: string;
   /** Optional list of function names to emit into `.contracts.qnt` (passed through to `emitQuintFile`). */
   include?: string[];
+  /** Optional list of flat-record function names to generate `<fn>_universe` and `<fn>_candidates` helpers for. */
+  candidates?: string[];
   /** Optional list of function names to mutate (default: all emitted functions with `ensures`). */
   functions?: string[];
   /** Number of Quint simulation samples per mutation (default: 200). */
@@ -315,6 +324,54 @@ function buildFunctionMutations(fnName: string, ensures: TExpr[], previews: stri
   return out;
 }
 
+function emitStrictWithMetadata(
+  mod: TypedInfoOutput,
+  sourceName: string,
+  opts: InternalQuintEmitOptions,
+): QuintEmitResult & { meta: QuintEmitMetadata } {
+  const res = emitQuintWithMetadata(mod, sourceName, opts);
+  if (res.diagnostics.some(d => d.severity === "error")) {
+    throw new QuintEmitError(sourceName, res.diagnostics);
+  }
+  return res;
+}
+
+function computeFrozenTransitiveDeps(
+  universes: Record<string, FrozenCandidateUniverse>,
+  helperCalls: Record<string, string[]>,
+): Map<string, Set<string>> {
+  const out = new Map<string, Set<string>>();
+  for (const [fnName, u] of Object.entries(universes)) {
+    const deps = new Set<string>();
+    const queue = [...u.localDeps];
+    while (queue.length > 0) {
+      const dep = queue.shift()!;
+      if (deps.has(dep)) continue;
+      deps.add(dep);
+      for (const next of helperCalls[dep] ?? []) {
+        if (!deps.has(next)) queue.push(next);
+      }
+    }
+    out.set(fnName, deps);
+  }
+  return out;
+}
+
+function findFrozenDependencyDrift(
+  frozenTransitiveDeps: Map<string, Set<string>>,
+  baselineHelpers: Record<string, string>,
+  mutatedHelpers: Record<string, string>,
+): string | null {
+  for (const [candFn, deps] of frozenTransitiveDeps) {
+    for (const dep of deps) {
+      if (mutatedHelpers[dep] !== baselineHelpers[dep]) {
+        return `Frozen candidate universe '${candFn}_universe' depends on helper '${dep}', whose emitted definition changed under this mutation`;
+      }
+    }
+  }
+  return null;
+}
+
 export function mutateContracts(options: MutateContractsOptions): MutationReport {
   const cwd = options.cwd ?? process.cwd();
   const absSource = path.resolve(cwd, options.sourcePath);
@@ -331,9 +388,23 @@ export function mutateContracts(options: MutateContractsOptions): MutationReport
   const seed = options.seed ?? "0x42";
   const backend = options.backend ?? "typescript";
 
-  const emitOpts = options.include ? { include: options.include } : undefined;
+  const baseEmitOpts: InternalQuintEmitOptions = {};
+  if (options.include) baseEmitOpts.include = options.include;
+  if (options.candidates && options.candidates.length > 0) baseEmitOpts.candidates = options.candidates;
+
   const typed = loadTypedInfo(absSource, { lscPath: options.lscPath, bodies: true, cwd });
-  const baselineQnt = emitQuintFile(typed, path.basename(absSource), emitOpts);
+  const baseline = emitStrictWithMetadata(typed, path.basename(absSource), baseEmitOpts);
+  const baselineQnt = baseline.code;
+  const frozenUniverses = Object.keys(baseline.meta.candidateUniverses).length > 0
+    ? baseline.meta.candidateUniverses
+    : undefined;
+  const frozenTransitiveDeps = computeFrozenTransitiveDeps(
+    baseline.meta.candidateUniverses,
+    baseline.meta.helperCalls,
+  );
+  const mutEmitOpts: InternalQuintEmitOptions = frozenUniverses
+    ? { ...baseEmitOpts, frozenUniverses }
+    : baseEmitOpts;
 
   // Build an isolated temp workspace preserving the relative path between spec and contracts.
   const ancestor = commonAncestorDir([path.dirname(absSpec), path.dirname(absContracts)]);
@@ -407,7 +478,16 @@ export function mutateContracts(options: MutateContractsOptions): MutationReport
 
         let mutatedQnt: string;
         try {
-          mutatedQnt = emitQuintFile(mutated, path.basename(absSource), emitOpts);
+          const mutatedRes = emitStrictWithMetadata(mutated, path.basename(absSource), mutEmitOpts);
+          const driftError = findFrozenDependencyDrift(
+            frozenTransitiveDeps,
+            baseline.meta.helperDefinitions,
+            mutatedRes.meta.helperDefinitions,
+          );
+          if (driftError) {
+            throw new Error(driftError);
+          }
+          mutatedQnt = mutatedRes.code;
         } catch (err) {
           results.push({
             fn: fn.name,
