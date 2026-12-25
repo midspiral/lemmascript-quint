@@ -54,13 +54,13 @@ export interface QuintEmitOptions {
 
 export interface InternalQuintEmitOptions extends QuintEmitOptions {
   /** Precomputed `<fn>_universe` definitions frozen from the original contract before mutation. */
-  frozenUniverses?: Record<string, FrozenCandidateUniverse>;
+  frozenUniverses?: Map<string, FrozenCandidateUniverse>;
 }
 
 export interface QuintEmitMetadata {
-  candidateUniverses: Record<string, FrozenCandidateUniverse>;
-  helperDefinitions: Record<string, string>;
-  helperCalls: Record<string, string[]>;
+  candidateUniverses: Map<string, FrozenCandidateUniverse>;
+  helperDefinitions: Map<string, string>;
+  helperCalls: Map<string, string[]>;
 }
 
 export interface QuintEmitResult {
@@ -232,9 +232,9 @@ class QuintEmitter {
   private emittedOracles: string[] = [];
   private emittedCandidates: string[] = [];
   private emittedSymbols: { name: string; kind: string }[] = [];
-  private candidateUniverses: Record<string, FrozenCandidateUniverse> = {};
-  private helperDefinitions: Record<string, string> = {};
-  private helperCalls: Record<string, Set<string>> = {};
+  private candidateUniverses = new Map<string, FrozenCandidateUniverse>();
+  private helperDefinitions = new Map<string, string>();
+  private helperCalls = new Map<string, Set<string>>();
   private diagnostics: QuintDiagnostic[] = [];
   private renameStack: Map<string, string>[] = [];
   private emittedLocalRefs: { fn: string; section: "requires" | "ensures" | "helper" | "candidates"; callee: string }[] = [];
@@ -282,8 +282,8 @@ class QuintEmitter {
     return safeParamName(name);
   }
 
-  private withRenames<T>(map: Record<string, string>, fn: () => T): T {
-    this.renameStack.push(new Map(Object.entries(map)));
+  private withRenames<T>(map: Map<string, string> | Record<string, string>, fn: () => T): T {
+    this.renameStack.push(map instanceof Map ? new Map(map) : new Map(Object.entries(map)));
     try {
       return fn();
     } finally {
@@ -561,12 +561,12 @@ class QuintEmitter {
   }
 
   private recordHelperMeta(fnName: string, definition: string, callees: Iterable<string>): void {
-    this.helperDefinitions[fnName] = definition;
-    const set = this.helperCalls[fnName] ?? new Set<string>();
+    this.helperDefinitions.set(fnName, definition);
+    const set = this.helperCalls.get(fnName) ?? new Set<string>();
     for (const c of callees) {
       if (c !== fnName) set.add(c);
     }
-    this.helperCalls[fnName] = set;
+    this.helperCalls.set(fnName, set);
   }
 
   private extractIntDomain(v: string, guard: TExpr): { domain: string; extra: TExpr[] } | null {
@@ -811,7 +811,7 @@ class QuintEmitter {
           if (right.ty?.kind === "array") return `${r}.indices().exists(_idx => (${r}[_idx] == ${l}))`;
           throw new Error(`Unsupported 'in' target type '${right.ty?.kind}' in Quint contract emitter`);
         }
-        const op = QUINT_BINOPS[e.op as string];
+        const op = Object.hasOwn(QUINT_BINOPS, e.op as string) ? QUINT_BINOPS[e.op as string] : undefined;
         if (!op) {
           throw new Error(`Unsupported binary operator '${e.op}' in Quint contract emitter`);
         }
@@ -1426,7 +1426,7 @@ class QuintEmitter {
       const refs = new Set<string>();
       for (const r of cur.requires) this.collectLocalCalls(r, refs);
       for (const e of cur.ensures) this.collectLocalCalls(e, refs);
-      const frozen = this.options.frozenUniverses?.[cur.name];
+      const frozen = this.options.frozenUniverses?.get(cur.name);
       if (frozen) {
         for (const dep of frozen.localDeps) refs.add(dep);
       }
@@ -1546,12 +1546,42 @@ class QuintEmitter {
     return fieldExprs;
   }
 
+  private collectModuleScopeNames(): Set<string> {
+    const names = new Set<string>();
+    for (const fn of this.mod.functions) {
+      names.add(fn.name);
+      names.add(`${fn.name}_requires`);
+      names.add(`${fn.name}_ensures`);
+      names.add(`${fn.name}_valid`);
+      names.add(`${fn.name}_universe`);
+      names.add(`${fn.name}_candidates`);
+    }
+    for (const td of this.mod.typeDecls) {
+      names.add(td.name);
+      const u = this.unions.get(td.name);
+      if (u && td.variants) {
+        for (const v of td.variants) {
+          const ctor = u.ctorName.get(v.name);
+          if (ctor) names.add(ctor);
+          names.add(`${td.name}_is_${sanitizeIdent(v.name)}`);
+        }
+        for (const fname of u.fieldOwners.keys()) {
+          names.add(`${td.name}_${sanitizeIdent(fname)}`);
+        }
+      }
+    }
+    for (const sym of this.emittedSymbols) {
+      names.add(sym.name);
+    }
+    return names;
+  }
+
   private emitCandidateHelpers(
     fn: TypedFnInfo,
     paramSig: string,
     paramCall: string,
     retTy: string,
-    paramRenames: Record<string, string>,
+    paramRenames: Map<string, string>,
     ensuresEmitted: boolean,
   ): string[] {
     const out: string[] = [];
@@ -1564,7 +1594,13 @@ class QuintEmitter {
       throw new Error(`Candidate generation requires '${fn.name}_ensures' to emit cleanly`);
     }
 
-    const frozen = this.options.frozenUniverses?.[fn.name];
+    const baseUsedNames = this.collectModuleScopeNames();
+    for (const p of fn.params) {
+      baseUsedNames.add(p.name);
+      baseUsedNames.add(safeParamName(p.name));
+    }
+
+    const frozen = this.options.frozenUniverses?.get(fn.name);
     let universeCode: string;
     let localDeps: string[];
 
@@ -1582,7 +1618,7 @@ class QuintEmitter {
     } else {
       const fieldExprs = this.extractCandidateFieldExprs(fn, recordDecl);
       const fields = recordDecl.fields!;
-      const usedNames = new Set(fn.params.map(p => safeParamName(p.name)));
+      const usedNames = new Set(baseUsedNames);
       const exactVar = this.freshLocalName("_exact", usedNames);
       const startsVar = this.freshLocalName("_starts", usedNames);
       const baseVar = this.freshLocalName("_b", usedNames);
@@ -1610,8 +1646,11 @@ class QuintEmitter {
         return idx === 0 ? `        ${mapped}` : `          .union(${mapped})`;
       });
 
+      const universeDecl = paramSig
+        ? `  pure def ${fn.name}_universe(${paramSig}): Set[${retTy}] = {`
+        : `  pure val ${fn.name}_universe: Set[${retTy}] = {`;
       const uLines: string[] = [
-        `  pure def ${fn.name}_universe(${paramSig}): Set[${retTy}] = {`,
+        universeDecl,
         `    val ${exactVar} = {`,
         ...exactFields.map((line, i) => `      ${line}${i < exactFields.length - 1 ? "," : ""}`),
         `    }`,
@@ -1629,23 +1668,27 @@ class QuintEmitter {
       localDeps = [...depSet];
     }
 
-    const candUsedNames = new Set(fn.params.map(p => safeParamName(p.name)));
+    const candUsedNames = new Set(baseUsedNames);
     const rVar = this.freshLocalName("_r", candUsedNames);
     const callWithR = paramCall ? `${paramCall}, ${rVar}` : rVar;
+    const candidatesDecl = paramSig
+      ? `  pure def ${fn.name}_candidates(${paramSig}): Set[${retTy}] =`
+      : `  pure val ${fn.name}_candidates: Set[${retTy}] =`;
+    const universeRef = paramCall ? `${fn.name}_universe(${paramCall})` : `${fn.name}_universe`;
 
     out.push(`  // Finite candidate universe derived from ${fn.name}'s LemmaScript contract`);
     out.push(universeCode);
     out.push("");
     out.push(`  // Finite contract-filtered candidates for ${fn.name}`);
-    out.push(`  pure def ${fn.name}_candidates(${paramSig}): Set[${retTy}] =`);
-    out.push(`    ${fn.name}_universe(${paramCall}).filter(${rVar} => ${fn.name}_ensures(${callWithR}))`);
+    out.push(candidatesDecl);
+    out.push(`    ${universeRef}.filter(${rVar} => ${fn.name}_ensures(${callWithR}))`);
     out.push("");
 
-    this.candidateUniverses[fn.name] = {
+    this.candidateUniverses.set(fn.name, {
       code: universeCode,
       localDeps,
       recordName: recordDecl.name,
-    };
+    });
     this.emittedCandidates.push(fn.name);
     this.emittedSymbols.push({ name: `${fn.name}_universe`, kind: "candidate helper" });
     this.emittedSymbols.push({ name: `${fn.name}_candidates`, kind: "candidate helper" });
@@ -1685,8 +1728,8 @@ class QuintEmitter {
     for (const fn of targetFunctions) {
       const hasContracts = fn.requires.length > 0 || fn.ensures.length > 0;
       const wantsCandidates = candidateSet.has(fn.name);
-      const paramRenames: Record<string, string> = {};
-      for (const p of fn.params) paramRenames[p.name] = safeParamName(p.name);
+      const paramRenames = new Map<string, string>();
+      for (const p of fn.params) paramRenames.set(p.name, safeParamName(p.name));
 
       let paramSig: string;
       let retTy: string;
@@ -1760,7 +1803,9 @@ class QuintEmitter {
       if (fn.ensures.length > 0) {
         const resName = fn.params.some(p => p.name === "res") ? "_res" : "res";
         try {
-          const ensStr = this.withRenames({ ...paramRenames, "\\result": resName }, () =>
+          const ensRenames = new Map(paramRenames);
+          ensRenames.set("\\result", resName);
+          const ensStr = this.withRenames(ensRenames, () =>
             fn.ensures.map(e => `(${this.emitExpr(e)})`).join(" and\n    "),
           );
           const ensParams = paramSig ? `${paramSig}, ${resName}: ${retTy}` : `${resName}: ${retTy}`;
@@ -1877,9 +1922,9 @@ class QuintEmitter {
     if (this.emittedCandidates.length > 0) {
       emitted.candidates = [...this.emittedCandidates];
     }
-    const helperCalls: Record<string, string[]> = {};
-    for (const [fnName, callees] of Object.entries(this.helperCalls)) {
-      helperCalls[fnName] = [...callees];
+    const helperCalls = new Map<string, string[]>();
+    for (const [fnName, callees] of this.helperCalls.entries()) {
+      helperCalls.set(fnName, [...callees]);
     }
     return {
       code: lines.join("\n"),
@@ -1887,8 +1932,8 @@ class QuintEmitter {
       diagnostics: [...this.diagnostics],
       emitted,
       meta: {
-        candidateUniverses: { ...this.candidateUniverses },
-        helperDefinitions: { ...this.helperDefinitions },
+        candidateUniverses: new Map(this.candidateUniverses),
+        helperDefinitions: new Map(this.helperDefinitions),
         helperCalls,
       },
     };

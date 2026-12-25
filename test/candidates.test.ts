@@ -15,10 +15,191 @@ import {
 } from "../src/index.js";
 import { emitQuintWithMetadata } from "../src/emit.js";
 
-const FOLIO_CORE = path.resolve("../folio-lemmascript/src/core.ts");
-const FOLIO_CONTRACTS = path.resolve("../folio-lemmascript/src/core.contracts.qnt");
-const FOLIO_SPEC = path.resolve("../folio-lemmascript/specs/folio.qnt");
 const CLI_DIST = path.resolve("dist/cli.js");
+
+// Self-contained Folio-shaped CRDT contract fixture so CI always exercises all acceptance tests
+// without depending on a sibling folio-lemmascript checkout or its handwritten builder.
+const FOLIO_CORE_FIXTURE = `
+export interface Cell {
+  id: string;
+  deleted: boolean;
+  text: string;
+  textClock: number;
+  textActor: bigint;
+  done: boolean;
+  doneClock: number;
+  doneActor: bigint;
+}
+
+export function stampGe(ac: number, aa: bigint, bc: number, ba: bigint): boolean {
+  //@ ensures \\result === (ac > bc || (ac === bc && aa >= ba))
+  return ac > bc || (ac === bc && aa >= ba);
+}
+
+export function compatible(a: Cell, b: Cell): boolean {
+  //@ ensures \\result === ((a.textClock !== b.textClock || a.textActor !== b.textActor || a.text === b.text) && (a.doneClock !== b.doneClock || a.doneActor !== b.doneActor || a.done === b.done))
+  return (a.textClock !== b.textClock || a.textActor !== b.textActor || a.text === b.text)
+    && (a.doneClock !== b.doneClock || a.doneActor !== b.doneActor || a.done === b.done);
+}
+
+export function emptyCell(id: string): Cell {
+  //@ ensures \\result === { id: id, deleted: false, text: "", textClock: 0, textActor: 0n, done: false, doneClock: 0, doneActor: 0n }
+  return { id, deleted: false, text: "", textClock: 0, textActor: 0n, done: false, doneClock: 0, doneActor: 0n };
+}
+
+export function mergeCell(a: Cell, b: Cell): Cell {
+  //@ requires a.id === b.id
+  //@ ensures \\result.id === a.id
+  //@ ensures \\result.deleted === (a.deleted || b.deleted)
+  //@ ensures \\result.text === (stampGe(a.textClock, a.textActor, b.textClock, b.textActor) ? a.text : b.text)
+  //@ ensures \\result.textClock === (stampGe(a.textClock, a.textActor, b.textClock, b.textActor) ? a.textClock : b.textClock)
+  //@ ensures \\result.textActor === (stampGe(a.textClock, a.textActor, b.textClock, b.textActor) ? a.textActor : b.textActor)
+  //@ ensures \\result.done === (stampGe(a.doneClock, a.doneActor, b.doneClock, b.doneActor) ? a.done : b.done)
+  //@ ensures \\result.doneClock === (stampGe(a.doneClock, a.doneActor, b.doneClock, b.doneActor) ? a.doneClock : b.doneClock)
+  //@ ensures \\result.doneActor === (stampGe(a.doneClock, a.doneActor, b.doneClock, b.doneActor) ? a.doneActor : b.doneActor)
+  const t = stampGe(a.textClock, a.textActor, b.textClock, b.textActor);
+  const d = stampGe(a.doneClock, a.doneActor, b.doneClock, b.doneActor);
+  return {
+    id: a.id, deleted: a.deleted || b.deleted,
+    text: t ? a.text : b.text,
+    textClock: t ? a.textClock : b.textClock,
+    textActor: t ? a.textActor : b.textActor,
+    done: d ? a.done : b.done,
+    doneClock: d ? a.doneClock : b.doneClock,
+    doneActor: d ? a.doneActor : b.doneActor,
+  };
+}
+
+export function changeText(c: Cell, text: string, clock: number, actor: bigint): Cell {
+  //@ ensures \\result === (c.deleted ? c : { ...c, text, textClock: clock, textActor: actor })
+  return c.deleted ? c : { ...c, text, textClock: clock, textActor: actor };
+}
+
+export function changeDone(c: Cell, done: boolean, clock: number, actor: bigint): Cell {
+  //@ ensures \\result === (c.deleted ? c : { ...c, done, doneClock: clock, doneActor: actor })
+  return c.deleted ? c : { ...c, done, doneClock: clock, doneActor: actor };
+}
+
+export function deleteCell(c: Cell): Cell {
+  //@ ensures \\result === { ...c, deleted: true }
+  return { ...c, deleted: true };
+}
+`;
+
+// Self-contained Folio protocol snippet containing both the original handwritten candidate builder
+// and generated mergeCell_candidates, plus Folio's compatible / ContractDomain / Safety rules.
+const FOLIO_SPEC_HEADER = `module folio {
+  import core_contracts.* from "../src/core.contracts"
+
+  type Replica = { cells: List[Cell], durable: List[Cell], clock: int, online: bool, alive: bool, removed: Set[str] }
+  type Packet = { id: int, target: int, cells: List[Cell] }
+  type World = { replicas: List[Replica], server: List[Cell], messages: List[Packet], delivered: Set[int], nextId: int, serverRemoved: Set[str] }
+  var state: World
+
+  pure def initialCell(id: str): Cell = { id: id, deleted: false, text: "Item", textClock: 1, textActor: 9, done: false, doneClock: 1, doneActor: 9 }
+  pure val initial = [initialCell("a"), initialCell("b")]
+  pure def max2(a: int, b: int): int = if (a > b) a else b
+  pure def clockOf(xs: List[Cell]): int = xs.foldl(0, (n, c) => max2(n, max2(c.textClock, c.doneClock)))
+  pure def deletions(xs: List[Cell]): Set[str] = xs.indices().filter(i => xs[i].deleted).map(i => xs[i].id)
+
+  pure def candidates(a: Cell, b: Cell): Set[Cell] =
+    mergeCell_candidates(a, b)
+
+  pure def handwritten_candidates(a: Cell, b: Cell): Set[Cell] = {
+    val bundled = Set("a", "b").map(id =>
+      Set(a, b).map(t =>
+        Set(a, b).map(d =>
+          Set(false, true).map(deleted =>
+            { id: id, deleted: deleted, text: t.text, textClock: t.textClock, textActor: t.textActor,
+              done: d.done, doneClock: d.doneClock, doneActor: d.doneActor }
+          )
+        ).flatten()
+      ).flatten()
+    ).flatten()
+    val base = bundled.filter(res => mergeCell_ensures(a, b, res))
+    val unbundled = Set(a, b).map(t =>
+      Set(a, b).map(d => {
+        val c = { id: a.id, deleted: a.deleted or b.deleted,
+          text: t.text, textClock: t.textClock, textActor: t.textActor,
+          done: d.done, doneClock: d.doneClock, doneActor: d.doneActor }
+        Set(
+          { ...c, text: a.text }, { ...c, text: b.text },
+          { ...c, textClock: a.textClock }, { ...c, textClock: b.textClock },
+          { ...c, textActor: a.textActor }, { ...c, textActor: b.textActor },
+          { ...c, done: a.done }, { ...c, done: b.done },
+          { ...c, doneClock: a.doneClock }, { ...c, doneClock: b.doneClock },
+          { ...c, doneActor: a.doneActor }, { ...c, doneActor: b.doneActor }
+        )
+      }).flatten()
+    ).flatten().filter(res => mergeCell_ensures(a, b, res))
+    base.union(unbundled)
+  }
+
+  pure def merged(a: List[Cell], b: List[Cell]): Set[List[Cell]] =
+    candidates(a[0], b[0]).map(x => candidates(a[1], b[1]).map(y => [x, y])).flatten()
+
+  action init = state' = {
+    replicas: [0, 1].foldl([], (acc, _r) => acc.append({ cells: initial, durable: initial, clock: 1, online: true, alive: true, removed: Set() })),
+    server: initial, messages: [], delivered: Set(), nextId: 0, serverRemoved: Set()
+  }
+
+  action rename = {
+    nondet r = 0.to(1).oneOf()
+    nondet i = 0.to(1).oneOf()
+    nondet text = Set("Tea", "Coffee").oneOf()
+    val old = state.replicas[r]
+    val n = old.clock + 1
+    val cell = changeText(old.cells[i], text, n, r + 1)
+    val updated = old.cells.replaceAt(i, cell)
+    all {
+      old.alive, not(old.cells[i].deleted), old.clock < 7,
+      state' = { ...state, replicas: state.replicas.replaceAt(r, { ...old, cells: updated, durable: updated, clock: n }) }
+    }
+  }
+
+  action remove = {
+    nondet r = 0.to(1).oneOf()
+    nondet i = 0.to(1).oneOf()
+    val old = state.replicas[r]
+    val updated = old.cells.replaceAt(i, deleteCell(old.cells[i]))
+    all {
+      old.alive, not(old.cells[i].deleted), old.clock < 7,
+      state' = { ...state, replicas: state.replicas.replaceAt(r, { ...old, cells: updated, durable: updated, clock: old.clock + 1, removed: old.removed.union(Set(old.cells[i].id)) }) }
+    }
+  }
+
+  action send = {
+    nondet r = 0.to(1).oneOf()
+    val old = state.replicas[r]
+    all {
+      old.alive, old.online, state.messages.length() < 6,
+      state' = { ...state, messages: state.messages.append({ id: state.nextId, target: 2, cells: old.cells }), nextId: state.nextId + 1 }
+    }
+  }
+
+  action deliver = {
+    nondet p = state.messages.indices().oneOf()
+    val packet = state.messages[p]
+    nondet result = merged(state.server, packet.cells).oneOf()
+    state' = { ...state, server: result, serverRemoved: state.serverRemoved.union(deletions(packet.cells)), delivered: state.delivered.union(Set(packet.id)) }
+  }
+
+  action step = any { rename, remove, send, deliver }
+
+  val pool = Set(state.server, state.replicas[0].durable, state.replicas[1].durable).union(state.messages.indices().map(i => state.messages[i].cells))
+  val ContractDomain = pool.forall(a => pool.forall(b => 0.to(1).forall(i =>
+    mergeCell_requires(a[i], b[i]) and compatible(a[i], b[i]) and candidates(a[i], b[i]).size() > 0)))
+  val Safety = ContractDomain
+    and state.server[0].id == "a" and state.server[1].id == "b"
+    and state.serverRemoved.subseteq(deletions(state.server))
+    and state.replicas.indices().forall(i => {
+      val r = state.replicas[i]
+      r.durable[0].id == "a" and r.durable[1].id == "b"
+      and r.removed.subseteq(deletions(r.durable))
+      and r.clock >= clockOf(r.durable)
+      and (r.alive implies r.cells == r.durable)
+    })
+`;
 
 function hasQuint(): boolean {
   try {
@@ -66,37 +247,35 @@ function quintTypecheck(qnt: string, fileName: string, t?: { skip: (msg: string)
 }
 
 function extractUniverseBlock(qnt: string, fnName: string): string {
-  const marker = `  pure def ${fnName}_universe(`;
-  const start = qnt.indexOf(marker);
-  assert.notEqual(start, -1, `expected ${fnName}_universe in emitted Quint`);
-  const end = qnt.indexOf("\n  }\n", start);
-  assert.notEqual(end, -1, `expected closing brace for ${fnName}_universe`);
-  return qnt.slice(start, end + "\n  }".length);
+  const re = new RegExp(`  pure (?:def|val) ${fnName}_universe(?:\\([^)]*\\))?: Set\\[[^\\]]+\\] = \\{[\\s\\S]*?\\n  \\}`);
+  const match = qnt.match(re);
+  assert.ok(match, `expected ${fnName}_universe in emitted Quint`);
+  return match[0];
 }
 
 // ── Unflagged backwards compatibility & manifest behavior ────
 
 test("unflagged emission stays unchanged and omits emitted.candidates in result and manifest", () => {
-  if (!existsSync(FOLIO_CORE) || !existsSync(FOLIO_CONTRACTS)) {
-    return;
-  }
-  const typed = loadTypedInfo(FOLIO_CORE, { bodies: false });
-  const plain = emitQuint(typed, "core.ts");
-  assert.equal("candidates" in plain.emitted, false, "emitted.candidates must be omitted when unused");
-  assert.equal(plain.code, readFileSync(FOLIO_CONTRACTS, "utf8"), "unflagged Folio output must be byte-for-byte unchanged");
-  assert.doesNotMatch(plain.code, /_universe|_candidates/);
+  withTempTs("core.ts", FOLIO_CORE_FIXTURE, (srcPath, dir) => {
+    const typed = loadTypedInfo(srcPath, { bodies: false });
+    const plain = emitQuint(typed, "core.ts");
+    const emptyCand = emitQuint(typed, "core.ts", { candidates: [] });
 
-  const withCand = emitQuint(typed, "core.ts", { candidates: ["mergeCell"] });
-  assert.equal(withCand.diagnostics.length, 0);
-  assert.deepEqual(withCand.emitted.candidates, ["mergeCell"]);
-  assert.equal(withCand.emitted.helpers.includes("mergeCell"), false, "must emit no default selector for mergeCell");
-  assert.deepEqual(withCand.emitted.oracles, plain.emitted.oracles, "existing _valid oracles must be preserved");
-  assert.match(withCand.code, /pure def stampGe_valid\(/);
-  assert.match(withCand.code, /pure def compatible_valid\(/);
-  assert.match(withCand.code, /pure def mergeCell_universe\(/);
-  assert.match(withCand.code, /pure def mergeCell_candidates\(/);
+    assert.equal("candidates" in plain.emitted, false, "emitted.candidates must be omitted when unused");
+    assert.equal("candidates" in emptyCand.emitted, false, "emitted.candidates must be omitted when empty");
+    assert.equal(plain.code, emptyCand.code);
+    assert.doesNotMatch(plain.code, /_universe|_candidates/);
 
-  withTempDir("lsq-manifest-", (dir) => {
+    const withCand = emitQuint(typed, "core.ts", { candidates: ["mergeCell"] });
+    assert.equal(withCand.diagnostics.length, 0);
+    assert.deepEqual(withCand.emitted.candidates, ["mergeCell"]);
+    assert.equal(withCand.emitted.helpers.includes("mergeCell"), false, "must emit no default selector for mergeCell");
+    assert.deepEqual(withCand.emitted.oracles, plain.emitted.oracles, "existing _valid oracles must be preserved");
+    assert.match(withCand.code, /pure def stampGe_valid\(/);
+    assert.match(withCand.code, /pure def compatible_valid\(/);
+    assert.match(withCand.code, /pure def mergeCell_universe\(/);
+    assert.match(withCand.code, /pure def mergeCell_candidates\(/);
+
     const plainOut = path.join(dir, "plain.qnt");
     const plainManifest = path.join(dir, "plain.manifest.json");
     const candOut = path.join(dir, "cand.qnt");
@@ -104,7 +283,7 @@ test("unflagged emission stays unchanged and omits emitted.candidates in result 
 
     const r1 = spawnSync(
       process.execPath,
-      [CLI_DIST, "emit", FOLIO_CORE, `--out=${plainOut}`, `--manifest=${plainManifest}`],
+      [CLI_DIST, "emit", srcPath, `--out=${plainOut}`, `--manifest=${plainManifest}`],
       { encoding: "utf8" },
     );
     assert.equal(r1.status, 0, r1.stderr);
@@ -113,12 +292,253 @@ test("unflagged emission stays unchanged and omits emitted.candidates in result 
 
     const r2 = spawnSync(
       process.execPath,
-      [CLI_DIST, "emit", FOLIO_CORE, "--candidates=mergeCell", `--out=${candOut}`, `--manifest=${candManifest}`],
+      [CLI_DIST, "emit", srcPath, "--candidates=mergeCell", `--out=${candOut}`, `--manifest=${candManifest}`],
       { encoding: "utf8" },
     );
     assert.equal(r2.status, 0, r2.stderr);
     const m2 = JSON.parse(readFileSync(candManifest, "utf8")) as { emitted: Record<string, unknown> };
     assert.deepEqual(m2.emitted.candidates, ["mergeCell"]);
+  });
+});
+
+// ── Regression tests for review findings ─────────────────────
+
+test("helpers named after Object.prototype keys (valueOf, toString) do not crash ordinary or candidate emission", (t) => {
+  const src = `
+export interface Box {
+  x: number;
+  label: string;
+}
+
+export function valueOf(n: number): number {
+  //@ ensures \\result === n + 1
+  return n + 1;
+}
+
+export function toString(n: number): number {
+  //@ ensures \\result === valueOf(n) + 1
+  return valueOf(n) + 1;
+}
+
+export function makeBox(n: number, s: string): Box {
+  //@ ensures \\result.x === toString(n)
+  //@ ensures \\result.label === s
+  return { x: toString(n), label: s };
+}
+`;
+  // Ordinary unflagged emission (P1 regression)
+  const plain = compileSource("proto.ts", src);
+  assert.match(plain, /pure def valueOf\(n: int\): int =/);
+  assert.match(plain, /pure def toString\(n: int\): int =/);
+  quintTypecheck(plain, "proto_plain.contracts.qnt", t);
+
+  // With --candidates referencing valueOf transitively
+  const withCand = compileSource("proto.ts", src, { candidates: ["makeBox"] });
+  assert.match(withCand, /pure def makeBox_universe\(/);
+  quintTypecheck(withCand, "proto_cand.contracts.qnt", t);
+
+  // Also ensure a candidate function itself named valueOf works cleanly in emit and mutate
+  if (!hasQuint()) {
+    t.skip("quint CLI unavailable");
+    return;
+  }
+  withTempDir("lsq-proto-mut-", (root) => {
+    mkdirSync(path.join(root, "src"));
+    mkdirSync(path.join(root, "specs"));
+    const sourcePath = path.join(root, "src/valof.ts");
+    const specPath = path.join(root, "specs/valof.qnt");
+    writeFileSync(
+      sourcePath,
+      [
+        "export interface Box { x: number; y: number; }",
+        "export function valueOf(a: Box): Box {",
+        "  //@ ensures \\result.x === a.x",
+        "  //@ ensures \\result.y === a.y",
+        "  return { x: a.x, y: a.y };",
+        "}",
+        "",
+      ].join("\n"),
+    );
+    writeFileSync(
+      specPath,
+      [
+        "module valof {",
+        '  import valof_contracts.* from "../src/valof.contracts"',
+        "  var cur: Box",
+        "  action init = { cur' = { x: 1, y: 2 } }",
+        "  action step = {",
+        "    nondet picked = valueOf_candidates(cur).oneOf()",
+        "    cur' = picked",
+        "  }",
+        "  val Inv = cur.x == 1 and cur.y == 2",
+        "}",
+        "",
+      ].join("\n"),
+    );
+    const report = mutateContracts({
+      sourcePath,
+      specPath,
+      main: "valof",
+      invariant: "Inv",
+      candidates: ["valueOf"],
+      maxSamples: 20,
+      maxSteps: 5,
+      seed: "0x42",
+    });
+    assert.equal(report.baselineOk, true, report.baselineError);
+    assert.equal(report.summary.total, 2);
+    assert.equal(report.summary.killed, 2);
+  });
+});
+
+test("zero-argument record functions emit valid Quint pure vals and work in quint test and mutate", (t) => {
+  const src = `
+export interface Defaults {
+  count: number;
+  flag: boolean;
+  label: string;
+}
+
+export function defaultRecord(): Defaults {
+  //@ ensures \\result.count === 0
+  //@ ensures \\result.flag === false
+  //@ ensures \\result.label === "init"
+  return { count: 0, flag: false, label: "init" };
+}
+`;
+  const qnt = compileSource("zero.ts", src, { candidates: ["defaultRecord"] });
+  assert.match(qnt, /pure val defaultRecord_universe: Set\[Defaults\] = \{/);
+  assert.match(qnt, /pure val defaultRecord_candidates: Set\[Defaults\] =\n    defaultRecord_universe\.filter\(_r => defaultRecord_ensures\(_r\)\)/);
+  quintTypecheck(qnt, "zero.contracts.qnt", t);
+
+  if (!hasQuint()) {
+    t.skip("quint CLI unavailable");
+    return;
+  }
+
+  withTempDir("lsq-zero-run-", (root) => {
+    mkdirSync(path.join(root, "src"));
+    mkdirSync(path.join(root, "specs"));
+    const sourcePath = path.join(root, "src/zero.ts");
+    const contractsPath = path.join(root, "src/zero.contracts.qnt");
+    const specPath = path.join(root, "specs/zero.qnt");
+
+    writeFileSync(sourcePath, src);
+    writeFileSync(contractsPath, qnt);
+    writeFileSync(
+      specPath,
+      [
+        "module zero_spec {",
+        '  import zero_contracts.* from "../src/zero.contracts"',
+        "  var cur: Defaults",
+        '  action init = { cur\' = { count: 0, flag: false, label: "init" } }',
+        "  action step = {",
+        "    nondet picked = defaultRecord_candidates.oneOf()",
+        "    cur' = picked",
+        "  }",
+        '  val Inv = cur.count == 0 and cur.flag == false and cur.label == "init"',
+        "  run checkCandidatesTest = assert(",
+        '    defaultRecord_candidates == Set({ count: 0, flag: false, label: "init" }) and',
+        '    { count: 1, flag: false, label: "init" }.in(defaultRecord_universe)',
+        "  )",
+        "}",
+        "",
+      ].join("\n"),
+    );
+
+    execFileSync("quint", ["typecheck", specPath], { stdio: "pipe" });
+    execFileSync(
+      "quint",
+      ["test", specPath, "--main=zero_spec", "--backend=typescript", "--match=checkCandidatesTest", "--max-samples=1"],
+      { stdio: "pipe" },
+    );
+
+    const report = mutateContracts({
+      sourcePath,
+      specPath,
+      main: "zero_spec",
+      invariant: "Inv",
+      candidates: ["defaultRecord"],
+      maxSamples: 20,
+      maxSteps: 5,
+      seed: "0x42",
+    });
+    assert.equal(report.baselineOk, true, report.baselineError);
+    assert.equal(report.summary.total, 3);
+    assert.equal(report.summary.killed, 3);
+  });
+});
+
+test("user-defined helpers named _exact, _starts, _b, _v, _r do not collide with generated local bindings", (t) => {
+  const src = `
+export interface Point {
+  x: number;
+  y: number;
+}
+
+export function _exact(n: number): number {
+  //@ ensures \\result === n + 10
+  return n + 10;
+}
+
+export function _starts(n: number): number {
+  //@ ensures \\result === n + 20
+  return n + 20;
+}
+
+export function _b(n: number): number {
+  //@ ensures \\result === n + 1
+  return n + 1;
+}
+
+export function _v(n: number): number {
+  //@ ensures \\result === n + 2
+  return n + 2;
+}
+
+export function _r(n: number): number {
+  //@ ensures \\result === n + 3
+  return n + 3;
+}
+
+export function buildPoint(n: number): Point {
+  //@ ensures \\result.x === _exact(_b(n))
+  //@ ensures \\result.y === _starts(_v(_r(n)))
+  return { x: _exact(_b(n)), y: _starts(_v(_r(n))) };
+}
+`;
+  const qnt = compileSource("shadow.ts", src, { candidates: ["buildPoint"] });
+  assert.match(qnt, /val __exact = \{/);
+  assert.match(qnt, /val __starts = Set\(__exact\)/);
+  assert.match(qnt, /__starts\.map\(__b =>/);
+  assert.match(qnt, /\.map\(__v => \{ \.\.\.__b, x: __v \}\)/);
+  assert.match(qnt, /\.filter\(__r => buildPoint_ensures\(n, __r\)\)/);
+  quintTypecheck(qnt, "shadow.contracts.qnt", t);
+
+  if (!hasQuint()) {
+    t.skip("quint CLI unavailable");
+    return;
+  }
+
+  withTempDir("lsq-shadow-run-", (root) => {
+    const contractsPath = path.join(root, "shadow.contracts.qnt");
+    const specPath = path.join(root, "shadow_test.qnt");
+    writeFileSync(contractsPath, qnt);
+    writeFileSync(
+      specPath,
+      [
+        "module shadow_test {",
+        '  import shadow_contracts.* from "./shadow.contracts"',
+        "  run evalBuildPoint = assert(buildPoint_candidates(1) == Set({ x: 12, y: 26 }))",
+        "}",
+        "",
+      ].join("\n"),
+    );
+    execFileSync(
+      "quint",
+      ["test", specPath, "--main=shadow_test", "--backend=typescript", "--match=evalBuildPoint", "--max-samples=1"],
+      { stdio: "pipe" },
+    );
   });
 });
 
@@ -428,10 +848,10 @@ export function foo(xs: number[]): R {
 
   // 14. CLI rejects empty --candidates= and removes stale output on error
   withTempTs(
-    "u13.ts",
+    "u14.ts",
     `export function ok(x: number): boolean {\n  //@ ensures \\result === (x > 0)\n  return x > 0;\n}\n`,
     (srcPath, dir) => {
-      const stale = path.join(dir, "u13.contracts.qnt");
+      const stale = path.join(dir, "u14.contracts.qnt");
       writeFileSync(stale, "// stale\n");
 
       const emptyFlag = spawnSync(process.execPath, [CLI_DIST, "emit", srcPath, "--candidates="], {
@@ -452,36 +872,34 @@ export function foo(xs: number[]): R {
 // ── Freezing _universe across all 8 Folio mergeCell mutations ──
 
 test("all 8 Folio mergeCell mutations preserve identical mergeCell_universe definitions", (t) => {
-  if (!existsSync(FOLIO_CORE)) {
-    t.skip("folio-lemmascript sibling checkout not present");
-    return;
-  }
-  const typed = loadTypedInfo(FOLIO_CORE, { bodies: true });
-  const baseline = emitQuintWithMetadata(typed, "core.ts", { candidates: ["mergeCell"] });
-  assert.equal(baseline.diagnostics.length, 0);
-  const baseUniverse = extractUniverseBlock(baseline.code, "mergeCell");
+  withTempTs("core.ts", FOLIO_CORE_FIXTURE, (srcPath) => {
+    const typed = loadTypedInfo(srcPath, { bodies: true });
+    const baseline = emitQuintWithMetadata(typed, "core.ts", { candidates: ["mergeCell"] });
+    assert.equal(baseline.diagnostics.length, 0);
+    const baseUniverse = extractUniverseBlock(baseline.code, "mergeCell");
 
-  const mergeIdx = typed.functions.findIndex(f => f.name === "mergeCell");
-  assert.notEqual(mergeIdx, -1);
-  const mergeFn = typed.functions[mergeIdx];
-  assert.equal(mergeFn.ensures.length, 8, "expected 8 ensures clauses on Folio mergeCell");
+    const mergeIdx = typed.functions.findIndex(f => f.name === "mergeCell");
+    assert.notEqual(mergeIdx, -1);
+    const mergeFn = typed.functions[mergeIdx];
+    assert.equal(mergeFn.ensures.length, 8, "expected 8 ensures clauses on mergeCell");
 
-  for (let i = 0; i < mergeFn.ensures.length; i++) {
-    const mutated: TypedInfoOutput = {
-      ...typed,
-      functions: typed.functions.map((f, idx) =>
-        idx === mergeIdx ? { ...f, ensures: f.ensures.filter((_, j) => j !== i) } : f,
-      ),
-    };
-    const res = emitQuintWithMetadata(mutated, "core.ts", {
-      candidates: ["mergeCell"],
-      frozenUniverses: baseline.meta.candidateUniverses,
-    });
-    assert.equal(res.diagnostics.length, 0, `clause ${i} should emit without diagnostics`);
-    const mutUniverse = extractUniverseBlock(res.code, "mergeCell");
-    assert.equal(mutUniverse, baseUniverse, `mergeCell_universe must be identical when dropping clause ${i}`);
-    quintTypecheck(res.code, `core_mut_${i}.contracts.qnt`, t);
-  }
+    for (let i = 0; i < mergeFn.ensures.length; i++) {
+      const mutated: TypedInfoOutput = {
+        ...typed,
+        functions: typed.functions.map((f, idx) =>
+          idx === mergeIdx ? { ...f, ensures: f.ensures.filter((_, j) => j !== i) } : f,
+        ),
+      };
+      const res = emitQuintWithMetadata(mutated, "core.ts", {
+        candidates: ["mergeCell"],
+        frozenUniverses: baseline.meta.candidateUniverses,
+      });
+      assert.equal(res.diagnostics.length, 0, `clause ${i} should emit without diagnostics`);
+      const mutUniverse = extractUniverseBlock(res.code, "mergeCell");
+      assert.equal(mutUniverse, baseUniverse, `mergeCell_universe must be identical when dropping clause ${i}`);
+      quintTypecheck(res.code, `core_mut_${i}.contracts.qnt`, t);
+    }
+  });
 });
 
 // ── Mutation dependency semantics (changed or missing helper) ─
@@ -610,7 +1028,7 @@ test("mutateContracts reports emit-error when a candidate universe dependency di
     assert.equal(transReport.summary.emitError, 2);
     assert.ok(transReport.results.every(r => r.status === "emit-error" && r.detail?.includes("innerGate")));
 
-    // 2b. Contract-backed int selector dependency mutated (`boundedPick` keeps selector def text, changes ensures) -> emit-error
+    // 2b. Contract-backed int selector dependency mutated (`boundedPick`) -> emit-error
     const selectorReport = mutateContracts({
       sourcePath,
       specPath,
@@ -689,19 +1107,21 @@ test("mutateContracts reports emit-error when a candidate universe dependency di
   });
 });
 
-// ── Folio deterministic Tea/Coffee collision acceptance test ─
+// ── Self-contained deterministic Tea/Coffee collision acceptance test ─
 
 test("Folio acceptance test: deterministic Tea/Coffee collision exposes dropped textActor postcondition", (t) => {
-  if (!hasQuint() || !existsSync(FOLIO_CORE) || !existsSync(FOLIO_SPEC)) {
-    t.skip("quint CLI or folio-lemmascript sibling checkout unavailable");
+  if (!hasQuint()) {
+    t.skip("quint CLI unavailable");
     return;
   }
 
   withTempDir("lsq-folio-accept-", (root) => {
     mkdirSync(path.join(root, "src"));
     mkdirSync(path.join(root, "specs"));
+    const corePath = path.join(root, "src/core.ts");
+    writeFileSync(corePath, FOLIO_CORE_FIXTURE);
 
-    const typed = loadTypedInfo(FOLIO_CORE, { bodies: true });
+    const typed = loadTypedInfo(corePath, { bodies: true });
     const baseline = emitQuintWithMetadata(typed, "core.ts", { candidates: ["mergeCell"] });
     assert.equal(baseline.diagnostics.length, 0);
 
@@ -725,25 +1145,6 @@ test("Folio acceptance test: deterministic Tea/Coffee collision exposes dropped 
       extractUniverseBlock(baseline.code, "mergeCell"),
       "dropped textActor mutation must keep mergeCell_universe identical",
     );
-
-    const folioSpecOriginal = readFileSync(FOLIO_SPEC, "utf8");
-    const handwrittenBlockMatch = folioSpecOriginal.match(
-      /pure def candidates\(a: Cell, b: Cell\): Set\[Cell\] = \{[\s\S]*?\n  \}/,
-    );
-    assert.ok(handwrittenBlockMatch, "expected handwritten candidates in folio.qnt");
-    const handwrittenDef = handwrittenBlockMatch[0].replace(
-      "pure def candidates(",
-      "pure def handwritten_candidates(",
-    );
-
-    // Replace Folio's handwritten candidates with generated mergeCell_candidates and append
-    // deterministic Tea/Coffee runs exercising both models against original & mutated contracts.
-    const folioBodyWithoutClosing = folioSpecOriginal
-      .replace(
-        /pure def candidates\(a: Cell, b: Cell\): Set\[Cell\] = \{[\s\S]*?\n  \}/,
-        `pure def candidates(a: Cell, b: Cell): Set[Cell] =\n    mergeCell_candidates(a, b)\n\n  ${handwrittenDef}`,
-      )
-      .replace(/\}\s*$/, "");
 
     const deterministicHarness = `
   pure val serverCell0: Cell = initialCell("a")
@@ -808,7 +1209,7 @@ test("Folio acceptance test: deterministic Tea/Coffee collision exposes dropped 
 
     const specOut = path.join(root, "specs/folio.qnt");
     const contractsOut = path.join(root, "src/core.contracts.qnt");
-    writeFileSync(specOut, folioBodyWithoutClosing + deterministicHarness);
+    writeFileSync(specOut, FOLIO_SPEC_HEADER + deterministicHarness);
 
     // Phase A: Original contract -> both handwritten and generated exclude collidingTea0 and keep teaCell0
     writeFileSync(contractsOut, baseline.code);
@@ -837,11 +1238,11 @@ test("Folio acceptance test: deterministic Tea/Coffee collision exposes dropped 
   });
 });
 
-// ── End-to-end Folio mutate --candidates=mergeCell ───────────
+// ── Self-contained end-to-end Folio mutate --candidates=mergeCell ─
 
-test("mutateContracts with --candidates=mergeCell runs cleanly on Folio spec without handwritten builder", (t) => {
-  if (!hasQuint() || !existsSync(FOLIO_CORE) || !existsSync(FOLIO_SPEC)) {
-    t.skip("quint CLI or folio-lemmascript sibling checkout unavailable");
+test("mutateContracts with --candidates=mergeCell runs cleanly on self-contained Folio spec", (t) => {
+  if (!hasQuint()) {
+    t.skip("quint CLI unavailable");
     return;
   }
 
@@ -850,12 +1251,8 @@ test("mutateContracts with --candidates=mergeCell runs cleanly on Folio spec wit
     mkdirSync(path.join(root, "specs"));
     const coreCopy = path.join(root, "src/core.ts");
     const specCopy = path.join(root, "specs/folio.qnt");
-    writeFileSync(coreCopy, readFileSync(FOLIO_CORE, "utf8"));
-    const simplifiedSpec = readFileSync(FOLIO_SPEC, "utf8").replace(
-      /pure def candidates\(a: Cell, b: Cell\): Set\[Cell\] = \{[\s\S]*?\n  \}/,
-      "pure def candidates(a: Cell, b: Cell): Set[Cell] =\n    mergeCell_candidates(a, b)",
-    );
-    writeFileSync(specCopy, simplifiedSpec);
+    writeFileSync(coreCopy, FOLIO_CORE_FIXTURE);
+    writeFileSync(specCopy, FOLIO_SPEC_HEADER + "}\n");
 
     const report = mutateContracts({
       sourcePath: coreCopy,

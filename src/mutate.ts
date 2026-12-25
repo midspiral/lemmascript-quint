@@ -337,18 +337,18 @@ function emitStrictWithMetadata(
 }
 
 function computeFrozenTransitiveDeps(
-  universes: Record<string, FrozenCandidateUniverse>,
-  helperCalls: Record<string, string[]>,
+  universes: Map<string, FrozenCandidateUniverse>,
+  helperCalls: Map<string, string[]>,
 ): Map<string, Set<string>> {
   const out = new Map<string, Set<string>>();
-  for (const [fnName, u] of Object.entries(universes)) {
+  for (const [fnName, u] of universes.entries()) {
     const deps = new Set<string>();
     const queue = [...u.localDeps];
     while (queue.length > 0) {
       const dep = queue.shift()!;
       if (deps.has(dep)) continue;
       deps.add(dep);
-      for (const next of helperCalls[dep] ?? []) {
+      for (const next of helperCalls.get(dep) ?? []) {
         if (!deps.has(next)) queue.push(next);
       }
     }
@@ -359,12 +359,12 @@ function computeFrozenTransitiveDeps(
 
 function findFrozenDependencyDrift(
   frozenTransitiveDeps: Map<string, Set<string>>,
-  baselineHelpers: Record<string, string>,
-  mutatedHelpers: Record<string, string>,
+  baselineHelpers: Map<string, string>,
+  mutatedHelpers: Map<string, string>,
 ): string | null {
   for (const [candFn, deps] of frozenTransitiveDeps) {
     for (const dep of deps) {
-      if (mutatedHelpers[dep] !== baselineHelpers[dep]) {
+      if (mutatedHelpers.get(dep) !== baselineHelpers.get(dep)) {
         return `Frozen candidate universe '${candFn}_universe' depends on helper '${dep}', whose emitted definition changed under this mutation`;
       }
     }
@@ -395,7 +395,7 @@ export function mutateContracts(options: MutateContractsOptions): MutationReport
   const typed = loadTypedInfo(absSource, { lscPath: options.lscPath, bodies: true, cwd });
   const baseline = emitStrictWithMetadata(typed, path.basename(absSource), baseEmitOpts);
   const baselineQnt = baseline.code;
-  const frozenUniverses = Object.keys(baseline.meta.candidateUniverses).length > 0
+  const frozenUniverses = baseline.meta.candidateUniverses.size > 0
     ? baseline.meta.candidateUniverses
     : undefined;
   const frozenTransitiveDeps = computeFrozenTransitiveDeps(
