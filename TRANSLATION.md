@@ -137,22 +137,52 @@ This `Set[R]` contains **every return value permitted by your LemmaScript contra
 
 ---
 
-## 5. Structured Outputs and the Candidate-Domain Boundary
+## 5. Structured Outputs and Candidate Generation (`--candidates`)
 
 For **scalar** returns (`bool` or bounded `int`), `fn_valid` is synthesized automatically from the `//@ ensures` bounds.
 
-For **structured record or list** returns (such as Folio’s `mergeCell(a: Cell, b: Cell): Cell`), the emitter cannot blindly enumerate all infinite `Cell` values. Instead:
-- The emitter exports the exact relation `mergeCell_ensures(a, b, res): bool`.
-- The handwritten Quint protocol model supplies a small finite **candidate domain** `U(a, b)` and filters it through `mergeCell_ensures`:
-  ```quint
-  pure def candidates(a: Cell, b: Cell): Set[Cell] =
-    universe(a, b).filter(res => mergeCell_ensures(a, b, res))
-  ```
-- **Important caveat:** Any invariant hardcoded into `universe(a, b)` (for instance, fixing `id: a.id` before filtering) will mask mutations to the corresponding `//@ ensures` clause. Keep `universe` broad enough to offer the bad values you expect the contract to forbid, and verify `candidates(a, b).size() > 0` so an inconsistent contract never silently disables transitions.
+For **structured record or list** returns (such as Folio’s `mergeCell(a: Cell, b: Cell): Cell`), the emitter cannot blindly enumerate all infinite values of the type. By default, it exports only `mergeCell_ensures(a, b, res): bool`, and a protocol spec can supply its own finite candidate domain `U(a, b)` filtered through `mergeCell_ensures`.
+
+### Opt-In Flat-Record Candidate Generation (`--candidates=<fn1,fn2>`)
+
+Pass `--candidates=<fn1,fn2>` to `emit`, `check`, or `mutate` (or `candidates: [...]` in `QuintEmitOptions` / `MutateContractsOptions`) to synthesize two finite candidate helpers in the same `.contracts.qnt` module without modifying unflagged output:
+
+```quint
+pure def mergeCell_universe(a: Cell, b: Cell): Set[Cell] = { ... }
+
+pure def mergeCell_candidates(a: Cell, b: Cell): Set[Cell] =
+  mergeCell_universe(a, b).filter(_r => mergeCell_ensures(a, b, _r))
+```
+
+*(Zero-argument candidate functions emit `pure val <fn>_universe` and `pure val <fn>_candidates` so they typecheck cleanly in Quint.)*
+
+- **Supported subset (v1):** non-empty flat records whose fields are `bool`, `int`/`nat` (including `bigint`), or plain `string` (no string unions, optional fields, nested records, or collections). The function must be inside the `--include` closure (when `--include` is used) and must provide **exactly one unconditional defining equality per field** (`\result.field === expr` or `==` in either direction) with no `\result` reference on the right-hand side. Conditionals and supported pure helpers are allowed on the right-hand side; whole-record equalities (`\result === { ... }`) are rejected in v1, while additional relational postconditions are preserved in `<fn>_ensures`.
+- **How `<fn>_universe` is built:** starts from the exact record constructed from the per-field expressions plus any same-type input record parameters, then varies one field at a time using corresponding input record fields plus `false`/`true` (Booleans), `0` and `current ± 1` (integers), or `""` and `"__other__"` (strings), deduplicated with Quint sets. No default selector `<fn>` is emitted, and callers keep `<fn>_requires` explicit.
+- **Freezing during `mutate`:** `mutate` derives `<fn>_universe` once from the **original** unmutated contract and reuses that exact definition across mutations while filtering with the mutated `<fn>_ensures`, so dropping a field clause keeps alternatives for that field available. If a mutation removes or changes the emitted definition of any direct or transitive helper dependency of a frozen `<fn>_universe`, `mutate` reports an `emit-error` rather than silently changing the trial set.
+- **Manifest and strictness:** `--manifest` includes `emitted.candidates` (base function names) only when candidates are emitted and omits it otherwise. Unsupported requests, missing helper dependencies, or module symbol name collisions fail closed with a diagnostic.
+- **Finite-sample caveat:** the suffix `_candidates` (unlike exhaustive `_valid`) signals a finite sample—every returned value satisfies `<fn>_ensures`, but multi-field combinations can still be missing, and an empty set alone cannot establish impossibility. Always keep an invariant such as `candidates(...).size() > 0` so an inconsistent contract cannot silently disable transitions using `oneOf()`.
+
+For structured outputs outside the flat-record subset (such as discriminated unions or records with list fields), supply a handwritten candidate domain `U(...)` filtered by `<fn>_ensures`, keeping `U` broad enough not to mask contract mutations.
 
 ---
 
-## 6. Strictness and Failure Semantics
+## 6. Explaining Surviving Mutations (`mutate --explain`)
+
+When `lemmascript-quint mutate` reports a clause as `survived`, it can mean either that the simulation never evaluated an input where the removed guard mattered, or that the guard *did* change permitted answers while the system invariant still held.
+
+Pass `--explain` (or `explain: true` in `MutateContractsOptions`) to probe each supported surviving mutation after the normal mutation run completes:
+
+- **Scope (v1):** TypeScript simulator (`--mode=simulate`, `backend: "typescript"`) and Boolean `_valid` helpers (`<fn>_valid`).
+- **Mechanism:** each supported survivor is re-run in a separate temporary sandbox with the exact same seed and bounds (`maxSamples`, `maxSteps`). The probe wraps `<fn>_valid` to compare the original and mutated `Set[bool]` answer sets on every evaluation, logging the first differing argument tuple and both answer sets via `q::debug` while returning the mutated answer set unchanged. Diagnostic probing never alters mutation verdicts or exit codes; probe failures (including I/O errors) degrade cleanly to `unavailable`.
+- **Output (`explanation` in JSON and CLI):** omitted when `--explain` is not enabled; present on each `survived` result when enabled, with run `bounds` and one of three kinds:
+  - `difference` — captures `helper` (`<fn>_valid`) and the first `witness` (`args`, `originalAnswers`, `mutatedAnswers`, `originalSet`, `mutatedSet`).
+  - `none-observed` — no differing call to `<fn>_valid` was seen within the simulation budget.
+  - `unavailable` — unsupported helper/mode (for example, non-Boolean or record helpers), failed probe, or unreadable output.
+- **Interpretation caveats:** a disabled Quint action can still evaluate a helper, so `difference` establishes only what `<fn>_valid` returned on those arguments (not that the transition was taken). Likewise, `none-observed` covers only calls to `<fn>_valid`—silence can mean a missing generator input, an unused `<fn>_valid` oracle (e.g., if the spec calls the pure helper `<fn>` directly instead of `<fn>_valid`), or a genuinely redundant clause.
+
+---
+
+## 7. Strictness and Failure Semantics
 
 Emission is **strict by default**:
 - Any `//@ requires` or `//@ ensures` clause containing an unsupported construct (unbounded quantifier, `real` arithmetic, unsupported type, unsupported operator) produces a structured `QuintDiagnostic` and fails with `QuintEmitError` instead of silently emitting a comment.
@@ -162,7 +192,7 @@ Emission is **strict by default**:
 
 ---
 
-## 7. End-to-End Examples
+## 8. End-to-End Examples
 
 ### Scalar Search Oracle (Quintet’s `findContiguous`)
 
@@ -227,7 +257,7 @@ pure def changeText_ensures(c: Cell, text: str, clock: int, actor: int, res: Cel
 
 ---
 
-## 8. Simulation vs. Exhaustive Verification (`quint verify`)
+## 9. Simulation vs. Exhaustive Verification (`quint verify`)
 
 Generated `.contracts.qnt` modules work with Quint's simulator (`quint run`), its unit-test runner (`quint test`), and its exhaustive model-checking front-end (`lemmascript-quint verify` / `quint verify`):
 
