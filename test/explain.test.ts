@@ -1,11 +1,11 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { loadTypedInfo, mutateContracts, type MutationReport } from "../src/index.js";
-import { explainSurvivingMutation, parseExplainProbeOutput } from "../src/mutate.js";
+import { createMutationSandbox, explainSurvivingMutation, parseExplainProbeOutput } from "../src/mutate.js";
 
 const CLI_DIST = path.resolve("dist/cli.js");
 
@@ -678,5 +678,16 @@ test("explainSurvivingMutation catches disk-full / I/O failures cleanly without 
       assert.equal(rRead.helper, "ok_valid");
       assert.match(rRead.reason, /EIO/);
     }
+  });
+});
+
+test("createMutationSandbox cleans up partial temp directory when copying fails", () => {
+  const uniquePrefix = `lsq-sandbox-cleanup-${process.pid}-${Date.now()}-`;
+  withTempDir("lsq-missing-spec-", (root) => {
+    const missingSpec = path.join(root, "does-not-exist", "spec.qnt");
+    const contracts = path.join(root, "src", "c.contracts.qnt");
+    assert.throws(() => createMutationSandbox(missingSpec, contracts, uniquePrefix));
+    const leftovers = readdirSync(tmpdir()).filter(name => name.startsWith(uniquePrefix));
+    assert.deepEqual(leftovers, [], `expected failed sandbox to be removed, found: ${leftovers.join(", ")}`);
   });
 });

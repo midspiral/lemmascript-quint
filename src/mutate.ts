@@ -435,7 +435,7 @@ function findFrozenDependencyDrift(
 const PROBE_READ_CHUNK_BYTES = 64 * 1024;
 const PROBE_MAX_SCAN_BYTES = 4 * 1024 * 1024;
 
-function createMutationSandbox(
+export function createMutationSandbox(
   absSpec: string,
   absContracts: string,
   prefix: string,
@@ -445,23 +445,32 @@ function createMutationSandbox(
   const relContracts = path.relative(ancestor, absContracts);
 
   const sandbox = mkdtempSync(path.join(tmpdir(), prefix));
-  const sandboxSpec = path.join(sandbox, relSpec);
-  const sandboxContracts = path.join(sandbox, relContracts);
-  mkdirSync(path.dirname(sandboxSpec), { recursive: true });
-  mkdirSync(path.dirname(sandboxContracts), { recursive: true });
-  // Copy the directory containing specPath in case the spec imports sibling `.qnt` files.
-  cpSync(path.dirname(absSpec), path.dirname(sandboxSpec), { recursive: true });
-  // Copy sibling `.qnt` files alongside contractsPath (e.g. other `.contracts.qnt` modules
-  // imported by multi-module specs) before overwriting sandboxContracts.
-  const contractsDir = path.dirname(absContracts);
-  if (existsSync(contractsDir)) {
-    for (const entry of readdirSync(contractsDir, { withFileTypes: true })) {
-      if (entry.isFile() && entry.name.endsWith(".qnt")) {
-        cpSync(path.join(contractsDir, entry.name), path.join(path.dirname(sandboxContracts), entry.name));
+  try {
+    const sandboxSpec = path.join(sandbox, relSpec);
+    const sandboxContracts = path.join(sandbox, relContracts);
+    mkdirSync(path.dirname(sandboxSpec), { recursive: true });
+    mkdirSync(path.dirname(sandboxContracts), { recursive: true });
+    // Copy the directory containing specPath in case the spec imports sibling `.qnt` files.
+    cpSync(path.dirname(absSpec), path.dirname(sandboxSpec), { recursive: true });
+    // Copy sibling `.qnt` files alongside contractsPath (e.g. other `.contracts.qnt` modules
+    // imported by multi-module specs) before overwriting sandboxContracts.
+    const contractsDir = path.dirname(absContracts);
+    if (existsSync(contractsDir)) {
+      for (const entry of readdirSync(contractsDir, { withFileTypes: true })) {
+        if (entry.isFile() && entry.name.endsWith(".qnt")) {
+          cpSync(path.join(contractsDir, entry.name), path.join(path.dirname(sandboxContracts), entry.name));
+        }
       }
     }
+    return { sandbox, sandboxSpec, sandboxContracts };
+  } catch (err) {
+    try {
+      rmSync(sandbox, { recursive: true, force: true });
+    } catch {
+      // best-effort cleanup on partial sandbox creation failure
+    }
+    throw err;
   }
-  return { sandbox, sandboxSpec, sandboxContracts };
 }
 
 function parseQuintBoolSet(raw: string): boolean[] | null {
