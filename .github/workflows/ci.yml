@@ -67,6 +67,7 @@ jobs:
             main: ''
             invariant: Safety
             mutateFn: mergeCell
+            candidateFlag: --candidates=mergeCell
             seed: '0xf0110'
             mbtCmd: npm run test:mbt
           - name: baton-lemmascript
@@ -125,7 +126,7 @@ jobs:
         working-directory: ${{ matrix.name }}
         env:
           LEMMASCRIPT: ${{ github.workspace }}/LemmaScript
-        run: node ../lemmascript-quint/dist/cli.js check ${{ matrix.source }}
+        run: node ../lemmascript-quint/dist/cli.js check ${{ matrix.source }} ${{ matrix.candidateFlag }}
 
       - name: Run Quint protocol checks and MBT
         working-directory: ${{ matrix.name }}
@@ -140,7 +141,7 @@ jobs:
         run: |
           MAIN_FLAG=""
           if [ -n "${{ matrix.main }}" ]; then MAIN_FLAG="--main=${{ matrix.main }}"; fi
-          node ../lemmascript-quint/dist/cli.js mutate ${{ matrix.source }} \
+          node ../lemmascript-quint/dist/cli.js mutate ${{ matrix.source }} ${{ matrix.candidateFlag }} \
             --spec=${{ matrix.spec }} \
             $MAIN_FLAG \
             --invariant=${{ matrix.invariant }} \
