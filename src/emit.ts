@@ -15,6 +15,8 @@
  */
 
 import path from "node:path";
+import { checkUniqueness } from "./uniqueness.js";
+import { relationalDomain } from "./relations.js";
 import type {
   TExpr,
   TParam,
@@ -51,6 +53,13 @@ export interface QuintEmitResult {
     requires: string[];
     ensures: string[];
     oracles: string[];
+    definitions: string[];
+    folds: string[];
+    /** Scalar oracles whose uniqueness was checked by Dafny. */
+    selectors: string[];
+    /** Oracles with no deterministic scalar projection. */
+    relational: string[];
+    unproven: Record<string, string>;
   };
 }
 
@@ -119,6 +128,12 @@ function sanitizeIdent(s: string): string {
   return /^[0-9]/.test(cleaned) ? `_${cleaned}` : cleaned;
 }
 
+function resultName(fn: TypedFnInfo): string {
+  let name = "res";
+  while (fn.params.some(p => p.name === name)) name = "_" + name;
+  return name;
+}
+
 function safeParamName(name: string): string {
   if (name === "item") return "_item";
   return QUINT_RESERVED.has(name) ? `_${name}` : name;
@@ -178,11 +193,21 @@ class QuintEmitter {
   private emittedRequires: string[] = [];
   private emittedEnsures: string[] = [];
   private emittedOracles: string[] = [];
+  private foldCalls?: Set<string>;
+  private selectors: string[] = [];
+  private exact: string[] = [];
+  private structural: string[] = [];
+  private relational = new Set<string>();
+  private unproven = new Map<string, string>();
   private diagnostics: QuintDiagnostic[] = [];
   private renameStack: Map<string, string>[] = [];
   private emittedLocalRefs: { fn: string; section: "requires" | "ensures" | "helper"; callee: string }[] = [];
 
-  constructor(private mod: QuintInputModule, private options: QuintEmitOptions = {}) {
+  constructor(
+    private mod: QuintInputModule,
+    private options: QuintEmitOptions = {},
+    private probe?: { target: string; order: "minimum" | "maximum" },
+  ) {
     for (const fn of mod.functions) {
       this.localFnNames.add(fn.name);
     }
@@ -767,7 +792,10 @@ class QuintEmitter {
           }
         }
         const args = rawArgs.map(a => this.emitExpr(a)).join(", ");
-        if (fnE.kind === "var") return `${fnE.name}(${args})`;
+        if (fnE.kind === "var") {
+          if (this.localFnNames.has(String(fnE.name))) this.foldCalls?.add(String(fnE.name));
+          return `${fnE.name}(${args})`;
+        }
         return `${this.emitExpr(fnE)}(${args})`;
       }
       case "checkedUnwrap":
@@ -1341,9 +1369,60 @@ class QuintEmitter {
     return this.mod.functions.filter(f => wanted.has(f.name));
   }
 
+  private fold(fn: TypedFnInfo): string | null {
+    return this.tryEmitStructuralFold(fn) ??
+      this.tryEmitFirstMatchFold(fn) ??
+      this.tryEmitRepeatList(fn) ??
+      this.tryEmitStructuralListMap(fn) ??
+      this.tryEmitSliceUpdate(fn);
+  }
+
   private emitFunctions(): string[] {
     const out: string[] = [];
     const targetFunctions = this.selectFunctions();
+    const functions = new Map(targetFunctions.map(f => [f.name, f]));
+    const definitions = new Map<string, TExpr>();
+    const folds = new Map<string, { body: string; calls: Set<string> }>();
+    const candidates: TypedFnInfo[] = [];
+    // Plan first so a forward reference can never borrow an unproved selector.
+    for (const fn of targetFunctions) {
+      const def = this.tryExtractDefinitionalSpec(fn);
+      if (def) {
+        definitions.set(fn.name, def);
+        continue;
+      }
+      const calls = new Set<string>();
+      this.foldCalls = calls;
+      const body = this.fold(fn);
+      this.foldCalls = undefined;
+      if (body) folds.set(fn.name, { body, calls });
+      else if (fn.ensures.length && ["int", "nat"].includes(fn.returnTy.kind)) {
+        try {
+          if (this.extractResultDomain(fn)) candidates.push(fn);
+        } catch {
+          // Normal emission reports unsupported expressions with their source section.
+        }
+      }
+    }
+    this.unproven = checkUniqueness(candidates);
+    this.relational = new Set(this.unproven.keys());
+    // A mutation sandbox can test explicit, concrete implementations of a
+    // weakened relation. These are never available to public emission.
+    if (this.probe) this.relational.delete(this.probe.target);
+    // Propagate to definitions in any declaration order.
+    let changed = true;
+    while (changed) {
+      changed = false;
+      for (const [name, def] of definitions) {
+        if (this.relational.has(name)) continue;
+        const calls = new Set<string>();
+        this.collectLocalCalls(def, calls);
+        if ([...calls].some(c => this.relational.has(c))) {
+          this.relational.add(name);
+          changed = true;
+        }
+      }
+    }
 
     for (const fn of targetFunctions) {
       const hasContracts = fn.requires.length > 0 || fn.ensures.length > 0;
@@ -1384,7 +1463,27 @@ class QuintEmitter {
         }
       }
 
-      const defSpec = this.tryExtractDefinitionalSpec(fn);
+      const defSpec = definitions.get(fn.name);
+      if (defSpec && this.relational.has(fn.name)) {
+        try {
+          const calls = new Set<string>();
+          this.collectLocalCalls(defSpec, calls);
+          for (const callee of calls) {
+            if (!this.relational.has(callee)) this.emittedLocalRefs.push({ fn: fn.name, section: "ensures", callee });
+          }
+          const domain = this.withRenames(paramRenames, () =>
+            relationalDomain(fn, definitions, functions, this.relational, e => this.emitExpr(e)));
+          const res = resultName(fn);
+          out.push(`  pure def ${fn.name}_valid(${paramSig}): Set[${retTy}] =`, "    " + domain, "");
+          out.push(`  pure def ${fn.name}_ensures(${paramSig ? paramSig + ", " : ""}${res}: ${retTy}): bool =`,
+            `    ${res}.in(${fn.name}_valid(${paramCall}))`, "");
+          this.emittedOracles.push(fn.name);
+          this.emittedEnsures.push(fn.name);
+        } catch (err) {
+          this.diagnostics.push({ severity: "error", fn: fn.name, section: "ensures", message: (err as Error).message });
+        }
+        continue;
+      }
       if (defSpec) {
         try {
           const bodyStr = this.withRenames(paramRenames, () => this.emitExpr(defSpec));
@@ -1392,27 +1491,25 @@ class QuintEmitter {
           out.push(`    ${bodyStr}`);
           out.push("");
           this.emittedPureFns.add(fn.name);
+          this.exact.push(fn.name);
           this.recordLocalCalls(fn.name, "helper", [defSpec]);
         } catch {
           // Diagnosed cleanly when emitting `<fn>_ensures` below
         }
       } else {
-        const foldBody =
-          this.tryEmitStructuralFold(fn) ??
-          this.tryEmitFirstMatchFold(fn) ??
-          this.tryEmitRepeatList(fn) ??
-          this.tryEmitStructuralListMap(fn) ??
-          this.tryEmitSliceUpdate(fn);
-        if (foldBody) {
+        const fold = folds.get(fn.name);
+        if (fold) {
+          for (const callee of fold.calls) this.emittedLocalRefs.push({ fn: fn.name, section: "helper", callee });
           out.push(`  pure def ${fn.name}(${paramSig}): ${retTy} =`);
-          out.push(`    ${foldBody}`);
+          this.structural.push(fn.name);
+          out.push(`    ${fold.body}`);
           out.push("");
           this.emittedPureFns.add(fn.name);
         }
       }
 
       if (fn.ensures.length > 0) {
-        const resName = fn.params.some(p => p.name === "res") ? "_res" : "res";
+        const resName = resultName(fn);
         try {
           const ensStr = this.withRenames({ ...paramRenames, "\\result": resName }, () =>
             fn.ensures.map(e => `(${this.emitExpr(e)})`).join(" and\n    "),
@@ -1426,17 +1523,29 @@ class QuintEmitter {
 
           const resDomain = this.withRenames(paramRenames, () => this.extractResultDomain(fn));
           if (resDomain) {
-            const callWithR = paramCall ? `${paramCall}, _r` : "_r";
+            let binder = "_r";
+            while (fn.params.some(p => p.name === binder)) binder += "_";
+            const callWithR = paramCall ? `${paramCall}, ${binder}` : binder;
             out.push(`  // Nondeterministic oracle: ALL return values permitted by ${fn.name}'s LemmaScript contract`);
             out.push(`  pure def ${fn.name}_valid(${paramSig}): Set[${retTy}] =`);
-            out.push(`    ${resDomain}.filter(_r => ${fn.name}_ensures(${callWithR}))`);
+            out.push(`    ${resDomain}.filter(${binder} => ${fn.name}_ensures(${callWithR}))`);
             out.push("");
             this.emittedOracles.push(fn.name);
 
-            if (!this.emittedPureFns.has(fn.name) && (fn.returnTy.kind === "int" || fn.returnTy.kind === "nat")) {
-              out.push(`  // Contract-backed selector (unique when ${fn.name}'s contract is uniquely determining)`);
+            if (!this.emittedPureFns.has(fn.name) && candidates.includes(fn) && !this.relational.has(fn.name)) {
+              const witness = this.unproven.has(fn.name) ? this.probe : undefined;
+              if (!witness) this.selectors.push(fn.name);
               out.push(`  pure def ${fn.name}(${paramSig}): ${retTy} =`);
-              out.push(`    ${fn.name}_valid(${paramCall}).fold(-1, (_acc, _r) => _r)`);
+              const oracle = `${fn.name}_valid(${paramCall})`;
+              const guarded = fn.requires.length
+                ? `(if (${fn.name}_requires(${paramCall})) ${oracle} else Set())` : oracle;
+              if (witness) {
+                const op = witness.order === "minimum" ? "<=" : ">=";
+                out.push(`    { val _candidates = ${guarded}`,
+                  `      _candidates.filter(_x => _candidates.forall(_y => _x ${op} _y)).getOnlyElement() }`);
+              } else {
+                out.push(`    ${guarded}.getOnlyElement()`);
+              }
               out.push("");
               this.emittedPureFns.add(fn.name);
             }
@@ -1460,7 +1569,9 @@ class QuintEmitter {
           severity: "error",
           fn: ref.fn,
           section: ref.section,
-          message: `Contract references local function '${ref.callee}', which has no non-recursive Quint lowering`,
+          message: this.relational.has(ref.callee)
+            ? `Cannot use '${ref.callee}' as a scalar (${this.unproven.get(ref.callee) ?? "relational dependency"}). Use ${ref.callee}_valid or supply a defining equality.`
+            : `Contract references local function '${ref.callee}', which has no non-recursive Quint lowering`,
         });
       }
     }
@@ -1491,9 +1602,21 @@ class QuintEmitter {
         requires: [...this.emittedRequires],
         ensures: [...this.emittedEnsures],
         oracles: [...this.emittedOracles],
+        definitions: [...this.exact],
+        folds: [...this.structural],
+        selectors: [...this.selectors],
+        relational: [...this.relational],
+        unproven: Object.fromEntries(this.unproven),
       },
     };
   }
+}
+
+/** @internal Simulation-only witness search. Never publish these modules. */
+export function emitMutationProbe(
+  mod: QuintInputModule, source: string, options: QuintEmitOptions, target: string, order: "minimum" | "maximum",
+): QuintEmitResult {
+  return new QuintEmitter(mod, options, { target, order }).emit(source);
 }
 
 export function emitQuint(

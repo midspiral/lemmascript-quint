@@ -112,6 +112,9 @@ export function runCli(argv: string[]): void {
       process.exit(1);
     }
 
+    if (res.emitted.relational.length) {
+      console.warn("Set-valued only (see --manifest for details): " + res.emitted.relational.join(", "));
+    }
     writeFileSync(qntPath, res.code);
     console.log(`Generated: ${qntPath}`);
 
@@ -228,7 +231,7 @@ export function runCli(argv: string[]): void {
           : r.detail && (r.status === "emit-error" || r.status === "typecheck-error" || r.status === "runtime-error")
             ? ` — ${firstErrorLine(r.detail)}`
             : "";
-        console.log(`  [${tag}] ${label}  ${r.clausePreview}${extra}  (${r.durationMs}ms)`);
+        console.log(`  [${tag}] ${label}  ${r.clausePreview}${extra}${r.witness ? " [" + r.witness + " witness]" : ""}  (${r.durationMs}ms)`);
       }
       const s = report.summary;
       console.log(

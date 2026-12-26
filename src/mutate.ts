@@ -23,7 +23,7 @@ import { spawnSync } from "node:child_process";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { emitQuintFile, QuintEmitError } from "./emit.js";
+import { emitMutationProbe, emitQuint, QuintEmitError } from "./emit.js";
 import { loadTypedInfo, type TExpr, type TypedInfoOutput } from "./typed-info.js";
 
 export type MutationStatus = "killed" | "survived" | "emit-error" | "typecheck-error" | "runtime-error";
@@ -38,6 +38,8 @@ export interface ClauseMutationResult {
   /** Emitted Quint expression of the removed ensures clause or conjunct (for clear reporting). */
   clausePreview: string;
   status: MutationStatus;
+  /** Simulation found a counterexample using this concrete admissible result policy. */
+  witness?: "minimum" | "maximum";
   durationMs: number;
   counterexampleSteps?: number;
   detail?: string;
@@ -333,7 +335,11 @@ export function mutateContracts(options: MutateContractsOptions): MutationReport
 
   const emitOpts = options.include ? { include: options.include } : undefined;
   const typed = loadTypedInfo(absSource, { lscPath: options.lscPath, bodies: true, cwd });
-  const baselineQnt = emitQuintFile(typed, path.basename(absSource), emitOpts);
+  const baseline = emitQuint(typed, path.basename(absSource), emitOpts);
+  if (baseline.diagnostics.some(d => d.severity === "error")) {
+    throw new QuintEmitError(path.basename(absSource), baseline.diagnostics);
+  }
+  const baselineQnt = baseline.code;
 
   // Build an isolated temp workspace preserving the relative path between spec and contracts.
   const ancestor = commonAncestorDir([path.dirname(absSpec), path.dirname(absContracts)]);
@@ -405,34 +411,48 @@ export function mutateContracts(options: MutateContractsOptions): MutationReport
           ),
         };
 
-        let mutatedQnt: string;
-        try {
-          mutatedQnt = emitQuintFile(mutated, path.basename(absSource), emitOpts);
-        } catch (err) {
+        const traceSuffix = cand.subClauseIndex !== undefined ? `${cand.clauseIndex}_${cand.subClauseIndex}` : `${cand.clauseIndex}`;
+        const traceOut = path.join(sandbox, `mut_${fn.name}_${traceSuffix}.itf.json`);
+        const evaluate = (result: ReturnType<typeof emitQuint>) => {
+          if (result.diagnostics.some(d => d.severity === "error")) {
+            return { kind: "emit-error" as const, output: new QuintEmitError(path.basename(absSource), result.diagnostics).message };
+          }
+          writeFileSync(sandboxContracts, result.code);
+          if (existsSync(traceOut)) rmSync(traceOut);
+          return runQuintOnSandbox(
+            sandboxSpec, sandboxContracts,
+            { main: options.main, invariant: options.invariant, maxSamples, maxSteps, seed, backend, mode, verifier },
+            traceOut,
+          );
+        };
+        // Try the full relation first. An oracle-only consumer needs no
+        // scalar, even when the baseline happened to export one.
+        const result = emitQuint(mutated, path.basename(absSource), emitOpts);
+        let run = evaluate(result);
+        let witness: ClauseMutationResult["witness"];
+        if (mode === "simulate" && baseline.emitted.selectors.includes(fn.name) &&
+            result.emitted.relational.includes(fn.name) &&
+            (run.kind === "emit-error" || run.kind === "typecheck-error")) {
+          // A concrete choice can falsify the mutant. No trace means the
+          // original emission or typecheck failure remains inconclusive.
+          for (const order of ["minimum", "maximum"] as const) {
+            const probe = emitMutationProbe(mutated, path.basename(absSource), emitOpts ?? {}, fn.name, order);
+            const attempt = evaluate(probe);
+            if (attempt.kind === "violation" && attempt.steps) {
+              run = attempt;
+              witness = order;
+              break;
+            }
+          }
+        }
+        if (run.kind === "emit-error") {
           results.push({
-            fn: fn.name,
-            clauseIndex: cand.clauseIndex,
-            subClauseIndex: cand.subClauseIndex,
-            clauseLabel: cand.clauseLabel,
-            clausePreview: cand.clausePreview,
-            status: "emit-error",
-            durationMs: Date.now() - t0,
-            detail: err instanceof QuintEmitError ? err.message : String(err),
+            fn: fn.name, clauseIndex: cand.clauseIndex, subClauseIndex: cand.subClauseIndex,
+            clauseLabel: cand.clauseLabel, clausePreview: cand.clausePreview,
+            status: "emit-error", durationMs: Date.now() - t0, detail: run.output,
           });
           continue;
         }
-
-        writeFileSync(sandboxContracts, mutatedQnt);
-        const traceSuffix = cand.subClauseIndex !== undefined ? `${cand.clauseIndex}_${cand.subClauseIndex}` : `${cand.clauseIndex}`;
-        const traceOut = path.join(sandbox, `mut_${fn.name}_${traceSuffix}.itf.json`);
-        if (existsSync(traceOut)) rmSync(traceOut);
-
-        const run = runQuintOnSandbox(
-          sandboxSpec,
-          sandboxContracts,
-          { main: options.main, invariant: options.invariant, maxSamples, maxSteps, seed, backend, mode, verifier },
-          traceOut,
-        );
 
         const durationMs = Date.now() - t0;
         if (run.kind === "violation") {
@@ -445,6 +465,7 @@ export function mutateContracts(options: MutateContractsOptions): MutationReport
             status: "killed",
             durationMs,
             counterexampleSteps: run.steps,
+            witness,
           });
         } else if (run.kind === "ok") {
           results.push({

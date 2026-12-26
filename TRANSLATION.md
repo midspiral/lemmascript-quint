@@ -133,7 +133,25 @@ pure def findContiguous_valid(seats: List[Seat], k: int): Set[int] =
 
 This `Set[R]` contains **every return value permitted by your LemmaScript contract**.
 - In a Quint action, `nondet start = findContiguous_valid(seats, k).oneOf()` lets the model checker choose *any* contract-admitted return value. If you delete a critical `//@ ensures` clause (such as completeness), `findContiguous_valid` widens to include bad answers (like `-1` when seats are free), and Quint immediately violates the system invariant.
-- If `fn` was not already emitted as a pure helper (Paths A/B) and returns `int`/`nat`, the emitter also emits a contract-backed deterministic selector `fn(...) = fn_valid(...).fold(-1, (_acc, _r) => _r)` so downstream contracts (like `pickNextWaitlisted_ensures` calling `findContiguous`) can reference it. That selector is unique whenever the contract is uniquely determining.
+
+### Scalar selectors and relational calls
+
+For bounded integer functions without an exact definition or a supported structural body, the emitter asks Dafny to verify one lemma per candidate. Given the same inputs and preconditions, two results satisfying all postconditions must be equal. The emitter constructs the lemma from the current typed IR in a temporary directory. It abstracts field reads, indexing and pure calls as arbitrary functions shared by the two evaluations. This can leave valid selectors unproved.
+
+**Uniqueness and existence are separate.** Verify the source implementation with LemmaScript and establish its preconditions at the call site. The uniqueness lemma proves at most one result. The generated selector uses `getOnlyElement()` and checks the precondition when present. An empty set, an invalid call or multiple results cause an evaluation error in the Quint simulator. For symbolic verification, check preconditions and oracle nonemptiness explicitly in the protocol.
+
+If Dafny is missing, times out, rejects an obligation or cannot handle the input, the bounded oracle remains available. No scalar selector is synthesized. The manifest distinguishes `definitions`, `folds`, proved `selectors` and set-only `relational` functions. See `unproven` for the underlying reasons.
+
+For example, suppose `pick(n)` may return either 0 or 1. With the single postcondition `\result === pick(n)`, the caller becomes a relation.
+
+```quint
+pure def mirror_valid(n: int): Set[int] = pick_valid(n)
+pure def mirror_ensures(n: int, res: int): bool = res.in(mirror_valid(n))
+```
+
+Within one defining expression the emitter shares choices for equal arguments, including across nested relational wrappers. Thus `pick(x) - pick(x)` can only be zero. Supported expressions include calls, literals, integer addition, subtraction, multiplication and comparisons. Branches, quantifiers, extra clauses and unsupported scalar contexts fail strict emission when they require an unresolved choice. Different top-level evaluations do not share a choice history. Large products of independent choices can be expensive.
+
+**Mutation testing.** Each changed contract gets new obligations. The runner tries the full relation first. If losing a previously proved selector prevents compilation, simulation can search for a counterexample using the minimum and maximum permitted answers in the temporary sandbox. The report identifies the witness used. A witness requires a counterexample trace to count as killed. Without one, the original emission or typecheck error stands. Public emission and symbolic verification do not use these witnesses.
 
 ---
 

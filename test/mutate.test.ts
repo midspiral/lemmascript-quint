@@ -41,6 +41,8 @@ test("mutateContracts kills missing completeness clause in Quintet findContiguou
   const completeness = report.results.find(r => r.clausePreview.includes("k > 0") && r.clausePreview.includes("(-1)"));
   assert.ok(completeness, "expected completeness clause in report");
   assert.equal(completeness.status, "killed");
+  assert.equal(completeness.witness, "minimum");
+  assert.ok(completeness.counterexampleSteps && completeness.counterexampleSteps > 0);
 });
 
 test("mutateContracts kills missing deletion clause in Folio mergeCell", (t) => {
@@ -356,5 +358,53 @@ test("mutateContracts supports --include to scope emission and mutation to selec
     assert.match(cliOut, /\[killed\s+\]\s+clamp\[1\]/);
   } finally {
     rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("simulation probes lost uniqueness without certifying a surviving scalar", () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "lsq-selector-mutation-"));
+  try {
+    const sourcePath = path.join(dir, "sample.ts");
+    const specPath = path.join(dir, "probe.qnt");
+    writeFileSync(sourcePath, String.raw`
+export function bounded(n: number): number {
+  //@ ensures 0 <= \result && \result <= 2
+  //@ ensures \result <= 0
+  //@ ensures \result >= 0
+  return 0;
+}
+`);
+    writeFileSync(specPath, `
+module probe {
+  import sample_contracts.* from "./sample.contracts"
+  var value: int
+  action init = value' = 0
+  action step = value' = bounded(1)
+  val safe = value == 0
+}
+`);
+    const report = mutateContracts({ sourcePath, specPath, invariant: "safe", maxSteps: 1, maxSamples: 1 });
+    assert.equal(report.baselineOk, true, report.baselineError);
+    const weakened = report.results.find(r => r.clausePreview.includes("res <= 0"));
+    assert.equal(weakened?.status, "killed", JSON.stringify(report.results));
+    assert.equal(weakened.witness, "maximum");
+    assert.ok(weakened.counterexampleSteps);
+    assert.equal(report.results.find(r => r.clausePreview === "((res >= 0))")?.status, "survived");
+
+    writeFileSync(specPath, `
+module probe {
+  import sample_contracts.* from "./sample.contracts"
+  var value: int
+  action init = value' = 0
+  action step = { nondet x = bounded_valid(1).oneOf() value' = x }
+  val safe = value >= 0
+}
+`);
+    const oracleOnly = mutateContracts({ sourcePath, specPath, invariant: "safe", maxSteps: 1, maxSamples: 1 });
+    const relational = oracleOnly.results.find(r => r.clausePreview.includes("res <= 0"));
+    assert.equal(relational?.status, "survived", JSON.stringify(oracleOnly));
+    assert.equal(relational.witness, undefined);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });

@@ -29,6 +29,12 @@ Or install globally:
 npm install -g lemmascript lemmascript-quint
 ```
 
+## Scalar selector compatibility
+
+Use Dafny 4.11.0 on `PATH` for automatic uniqueness checks. A bounded integer contract exports a scalar selector only when the emitter has an exact definition, a supported body translation or a uniqueness proof. The proof runs separately from source verification.
+
+If a selector disappears, check `--manifest` under `emitted.unproven`. Use `nondet x = fn_valid(...).oneOf()` in a Quint action when multiple answers are intentional. Check the set is nonempty as a separate property. For a deterministic operation, supply a defining equality or make its uniqueness provable. See [translation and migration](TRANSLATION.md#scalar-selectors-and-relational-calls).
+
 ## CLI Usage
 
 ```sh

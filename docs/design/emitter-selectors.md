@@ -1,12 +1,12 @@
 # Preserve contract results across generated calls
 
-**Proposal** · Emitter only · Reproduced on `bd4c3bb` with LemmaScript 0.6.24 and Quint 0.35.1
+**Original finding** · Emitter only · Reproduced on `bd4c3bb` with LemmaScript 0.6.24 and Quint 0.35.1
 
 A generated caller can exclude a result that the verified implementation returns. This happens when the emitter treats a set of permitted integer results as a single deterministic answer. The failure occurs before any handwritten protocol or test driver is involved.
 
 ## Decision
 
-Keep the full `fn_valid` set available for nondeterministic use. Allow a scalar call inside another generated definition only when the translation preserves the callee’s value. An exact definition or supported faithful body translation can supply that value. A selector derived solely from a relation needs evidence that exactly one result exists for every admissible call.
+Keep the full `fn_valid` set available for nondeterministic use. Allow a scalar call inside another generated definition only when the translation preserves the callee’s value. An exact definition or supported faithful body translation can supply that value. For a selector derived from a relation, prove uniqueness and check the candidate set is a singleton at evaluation. Existence still depends on the verified implementation and valid inputs.
 
 1. Track the origin of each helper in [the emitter](../../src/emit.ts). Distinguish a translated body, an exact definition and a selector synthesized from an oracle.
 2. Check dependencies transitively across preconditions, postconditions and helpers. If a scalar dependency lacks evidence, fail strict emission with the caller, clause, callee and reason. Suggest a defining postcondition or explicit use of the set in Quint.
@@ -58,7 +58,7 @@ lemmascript-quint check choice.ts
 quint test probe.qnt --backend=typescript --seed=0x42
 ```
 
-The first two commands succeed. Only `mirrorZeroTest` fails. As a control, replace the bound with `//@ ensures \result === (n === 0 ? 0 : 1)` and update `oracleTest` to expect `Set(0)`. All three tests pass. This isolates a translation issue downstream of Dafny.
+On the original revision the first two commands succeed and `mirrorZeroTest` fails. With [relational emission](../../TRANSLATION.md#scalar-selectors-and-relational-calls), all three tests pass. As a control, replace the bound with `//@ ensures \result === (n === 0 ? 0 : 1)` and update `oracleTest` to expect `Set(0)`. All three tests pass. This isolates a translation issue downstream of Dafny.
 
 ## Acceptance checks
 
