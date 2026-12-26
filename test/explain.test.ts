@@ -4,8 +4,8 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { mutateContracts, type MutationReport } from "../src/index.js";
-import { parseExplainProbeOutput } from "../src/mutate.js";
+import { loadTypedInfo, mutateContracts, type MutationReport } from "../src/index.js";
+import { explainSurvivingMutation, parseExplainProbeOutput } from "../src/mutate.js";
 
 const CLI_DIST = path.resolve("dist/cli.js");
 
@@ -300,6 +300,7 @@ test("Runoff acceptance test: --explain distinguishes none-observed from differe
     assert.equal(s1Empty?.status, "survived");
     assert.equal(s1Empty?.explanation?.kind, "none-observed");
     assert.equal(s1Empty?.explanation?.helper, "canAcceptBallot_valid");
+    assert.match(s1Empty?.explanation?.reason ?? "", /canAcceptBallot_valid/);
     assert.deepEqual(s1Empty?.explanation?.bounds, {
       mode: "simulate",
       backend: "typescript",
@@ -359,6 +360,7 @@ test("Runoff acceptance test: --explain distinguishes none-observed from differe
       { encoding: "utf8", env: { ...process.env, FORCE_COLOR: "1" } },
     );
     assert.match(cliText, /\[survived\s+\]\s+canAcceptBallot\[0\.3\]/);
+    assert.match(cliText, /Probed helper\s+canAcceptBallot_valid/);
     assert.match(cliText, /Evaluated arguments\s+\("open",/);
     assert.match(cliText, /Original answers\s+Set\(false\)/);
     assert.match(cliText, /Mutated answers\s+Set\(true\)/);
@@ -552,10 +554,12 @@ test("mutate --explain handles nondeterministic widening, 0/1-arg, binder hygien
     assert.equal(one1?.explanation?.witness.originalSet, "Set(false)");
     assert.equal(one1?.explanation?.witness.mutatedSet, "Set(true)");
 
-    // 4. Unused boolean helper -> none-observed
+    // 4. Unused boolean helper -> none-observed (explicitly naming the probed _valid helper)
     const unused0 = report.results.find(r => r.fn === "unusedBool" && r.subClauseIndex === 0);
     assert.equal(unused0?.status, "survived");
     assert.equal(unused0?.explanation?.kind, "none-observed");
+    assert.equal(unused0?.explanation?.helper, "unusedBool_valid");
+    assert.match(unused0?.explanation?.reason ?? "", /unusedBool_valid/);
 
     // 5. Non-boolean bounded int oracle -> unavailable (status preserved as survived)
     const clamp1 = report.results.find(r => r.fn === "clampInt" && r.clauseIndex === 1);
@@ -568,5 +572,111 @@ test("mutate --explain handles nondeterministic widening, 0/1-arg, binder hygien
     assert.equal(pair0?.status, "survived");
     assert.equal(pair0?.explanation?.kind, "unavailable");
     assert.match(pair0!.explanation!.reason, /Boolean _valid/);
+  });
+});
+
+// ── Resilience: probe I/O failures never abort the mutation report ─
+
+test("explainSurvivingMutation catches disk-full / I/O failures cleanly without leaking fds or throwing", () => {
+  withTempDir("lsq-explain-io-", (root) => {
+    mkdirSync(path.join(root, "src"));
+    mkdirSync(path.join(root, "specs"));
+    const sourcePath = path.join(root, "src/simple.ts");
+    const contractsPath = path.join(root, "src/simple.contracts.qnt");
+    const specPath = path.join(root, "specs/simple.qnt");
+
+    writeFileSync(
+      sourcePath,
+      [
+        "export function ok(x: number): boolean {",
+        "  //@ ensures \\result === (x > 0 && x < 10)",
+        "  return x > 0 && x < 10;",
+        "}",
+        "",
+      ].join("\n"),
+    );
+    writeFileSync(
+      specPath,
+      [
+        "module simple {",
+        '  import simple_contracts.* from "../src/simple.contracts"',
+        "  var flag: bool",
+        "  action init = { flag' = true }",
+        "  action step = { nondet v = ok_valid(5).oneOf(); flag' = v }",
+        "  val Inv = flag or not(flag)",
+        "}",
+        "",
+      ].join("\n"),
+    );
+
+    const typed = loadTypedInfo(sourcePath, { bodies: true });
+    const fn = typed.functions[0];
+    const baseParams = {
+      absSource: sourcePath,
+      absSpec: specPath,
+      absContracts: contractsPath,
+      fn,
+      mutated: typed,
+      baselineOracles: new Set(["ok"]),
+      mutatedOracles: new Set(["ok"]),
+      mutEmitOpts: {},
+      main: "simple",
+      invariant: "Inv",
+      mode: "simulate" as const,
+      backend: "typescript" as const,
+      verifier: "apalache" as const,
+      maxSamples: 5,
+      maxSteps: 3,
+      seed: "0x42",
+    };
+
+    // 1. Sandbox creation fails (e.g. ENOSPC) -> returns unavailable without throwing
+    const rSandbox = explainSurvivingMutation({
+      ...baseParams,
+      io: {
+        createSandbox: () => {
+          throw Object.assign(new Error("ENOSPC: no space left on device"), { code: "ENOSPC" });
+        },
+      },
+    });
+    assert.equal(rSandbox.kind, "unavailable");
+    assert.equal(rSandbox.helper, "ok_valid");
+    assert.match(rSandbox.reason, /ENOSPC/);
+
+    // 2. Second openFile fails (stderr log ENOSPC) -> closes already-opened stdout fd and returns unavailable
+    if (hasQuint()) {
+      let opens = 0;
+      const closedFds: number[] = [];
+      const rOpen2 = explainSurvivingMutation({
+        ...baseParams,
+        io: {
+          openFile: () => {
+            opens++;
+            if (opens === 1) return 4242;
+            throw Object.assign(new Error("ENOSPC: no space left on device"), { code: "ENOSPC" });
+          },
+          closeFile: (fd) => {
+            closedFds.push(fd);
+          },
+        },
+      });
+      assert.equal(rOpen2.kind, "unavailable");
+      assert.equal(rOpen2.helper, "ok_valid");
+      assert.match(rOpen2.reason, /ENOSPC/);
+      assert.deepEqual(closedFds, [4242], "must close first opened fd when second open fails");
+
+      // 3. Reading probe output fails (EIO) -> returns unavailable without throwing
+      const rRead = explainSurvivingMutation({
+        ...baseParams,
+        io: {
+          readPrefix: () => {
+            throw Object.assign(new Error("EIO: i/o error reading probe log"), { code: "EIO" });
+          },
+        },
+      });
+      assert.equal(rRead.kind, "unavailable");
+      assert.equal(rRead.helper, "ok_valid");
+      assert.match(rRead.reason, /EIO/);
+    }
   });
 });

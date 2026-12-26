@@ -592,7 +592,15 @@ export function parseExplainProbeOutput(
   };
 }
 
-function explainSurvivingMutation(params: {
+export interface ExplainProbeIO {
+  createSandbox?: typeof createMutationSandbox;
+  openFile?: typeof openSync;
+  closeFile?: typeof closeSync;
+  writeFile?: typeof writeFileSync;
+  readPrefix?: typeof readProbePrefixFromFile;
+}
+
+export function explainSurvivingMutation(params: {
   absSource: string;
   absSpec: string;
   absContracts: string;
@@ -609,6 +617,7 @@ function explainSurvivingMutation(params: {
   maxSamples: number;
   maxSteps: number;
   seed: string;
+  io?: ExplainProbeIO;
 }): MutationExplanation {
   const bounds: MutationExplainBounds =
     params.mode === "verify"
@@ -642,6 +651,12 @@ function explainSurvivingMutation(params: {
     };
   }
 
+  const createSandbox = params.io?.createSandbox ?? createMutationSandbox;
+  const openFile = params.io?.openFile ?? openSync;
+  const closeFile = params.io?.closeFile ?? closeSync;
+  const writeFile = params.io?.writeFile ?? writeFileSync;
+  const readPrefix = params.io?.readPrefix ?? readProbePrefixFromFile;
+
   const tagToken = randomBytes(8).toString("hex");
   let probeQnt: string;
   try {
@@ -663,13 +678,15 @@ function explainSurvivingMutation(params: {
     };
   }
 
-  const { sandbox, sandboxSpec, sandboxContracts } = createMutationSandbox(
-    params.absSpec,
-    params.absContracts,
-    "ls-quint-explain-",
-  );
+  let sandbox: string | null = null;
+  let outFd: number | null = null;
+  let errFd: number | null = null;
   try {
-    writeFileSync(sandboxContracts, probeQnt);
+    const created = createSandbox(params.absSpec, params.absContracts, "ls-quint-explain-");
+    sandbox = created.sandbox;
+    const { sandboxSpec, sandboxContracts } = created;
+
+    writeFile(sandboxContracts, probeQnt);
 
     const tcSpec = spawnSync("quint", ["typecheck", sandboxSpec], { encoding: "utf8" });
     if (tcSpec.status !== 0) {
@@ -704,18 +721,16 @@ function explainSurvivingMutation(params: {
 
     const stdoutPath = path.join(sandbox, "probe.stdout.log");
     const stderrPath = path.join(sandbox, "probe.stderr.log");
-    const outFd = openSync(stdoutPath, "w");
-    const errFd = openSync(stderrPath, "w");
-    let runRes: ReturnType<typeof spawnSync>;
-    try {
-      runRes = spawnSync("quint", args, {
-        stdio: ["ignore", outFd, errFd],
-        env: { ...process.env, NO_COLOR: "1", FORCE_COLOR: "0" },
-      });
-    } finally {
-      closeSync(outFd);
-      closeSync(errFd);
-    }
+    outFd = openFile(stdoutPath, "w");
+    errFd = openFile(stderrPath, "w");
+    const runRes = spawnSync("quint", args, {
+      stdio: ["ignore", outFd, errFd],
+      env: { ...process.env, NO_COLOR: "1", FORCE_COLOR: "0" },
+    });
+    closeFile(outFd);
+    outFd = null;
+    closeFile(errFd);
+    errFd = null;
 
     if (runRes.error) {
       return {
@@ -726,9 +741,14 @@ function explainSurvivingMutation(params: {
       };
     }
     if (runRes.status !== 0) {
-      const errSnippet = existsSync(stderrPath)
-        ? readFileSync(stderrPath, "utf8").trim().split(/\r?\n/)[0] ?? ""
-        : "";
+      let errSnippet = "";
+      try {
+        if (existsSync(stderrPath)) {
+          errSnippet = readFileSync(stderrPath, "utf8").trim().split(/\r?\n/)[0] ?? "";
+        }
+      } catch {
+        // ignore unreadable stderr log
+      }
       return {
         kind: "unavailable",
         helper,
@@ -738,7 +758,7 @@ function explainSurvivingMutation(params: {
     }
 
     const endMarker = `> __LSQ_END_${tagToken}__ true`;
-    const { text, truncated } = readProbePrefixFromFile(stdoutPath, endMarker);
+    const { text, truncated } = readPrefix(stdoutPath, endMarker);
     const parsed = parseExplainProbeOutput(text, tagToken, params.fn.params.length, truncated);
     if (parsed.kind === "difference") {
       return {
@@ -752,7 +772,7 @@ function explainSurvivingMutation(params: {
       return {
         kind: "none-observed",
         helper,
-        reason: "No differing call observed within the simulation budget",
+        reason: `No differing call to ${helper} observed within the simulation budget`,
         bounds,
       };
     }
@@ -762,8 +782,35 @@ function explainSurvivingMutation(params: {
       reason: parsed.reason,
       bounds,
     };
+  } catch (err) {
+    return {
+      kind: "unavailable",
+      helper,
+      reason: `Explain probe failed: ${err instanceof Error ? err.message : String(err)}`,
+      bounds,
+    };
   } finally {
-    rmSync(sandbox, { recursive: true, force: true });
+    if (outFd !== null) {
+      try {
+        closeFile(outFd);
+      } catch {
+        // best-effort fd cleanup
+      }
+    }
+    if (errFd !== null) {
+      try {
+        closeFile(errFd);
+      } catch {
+        // best-effort fd cleanup
+      }
+    }
+    if (sandbox !== null) {
+      try {
+        rmSync(sandbox, { recursive: true, force: true });
+      } catch {
+        // best-effort sandbox cleanup
+      }
+    }
   }
 }
 
@@ -909,8 +956,10 @@ export function mutateContracts(options: MutateContractsOptions): MutationReport
             counterexampleSteps: run.steps,
           });
         } else if (run.kind === "ok") {
-          const explanation = options.explain
-            ? explainSurvivingMutation({
+          let explanation: MutationExplanation | undefined;
+          if (options.explain) {
+            try {
+              explanation = explainSurvivingMutation({
                 absSource,
                 absSpec,
                 absContracts,
@@ -927,8 +976,19 @@ export function mutateContracts(options: MutateContractsOptions): MutationReport
                 maxSamples,
                 maxSteps,
                 seed,
-              })
-            : undefined;
+              });
+            } catch (err) {
+              explanation = {
+                kind: "unavailable",
+                helper: `${fn.name}_valid`,
+                reason: `Explain probe failed: ${err instanceof Error ? err.message : String(err)}`,
+                bounds:
+                  mode === "verify"
+                    ? { mode: "verify", verifier, maxSteps }
+                    : { mode: "simulate", backend, maxSamples, maxSteps, seed },
+              };
+            }
+          }
           results.push({
             fn: fn.name,
             clauseIndex: cand.clauseIndex,

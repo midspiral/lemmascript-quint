@@ -259,6 +259,7 @@ export function runCli(argv: string[]): void {
         if (r.explanation) {
           if (r.explanation.kind === "difference") {
             const alignedArgs = r.explanation.witness.args.replace(/\n/g, "\n                         ");
+            console.log(`    Probed helper        ${r.explanation.helper}`);
             console.log(`    Evaluated arguments  ${alignedArgs}`);
             console.log(`    Original answers     ${r.explanation.witness.originalSet}`);
             console.log(`    Mutated answers      ${r.explanation.witness.mutatedSet}`);
