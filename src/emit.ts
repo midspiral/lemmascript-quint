@@ -52,9 +52,20 @@ export interface QuintEmitOptions {
   candidates?: string[];
 }
 
+export interface BooleanOracleExplainProbe {
+  /** Target Boolean function name whose `<fn>_valid` oracle should be instrumented. */
+  fnName: string;
+  /** Original (unmutated) function info used to emit the baseline comparison oracle. */
+  originalFn: TypedFnInfo;
+  /** Unique per-probe tag token used in `q::debug` markers. */
+  tagToken: string;
+}
+
 export interface InternalQuintEmitOptions extends QuintEmitOptions {
   /** Precomputed `<fn>_universe` definitions frozen from the original contract before mutation. */
   frozenUniverses?: Map<string, FrozenCandidateUniverse>;
+  /** Optional probe instrumentation comparing original vs mutated Boolean `_valid` answers. */
+  explainProbe?: BooleanOracleExplainProbe;
 }
 
 export interface QuintEmitMetadata {
@@ -1430,6 +1441,9 @@ class QuintEmitter {
       if (frozen) {
         for (const dep of frozen.localDeps) refs.add(dep);
       }
+      if (this.options.explainProbe && this.options.explainProbe.fnName === cur.name) {
+        for (const e of this.options.explainProbe.originalFn.ensures) this.collectLocalCalls(e, refs);
+      }
       for (const ref of refs) {
         if (!wanted.has(ref) && byName.has(ref)) {
           wanted.add(ref);
@@ -1819,22 +1833,94 @@ class QuintEmitter {
 
           const resDomain = this.withRenames(paramRenames, () => this.extractResultDomain(fn));
           if (resDomain) {
-            const callWithR = paramCall ? `${paramCall}, _r` : "_r";
-            const validCode = `  pure def ${fn.name}_valid(${paramSig}): Set[${retTy}] =\n    ${resDomain}.filter(_r => ${fn.name}_ensures(${callWithR}))`;
-            out.push(`  // Nondeterministic oracle: ALL return values permitted by ${fn.name}'s LemmaScript contract`);
-            out.push(validCode);
-            out.push("");
-            this.emittedOracles.push(fn.name);
-            this.emittedSymbols.push({ name: `${fn.name}_valid`, kind: "oracle" });
+            const probe = this.options.explainProbe;
+            if (
+              probe &&
+              probe.fnName === fn.name &&
+              fn.returnTy.kind === "bool" &&
+              probe.originalFn.returnTy.kind === "bool" &&
+              probe.originalFn.ensures.length > 0
+            ) {
+              const probeUsed = this.collectModuleScopeNames();
+              for (const p of fn.params) {
+                probeUsed.add(p.name);
+                probeUsed.add(safeParamName(p.name));
+              }
+              const origEnsName = this.freshLocalName(`__lsq_orig_${fn.name}_ensures`, probeUsed);
+              const origValidName = this.freshLocalName(`__lsq_orig_${fn.name}_valid`, probeUsed);
+              const mutValidName = this.freshLocalName(`__lsq_mut_${fn.name}_valid`, probeUsed);
+              const origVar = this.freshLocalName("_orig", probeUsed);
+              const mutVar = this.freshLocalName("_mut", probeUsed);
+              const rVar = this.freshLocalName("_r", probeUsed);
 
-            if (!this.emittedPureFns.has(fn.name) && (fn.returnTy.kind === "int" || fn.returnTy.kind === "nat")) {
-              const selCode = `  pure def ${fn.name}(${paramSig}): ${retTy} =\n    ${fn.name}_valid(${paramCall}).fold(-1, (_acc, _r) => _r)`;
-              out.push(`  // Contract-backed selector (unique when ${fn.name}'s contract is uniquely determining)`);
-              out.push(selCode);
+              const origEnsStr = this.withRenames(ensRenames, () =>
+                probe.originalFn.ensures.map(e => `(${this.emitExpr(e)})`).join(" and\n    "),
+              );
+              this.recordLocalCalls(fn.name, "ensures", probe.originalFn.ensures);
+              const callWithProbeR = paramCall ? `${paramCall}, ${rVar}` : rVar;
+              const origValidDecl = paramSig
+                ? `  pure def ${origValidName}(${paramSig}): Set[bool] =`
+                : `  pure val ${origValidName}: Set[bool] =`;
+              const mutValidDecl = paramSig
+                ? `  pure def ${mutValidName}(${paramSig}): Set[bool] =`
+                : `  pure val ${mutValidName}: Set[bool] =`;
+              const validDecl = paramSig
+                ? `  pure def ${fn.name}_valid(${paramSig}): Set[bool] = {`
+                : `  pure val ${fn.name}_valid: Set[bool] = {`;
+              const origValidCall = paramCall ? `${origValidName}(${paramCall})` : origValidName;
+              const mutValidCall = paramCall ? `${mutValidName}(${paramCall})` : mutValidName;
+              const argsExpr =
+                fn.params.length === 0
+                  ? '"()"'
+                  : fn.params.length === 1
+                    ? safeParamName(fn.params[0].name)
+                    : `(${paramCall})`;
+
+              out.push(`  pure def ${origEnsName}(${ensParams}): bool =`);
+              out.push(`    ${origEnsStr}`);
               out.push("");
-              this.emittedPureFns.add(fn.name);
-              this.emittedSymbols.push({ name: fn.name, kind: "contract selector" });
-              this.recordHelperMeta(fn.name, `${ensCode}\n${validCode}\n${selCode}`, ensCalls);
+              out.push(origValidDecl);
+              out.push(`    ${resDomain}.filter(${rVar} => ${origEnsName}(${callWithProbeR}))`);
+              out.push("");
+              out.push(mutValidDecl);
+              out.push(`    ${resDomain}.filter(${rVar} => ${fn.name}_ensures(${callWithProbeR}))`);
+              out.push("");
+              out.push(`  // Explain probe: compares original vs mutated ${fn.name}_valid answers`);
+              out.push(validDecl);
+              out.push(`    val ${origVar} = ${origValidCall}`);
+              out.push(`    val ${mutVar} = ${mutValidCall}`);
+              out.push(`    if (${origVar} != ${mutVar})`);
+              out.push(`      (`);
+              out.push(`        q::debug("__LSQ_ORIG_${probe.tagToken}__", ${origVar}),`);
+              out.push(`        q::debug("__LSQ_MUT_${probe.tagToken}__", ${mutVar}),`);
+              out.push(`        q::debug("__LSQ_ARGS_${probe.tagToken}__", ${argsExpr}),`);
+              out.push(`        q::debug("__LSQ_END_${probe.tagToken}__", true)`);
+              out.push(`      )._2`);
+              out.push(`    else ${mutVar}`);
+              out.push(`  }`);
+              out.push("");
+              this.emittedOracles.push(fn.name);
+              this.emittedSymbols.push({ name: `${fn.name}_valid`, kind: "oracle" });
+            } else {
+              const validParamNames = new Set(fn.params.map(p => safeParamName(p.name)));
+              const rVar = validParamNames.has("_r") ? this.freshLocalName("_r", validParamNames) : "_r";
+              const callWithR = paramCall ? `${paramCall}, ${rVar}` : rVar;
+              const validCode = `  pure def ${fn.name}_valid(${paramSig}): Set[${retTy}] =\n    ${resDomain}.filter(${rVar} => ${fn.name}_ensures(${callWithR}))`;
+              out.push(`  // Nondeterministic oracle: ALL return values permitted by ${fn.name}'s LemmaScript contract`);
+              out.push(validCode);
+              out.push("");
+              this.emittedOracles.push(fn.name);
+              this.emittedSymbols.push({ name: `${fn.name}_valid`, kind: "oracle" });
+
+              if (!this.emittedPureFns.has(fn.name) && (fn.returnTy.kind === "int" || fn.returnTy.kind === "nat")) {
+                const selCode = `  pure def ${fn.name}(${paramSig}): ${retTy} =\n    ${fn.name}_valid(${paramCall}).fold(-1, (_acc, _r) => _r)`;
+                out.push(`  // Contract-backed selector (unique when ${fn.name}'s contract is uniquely determining)`);
+                out.push(selCode);
+                out.push("");
+                this.emittedPureFns.add(fn.name);
+                this.emittedSymbols.push({ name: fn.name, kind: "contract selector" });
+                this.recordHelperMeta(fn.name, `${ensCode}\n${validCode}\n${selCode}`, ensCalls);
+              }
             }
           }
         } catch (err) {

@@ -32,7 +32,7 @@ function usage(exitCode = 1): never {
   log("  lemmascript-quint emit <file.ts> [--out=<path>] [--module=<name>] [--include=a,b] [--candidates=a,b] [--allow-omitted] [--no-bodies] [--manifest=<path>] [--lsc=<path>]");
   log("  lemmascript-quint check <file.ts> [same flags as emit]   (emit + quint typecheck)");
   log("  lemmascript-quint verify <spec.qnt> --invariant=<Inv> [--main=<mod>] [--max-steps=10] [--verifier=apalache|tlc] [--out-itf=<path>]");
-  log("  lemmascript-quint mutate <file.ts> --spec=<spec.qnt> --invariant=<Inv> [--main=<mod>] [--include=a,b] [--candidates=a,b] [--fn=a,b] [--mode=simulate|verify] [--verifier=apalache|tlc] [--max-samples=200] [--max-steps=30] [--seed=0x42] [--json] [--lsc=<path>]");
+  log("  lemmascript-quint mutate <file.ts> --spec=<spec.qnt> --invariant=<Inv> [--main=<mod>] [--include=a,b] [--candidates=a,b] [--fn=a,b] [--mode=simulate|verify] [--verifier=apalache|tlc] [--max-samples=200] [--max-steps=30] [--seed=0x42] [--explain] [--json] [--lsc=<path>]");
   log("  lemmascript-quint --version | --help");
   process.exit(exitCode);
 }
@@ -197,6 +197,7 @@ export function runCli(argv: string[]): void {
     const maxSamplesRaw = getFlagValue(args, "--max-samples=");
     const maxStepsRaw = getFlagValue(args, "--max-steps=");
     const seed = getFlagValue(args, "--seed=");
+    const explain = hasFlag(args, "--explain");
     const jsonOut = hasFlag(args, "--json");
 
     const stray = args.find(a => a.startsWith("-"));
@@ -227,6 +228,7 @@ export function runCli(argv: string[]): void {
         maxSamples: maxSamplesRaw ? Number(maxSamplesRaw) : undefined,
         maxSteps: maxStepsRaw ? Number(maxStepsRaw) : undefined,
         seed,
+        explain,
         lscPath,
       });
     } catch (err) {
@@ -254,6 +256,19 @@ export function runCli(argv: string[]): void {
             ? ` — ${firstErrorLine(r.detail)}`
             : "";
         console.log(`  [${tag}] ${label}  ${r.clausePreview}${extra}  (${r.durationMs}ms)`);
+        if (r.explanation) {
+          if (r.explanation.kind === "difference") {
+            const alignedArgs = r.explanation.witness.args.replace(/\n/g, "\n                         ");
+            console.log(`    Evaluated arguments  ${alignedArgs}`);
+            console.log(`    Original answers     ${r.explanation.witness.originalSet}`);
+            console.log(`    Mutated answers      ${r.explanation.witness.mutatedSet}`);
+            console.log(`    ${report.invariant.padEnd(20)} no violation found within the simulation budget`);
+          } else if (r.explanation.kind === "none-observed") {
+            console.log(`    Explanation          ${r.explanation.reason}`);
+          } else {
+            console.log(`    Explanation          unavailable — ${r.explanation.reason}`);
+          }
+        }
       }
       const s = report.summary;
       console.log(

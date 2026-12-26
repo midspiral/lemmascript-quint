@@ -20,7 +20,21 @@
  */
 
 import { spawnSync } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import {
+  closeSync,
+  cpSync,
+  existsSync,
+  fstatSync,
+  mkdirSync,
+  mkdtempSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  readSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import {
@@ -31,9 +45,51 @@ import {
   type QuintEmitMetadata,
   type QuintEmitResult,
 } from "./emit.js";
-import { loadTypedInfo, type TExpr, type TypedInfoOutput } from "./typed-info.js";
+import { loadTypedInfo, type TExpr, type TypedFnInfo, type TypedInfoOutput } from "./typed-info.js";
 
 export type MutationStatus = "killed" | "survived" | "emit-error" | "typecheck-error" | "runtime-error";
+
+export interface MutationExplainBounds {
+  mode: "simulate" | "verify";
+  backend?: "typescript" | "rust";
+  verifier?: "apalache" | "tlc";
+  maxSamples?: number;
+  maxSteps: number;
+  seed?: string;
+}
+
+export interface MutationExplainWitness {
+  /** Quint-formatted evaluated argument tuple (e.g. `("open", "open", "v1", "", [], Set("A", "B", "C"))`). */
+  args: string;
+  /** Boolean answers permitted by the original contract on `args`. */
+  originalAnswers: boolean[];
+  /** Boolean answers permitted by the mutated contract on `args`. */
+  mutatedAnswers: boolean[];
+  /** Quint-formatted original answer set (e.g. `Set(false)`). */
+  originalSet: string;
+  /** Quint-formatted mutated answer set (e.g. `Set(true)`). */
+  mutatedSet: string;
+}
+
+export type MutationExplanation =
+  | {
+      kind: "difference";
+      helper: string;
+      witness: MutationExplainWitness;
+      bounds: MutationExplainBounds;
+    }
+  | {
+      kind: "none-observed";
+      helper: string;
+      reason: string;
+      bounds: MutationExplainBounds;
+    }
+  | {
+      kind: "unavailable";
+      helper?: string;
+      reason: string;
+      bounds: MutationExplainBounds;
+    };
 
 export interface ClauseMutationResult {
   fn: string;
@@ -48,6 +104,8 @@ export interface ClauseMutationResult {
   durationMs: number;
   counterexampleSteps?: number;
   detail?: string;
+  /** Present on surviving mutations when `explain: true` is requested. */
+  explanation?: MutationExplanation;
 }
 
 export interface MutationReport {
@@ -97,6 +155,8 @@ export interface MutateContractsOptions {
   mode?: "simulate" | "verify";
   /** Symbolic verifier backend when `mode === "verify"` (default: `"apalache"`). */
   verifier?: "apalache" | "tlc";
+  /** When true, probes supported surviving mutations in a separate sandbox to capture a differing call witness. */
+  explain?: boolean;
   /** Optional explicit path to LemmaScript's `lsc`. */
   lscPath?: string;
   /** Working directory for resolving relative paths. */
@@ -372,6 +432,341 @@ function findFrozenDependencyDrift(
   return null;
 }
 
+const PROBE_READ_CHUNK_BYTES = 64 * 1024;
+const PROBE_MAX_SCAN_BYTES = 4 * 1024 * 1024;
+
+function createMutationSandbox(
+  absSpec: string,
+  absContracts: string,
+  prefix: string,
+): { sandbox: string; sandboxSpec: string; sandboxContracts: string } {
+  const ancestor = commonAncestorDir([path.dirname(absSpec), path.dirname(absContracts)]);
+  const relSpec = path.relative(ancestor, absSpec);
+  const relContracts = path.relative(ancestor, absContracts);
+
+  const sandbox = mkdtempSync(path.join(tmpdir(), prefix));
+  const sandboxSpec = path.join(sandbox, relSpec);
+  const sandboxContracts = path.join(sandbox, relContracts);
+  mkdirSync(path.dirname(sandboxSpec), { recursive: true });
+  mkdirSync(path.dirname(sandboxContracts), { recursive: true });
+  // Copy the directory containing specPath in case the spec imports sibling `.qnt` files.
+  cpSync(path.dirname(absSpec), path.dirname(sandboxSpec), { recursive: true });
+  // Copy sibling `.qnt` files alongside contractsPath (e.g. other `.contracts.qnt` modules
+  // imported by multi-module specs) before overwriting sandboxContracts.
+  const contractsDir = path.dirname(absContracts);
+  if (existsSync(contractsDir)) {
+    for (const entry of readdirSync(contractsDir, { withFileTypes: true })) {
+      if (entry.isFile() && entry.name.endsWith(".qnt")) {
+        cpSync(path.join(contractsDir, entry.name), path.join(path.dirname(sandboxContracts), entry.name));
+      }
+    }
+  }
+  return { sandbox, sandboxSpec, sandboxContracts };
+}
+
+function parseQuintBoolSet(raw: string): boolean[] | null {
+  const s = raw.trim();
+  if (s === "Set()") return [];
+  if (s === "Set(false)") return [false];
+  if (s === "Set(true)") return [true];
+  if (s === "Set(false, true)" || s === "Set(true, false)") return [false, true];
+  return null;
+}
+
+function formatQuintBoolSet(values: boolean[]): string {
+  return `Set(${values.join(", ")})`;
+}
+
+function findLinePrefixIndex(text: string, prefix: string, from = 0): number {
+  let pos = from;
+  while (pos <= text.length) {
+    const hit = text.indexOf(prefix, pos);
+    if (hit === -1) return -1;
+    if (hit === 0 || text[hit - 1] === "\n") return hit;
+    pos = hit + 1;
+  }
+  return -1;
+}
+
+function readProbePrefixFromFile(filePath: string, endMarker: string): { text: string; truncated: boolean } {
+  const fd = openSync(filePath, "r");
+  try {
+    const chunks: Buffer[] = [];
+    let totalBytes = 0;
+    const buf = Buffer.allocUnsafe(PROBE_READ_CHUNK_BYTES);
+    let combined = "";
+    while (totalBytes < PROBE_MAX_SCAN_BYTES) {
+      const toRead = Math.min(PROBE_READ_CHUNK_BYTES, PROBE_MAX_SCAN_BYTES - totalBytes);
+      const n = readSync(fd, buf, 0, toRead, totalBytes);
+      if (n <= 0) break;
+      chunks.push(Buffer.from(buf.subarray(0, n)));
+      totalBytes += n;
+      combined = Buffer.concat(chunks).toString("utf8");
+      const endIdx = combined.indexOf(endMarker);
+      if (endIdx !== -1) {
+        return { text: combined.slice(0, endIdx + endMarker.length), truncated: false };
+      }
+    }
+    const statSize = fstatSync(fd).size;
+    return { text: combined, truncated: statSize > totalBytes };
+  } finally {
+    closeSync(fd);
+  }
+}
+
+export function parseExplainProbeOutput(
+  text: string,
+  tagToken: string,
+  paramCount: number,
+  truncated = false,
+): { kind: "difference"; witness: MutationExplainWitness } | { kind: "none-observed" } | { kind: "unavailable"; reason: string } {
+  const normalized = text.replace(/\r\n/g, "\n");
+  const origPrefix = `> __LSQ_ORIG_${tagToken}__ `;
+  const mutPrefix = `> __LSQ_MUT_${tagToken}__ `;
+  const argsPrefix = `> __LSQ_ARGS_${tagToken}__ `;
+  const endLine = `\n> __LSQ_END_${tagToken}__ true`;
+
+  const origIdx = findLinePrefixIndex(normalized, origPrefix);
+  if (origIdx === -1) {
+    if (truncated) {
+      return { kind: "unavailable", reason: "Probe output exceeded scan limit before witness marker" };
+    }
+    if (
+      normalized.includes(`__LSQ_ORIG_${tagToken}__`) ||
+      normalized.includes(`__LSQ_MUT_${tagToken}__`) ||
+      normalized.includes(`__LSQ_ARGS_${tagToken}__`) ||
+      normalized.includes(`__LSQ_END_${tagToken}__`)
+    ) {
+      return { kind: "unavailable", reason: "Unreadable probe output" };
+    }
+    return { kind: "none-observed" };
+  }
+
+  const origLineEnd = normalized.indexOf("\n", origIdx);
+  if (origLineEnd === -1) return { kind: "unavailable", reason: "Unreadable probe output" };
+  const origAnswers = parseQuintBoolSet(normalized.slice(origIdx + origPrefix.length, origLineEnd));
+  if (!origAnswers) return { kind: "unavailable", reason: "Unreadable original answer set in probe output" };
+
+  const mutStart = origLineEnd + 1;
+  if (!normalized.startsWith(mutPrefix, mutStart)) {
+    return { kind: "unavailable", reason: "Unreadable probe output (missing mutated answer line)" };
+  }
+  const mutLineEnd = normalized.indexOf("\n", mutStart);
+  if (mutLineEnd === -1) return { kind: "unavailable", reason: "Unreadable probe output" };
+  const mutAnswers = parseQuintBoolSet(normalized.slice(mutStart + mutPrefix.length, mutLineEnd));
+  if (!mutAnswers) return { kind: "unavailable", reason: "Unreadable mutated answer set in probe output" };
+
+  const originalSet = formatQuintBoolSet(origAnswers);
+  const mutatedSet = formatQuintBoolSet(mutAnswers);
+  if (originalSet === mutatedSet) {
+    return { kind: "unavailable", reason: "Unreadable probe output (identical answer sets reported as differing)" };
+  }
+
+  const argsLineStart = mutLineEnd + 1;
+  if (!normalized.startsWith(argsPrefix, argsLineStart)) {
+    return { kind: "unavailable", reason: "Unreadable probe output (missing arguments line)" };
+  }
+  const argsContentStart = argsLineStart + argsPrefix.length;
+  const endIdx = normalized.indexOf(endLine, argsContentStart);
+  if (endIdx === -1) {
+    return { kind: "unavailable", reason: "Unreadable probe output (unterminated witness block)" };
+  }
+
+  const rawArgs = normalized.slice(argsContentStart, endIdx).trim();
+  const args =
+    paramCount === 0
+      ? "()"
+      : paramCount === 1
+        ? `(${rawArgs})`
+        : rawArgs;
+
+  return {
+    kind: "difference",
+    witness: {
+      args,
+      originalAnswers: origAnswers,
+      mutatedAnswers: mutAnswers,
+      originalSet,
+      mutatedSet,
+    },
+  };
+}
+
+function explainSurvivingMutation(params: {
+  absSource: string;
+  absSpec: string;
+  absContracts: string;
+  fn: TypedFnInfo;
+  mutated: TypedInfoOutput;
+  baselineOracles: Set<string>;
+  mutatedOracles: Set<string>;
+  mutEmitOpts: InternalQuintEmitOptions;
+  main?: string;
+  invariant: string;
+  mode: "simulate" | "verify";
+  backend: "typescript" | "rust";
+  verifier: "apalache" | "tlc";
+  maxSamples: number;
+  maxSteps: number;
+  seed: string;
+}): MutationExplanation {
+  const bounds: MutationExplainBounds =
+    params.mode === "verify"
+      ? { mode: "verify", verifier: params.verifier, maxSteps: params.maxSteps }
+      : {
+          mode: "simulate",
+          backend: params.backend,
+          maxSamples: params.maxSamples,
+          maxSteps: params.maxSteps,
+          seed: params.seed,
+        };
+
+  if (params.mode !== "simulate" || params.backend !== "typescript") {
+    return {
+      kind: "unavailable",
+      reason: "--explain currently requires simulate mode with the typescript backend",
+      bounds,
+    };
+  }
+
+  const helper = `${params.fn.name}_valid`;
+  if (
+    params.fn.returnTy.kind !== "bool" ||
+    !params.baselineOracles.has(params.fn.name) ||
+    !params.mutatedOracles.has(params.fn.name)
+  ) {
+    return {
+      kind: "unavailable",
+      reason: `--explain currently supports Boolean _valid helpers only ('${params.fn.name}' is not a Boolean _valid helper)`,
+      bounds,
+    };
+  }
+
+  const tagToken = randomBytes(8).toString("hex");
+  let probeQnt: string;
+  try {
+    const probeRes = emitStrictWithMetadata(params.mutated, path.basename(params.absSource), {
+      ...params.mutEmitOpts,
+      explainProbe: {
+        fnName: params.fn.name,
+        originalFn: params.fn,
+        tagToken,
+      },
+    });
+    probeQnt = probeRes.code;
+  } catch (err) {
+    return {
+      kind: "unavailable",
+      helper,
+      reason: `Failed to emit explain probe: ${err instanceof Error ? err.message : String(err)}`,
+      bounds,
+    };
+  }
+
+  const { sandbox, sandboxSpec, sandboxContracts } = createMutationSandbox(
+    params.absSpec,
+    params.absContracts,
+    "ls-quint-explain-",
+  );
+  try {
+    writeFileSync(sandboxContracts, probeQnt);
+
+    const tcSpec = spawnSync("quint", ["typecheck", sandboxSpec], { encoding: "utf8" });
+    if (tcSpec.status !== 0) {
+      return {
+        kind: "unavailable",
+        helper,
+        reason: `Explain probe failed quint typecheck: ${spawnOutput(tcSpec).split(/\r?\n/)[0] ?? "typecheck error"}`,
+        bounds,
+      };
+    }
+    const tcContracts = spawnSync("quint", ["typecheck", sandboxContracts], { encoding: "utf8" });
+    if (tcContracts.status !== 0) {
+      return {
+        kind: "unavailable",
+        helper,
+        reason: `Explain probe contracts failed quint typecheck: ${spawnOutput(tcContracts).split(/\r?\n/)[0] ?? "typecheck error"}`,
+        bounds,
+      };
+    }
+
+    const args = [
+      "run",
+      sandboxSpec,
+      "--backend", params.backend,
+      "--invariant", params.invariant,
+      "--max-samples", String(params.maxSamples),
+      "--max-steps", String(params.maxSteps),
+      "--seed", params.seed,
+      "--verbosity", "0",
+    ];
+    if (params.main) args.push("--main", params.main);
+
+    const stdoutPath = path.join(sandbox, "probe.stdout.log");
+    const stderrPath = path.join(sandbox, "probe.stderr.log");
+    const outFd = openSync(stdoutPath, "w");
+    const errFd = openSync(stderrPath, "w");
+    let runRes: ReturnType<typeof spawnSync>;
+    try {
+      runRes = spawnSync("quint", args, {
+        stdio: ["ignore", outFd, errFd],
+        env: { ...process.env, NO_COLOR: "1", FORCE_COLOR: "0" },
+      });
+    } finally {
+      closeSync(outFd);
+      closeSync(errFd);
+    }
+
+    if (runRes.error) {
+      return {
+        kind: "unavailable",
+        helper,
+        reason: `Explain probe failed to run quint: ${runRes.error.message}`,
+        bounds,
+      };
+    }
+    if (runRes.status !== 0) {
+      const errSnippet = existsSync(stderrPath)
+        ? readFileSync(stderrPath, "utf8").trim().split(/\r?\n/)[0] ?? ""
+        : "";
+      return {
+        kind: "unavailable",
+        helper,
+        reason: `Explain probe exited with status ${runRes.status}${errSnippet ? `: ${errSnippet}` : ""}`,
+        bounds,
+      };
+    }
+
+    const endMarker = `> __LSQ_END_${tagToken}__ true`;
+    const { text, truncated } = readProbePrefixFromFile(stdoutPath, endMarker);
+    const parsed = parseExplainProbeOutput(text, tagToken, params.fn.params.length, truncated);
+    if (parsed.kind === "difference") {
+      return {
+        kind: "difference",
+        helper,
+        witness: parsed.witness,
+        bounds,
+      };
+    }
+    if (parsed.kind === "none-observed") {
+      return {
+        kind: "none-observed",
+        helper,
+        reason: "No differing call observed within the simulation budget",
+        bounds,
+      };
+    }
+    return {
+      kind: "unavailable",
+      helper,
+      reason: parsed.reason,
+      bounds,
+    };
+  } finally {
+    rmSync(sandbox, { recursive: true, force: true });
+  }
+}
+
 export function mutateContracts(options: MutateContractsOptions): MutationReport {
   const cwd = options.cwd ?? process.cwd();
   const absSource = path.resolve(cwd, options.sourcePath);
@@ -395,6 +790,7 @@ export function mutateContracts(options: MutateContractsOptions): MutationReport
   const typed = loadTypedInfo(absSource, { lscPath: options.lscPath, bodies: true, cwd });
   const baseline = emitStrictWithMetadata(typed, path.basename(absSource), baseEmitOpts);
   const baselineQnt = baseline.code;
+  const baselineOracles = new Set(baseline.emitted.oracles);
   const frozenUniverses = baseline.meta.candidateUniverses.size > 0
     ? baseline.meta.candidateUniverses
     : undefined;
@@ -407,28 +803,12 @@ export function mutateContracts(options: MutateContractsOptions): MutationReport
     : baseEmitOpts;
 
   // Build an isolated temp workspace preserving the relative path between spec and contracts.
-  const ancestor = commonAncestorDir([path.dirname(absSpec), path.dirname(absContracts)]);
-  const relSpec = path.relative(ancestor, absSpec);
-  const relContracts = path.relative(ancestor, absContracts);
-
-  const sandbox = mkdtempSync(path.join(tmpdir(), "ls-quint-mutate-"));
+  const { sandbox, sandboxSpec, sandboxContracts } = createMutationSandbox(
+    absSpec,
+    absContracts,
+    "ls-quint-mutate-",
+  );
   try {
-    const sandboxSpec = path.join(sandbox, relSpec);
-    const sandboxContracts = path.join(sandbox, relContracts);
-    mkdirSync(path.dirname(sandboxSpec), { recursive: true });
-    mkdirSync(path.dirname(sandboxContracts), { recursive: true });
-    // Copy the directory containing specPath in case the spec imports sibling `.qnt` files.
-    cpSync(path.dirname(absSpec), path.dirname(sandboxSpec), { recursive: true });
-    // Copy sibling `.qnt` files alongside contractsPath (e.g. other `.contracts.qnt` modules
-    // imported by multi-module specs) before overwriting sandboxContracts.
-    const contractsDir = path.dirname(absContracts);
-    if (existsSync(contractsDir)) {
-      for (const entry of readdirSync(contractsDir, { withFileTypes: true })) {
-        if (entry.isFile() && entry.name.endsWith(".qnt")) {
-          cpSync(path.join(contractsDir, entry.name), path.join(path.dirname(sandboxContracts), entry.name));
-        }
-      }
-    }
 
     // 1. Baseline check
     writeFileSync(sandboxContracts, baselineQnt);
@@ -477,6 +857,7 @@ export function mutateContracts(options: MutateContractsOptions): MutationReport
         };
 
         let mutatedQnt: string;
+        let mutatedOracles: Set<string>;
         try {
           const mutatedRes = emitStrictWithMetadata(mutated, path.basename(absSource), mutEmitOpts);
           const driftError = findFrozenDependencyDrift(
@@ -488,6 +869,7 @@ export function mutateContracts(options: MutateContractsOptions): MutationReport
             throw new Error(driftError);
           }
           mutatedQnt = mutatedRes.code;
+          mutatedOracles = new Set(mutatedRes.emitted.oracles);
         } catch (err) {
           results.push({
             fn: fn.name,
@@ -527,6 +909,26 @@ export function mutateContracts(options: MutateContractsOptions): MutationReport
             counterexampleSteps: run.steps,
           });
         } else if (run.kind === "ok") {
+          const explanation = options.explain
+            ? explainSurvivingMutation({
+                absSource,
+                absSpec,
+                absContracts,
+                fn,
+                mutated,
+                baselineOracles,
+                mutatedOracles,
+                mutEmitOpts,
+                main: options.main,
+                invariant: options.invariant,
+                mode,
+                backend,
+                verifier,
+                maxSamples,
+                maxSteps,
+                seed,
+              })
+            : undefined;
           results.push({
             fn: fn.name,
             clauseIndex: cand.clauseIndex,
@@ -535,6 +937,7 @@ export function mutateContracts(options: MutateContractsOptions): MutationReport
             clausePreview: cand.clausePreview,
             status: "survived",
             durationMs,
+            ...(explanation ? { explanation } : {}),
           });
         } else if (run.kind === "typecheck-error") {
           results.push({
