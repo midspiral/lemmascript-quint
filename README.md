@@ -38,7 +38,7 @@ Examples are drawn from the [case studies](#case-studies) (Folio and Runoff):
 lemmascript-quint emit src/core.ts
 
 # Emit and run `quint typecheck` (deletes stale output on failure)
-lemmascript-quint check src/core.ts --manifest=artifacts/contracts.manifest.json
+mkdir -p artifacts && lemmascript-quint check src/core.ts --manifest=artifacts/contracts.manifest.json
 
 # Folio: opt-in flat-record candidate generation (emits mergeCell_universe and mergeCell_candidates)
 lemmascript-quint check src/core.ts --candidates=mergeCell
@@ -71,6 +71,19 @@ lemmascript-quint verify specs/runoff.qnt \
   --invariant=RunoffSafety \
   --verifier=tlc
 ```
+
+When a Boolean `_valid` mutation survives (for example, `canAcceptBallot[0.3]` in Runoff with widened inputs before adding `NonemptyRankingsInv`), `--explain` prints the first differing call observed within the simulation budget:
+
+```text
+  [survived       ] canAcceptBallot[0.3]  drop conjunct (ranking.length > 0)
+    Probed helper        canAcceptBallot_valid
+    Evaluated arguments  ("open", "open", "v1", "", [], Set("A", "B", "C"))
+    Original answers     Set(false)
+    Mutated answers      Set(true)
+    RunoffSafety         no violation found within the simulation budget
+```
+
+With `NonemptyRankingsInv` conjoined into `RunoffSafety`, all five `canAcceptBallot` mutations are killed.
 
 ## Library Usage (`quint-connect` MBT)
 
