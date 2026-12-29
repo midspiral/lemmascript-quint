@@ -4,7 +4,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { mutateContracts } from "../src/mutate.js";
+import { isQuintViolationOutput, mutateContracts } from "../src/mutate.js";
 
 function hasQuint(): boolean {
   try {
@@ -112,7 +112,8 @@ test("mutateContracts classifies Quint runtime errors as runtime-error (not type
   try {
     mkdirSync(path.join(root, "src"));
     mkdirSync(path.join(root, "specs"));
-    const sourcePath = path.join(root, "src/singleton.ts");
+    // The word "violation" in a diagnostic path must not count as an invariant failure.
+    const sourcePath = path.join(root, "src/violation.ts");
     const specPath = path.join(root, "specs/singleton.qnt");
 
     writeFileSync(
@@ -131,7 +132,7 @@ test("mutateContracts classifies Quint runtime errors as runtime-error (not type
       specPath,
       [
         "module singleton {",
-        '  import singleton_contracts.* from "../src/singleton.contracts"',
+        '  import violation_contracts.* from "../src/violation.contracts"',
         "  var xs: List[int]",
         "  action init = { xs' = [1] }",
         "  action step = {",
@@ -441,4 +442,35 @@ test("mutateContracts extracts clause previews and kills missing clauses on para
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("isQuintViolationOutput distinguishes anchored violations from runtime errors and filenames", () => {
+  assert.equal(
+    isQuintViolationOutput(
+      "\x1b[31m[violation]\x1b[39m Found an issue (4ms at 250 traces/second).\n",
+      "error: Invariant violated\n",
+    ),
+    true,
+  );
+  assert.equal(
+    isQuintViolationOutput(
+      "\n[violation] Found an issue (120ms).\n",
+      "error: Invariant Safety is violated.\n",
+    ),
+    true,
+  );
+  assert.equal(
+    isQuintViolationOutput(
+      "[error] Runtime error (2ms at 500 traces/second).\n",
+      "Error [QNT510]: Out of bounds, nth(0)\n  at /tmp/src/violation.contracts.qnt:8:29\nerror: Runtime error\n",
+    ),
+    false,
+  );
+  assert.equal(
+    isQuintViolationOutput(
+      "[failure] TLC encountered an error (50ms).\n",
+      "error: evaluation failed in violation.qnt\n",
+    ),
+    false,
+  );
 });

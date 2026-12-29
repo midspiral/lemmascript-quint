@@ -193,15 +193,22 @@ export async function runQuintMBT<State = unknown>(
 ): Promise<MBTReport> {
   const decodeOpts = options.decode ?? {};
   const traces = generateTraces(options);
+  if (traces.length === 0) {
+    throw new Error(`MBT produced no traces for ${options.spec}`);
+  }
+  let tracesReplayed = 0;
   let totalSteps = 0;
   const actionCounts: Record<string, number> = {};
 
   for (let tIdx = 0; tIdx < traces.length; tIdx++) {
     const { name, trace } = traces[tIdx];
+    const states = Array.isArray(trace.states) ? trace.states : [];
+    if (states.length === 0) continue;
+    tracesReplayed += 1;
     const driver = options.createDriver();
 
-    for (let sIdx = 0; sIdx < trace.states.length; sIdx++) {
-      const rawState = trace.states[sIdx];
+    for (let sIdx = 0; sIdx < states.length; sIdx++) {
+      const rawState = states[sIdx];
       const action = String(rawState["mbt::actionTaken"]);
       const picks = decodeNondetPicks(rawState["mbt::nondetPicks"], decodeOpts);
       actionCounts[action] = (actionCounts[action] ?? 0) + 1;
@@ -228,6 +235,12 @@ export async function runQuintMBT<State = unknown>(
     }
   }
 
+  if (totalSteps === 0) {
+    throw new Error(
+      `MBT produced no initial states across ${traces.length} empty trace(s) for ${options.spec} (zero states replayed; check that init is enabled)`,
+    );
+  }
+
   if (options.requiredActions) {
     const missing = options.requiredActions.filter(a => !(actionCounts[a] > 0));
     if (missing.length > 0) {
@@ -235,5 +248,5 @@ export async function runQuintMBT<State = unknown>(
     }
   }
 
-  return { tracesReplayed: traces.length, totalSteps, actionCounts };
+  return { tracesReplayed, totalSteps, actionCounts };
 }
