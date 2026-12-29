@@ -1,8 +1,8 @@
 # What does a call mean in a Quint contract?
 
-Design proposal for lemmascript-quint, based on `main` at `2b7509f`.
+Design proposal for lemmascript-quint 0.2.0, based on `main` at `2b7509f`.
 
-**Export the contract as a relation. When a caller needs a particular pure function that the translation cannot define, give the caller a parameter for it.** The protocol decides how much freedom to explore.
+**Export the contract as a relation. When a caller needs a particular pure function that the contract does not define, give the caller a parameter for it.** The protocol decides how much freedom to explore.
 
 ## The smallest example
 
@@ -20,15 +20,25 @@ Folding the set to one arbitrary element loses a legal answer for `mirror`. Draw
 
 ## Translation rule
 
+**Implementation invariance.** Two implementations with identical signatures and contracts produce the same contract-facing Quint definitions, regardless of their bodies. Changing an implementation without changing its contract must leave contract adequacy checking unchanged.
+
 Keep `f_requires`, `f_ensures` and, when a complete finite candidate domain is available, `f_valid`. For fixed meanings of all the callees, on inputs satisfying the precondition,
 
 ```text
 f_valid(x) = { r in D(x) | f_ensures(x, r) }
 ```
 
-- An exact equation such as `result = E` supplies a scalar definition. A faithful translation of a recognized body can also supply a concrete implementation. Record which justification applies. A body can resolve choices the contract leaves open.
+- An exact definitional contract such as `\result === E` supplies a scalar definition `f` directly, because the definition follows from the contract itself.
+- A faithful translation of a recognized body never changes contract-facing definitions or removes a caller's parameter. Export it separately as `f_impl` when available, so a protocol can explicitly supply it when checking that particular implementation.
 - Otherwise, keep the relation. Each emitted definition that calls the missing function as a value receives a typed parameter. Pass it through callers transitively. Reuse the same parameter at every occurrence, including in quantifiers and in predicates on candidate results.
 - Supplying `p` gives `mirror_valid(p, n) = Set(p(n))`. It leaves `pick_valid(n)` unchanged. A contract with no scalar consumers needs no extra machinery.
+
+| Generated definition | Meaning |
+|---|---|
+| `pick_ensures` | Contract relation |
+| `pick_valid` | All permitted results |
+| `pick_impl` | Particular translated implementation, when available |
+| `mirror(pick, n)` | Client parameterized by an interpretation |
 
 This keeps assertions meaningful. With `p(0) = 0`, the assertion `mirror_ensures(p, 0, 1)` must fail. Asking whether *some* admissible function could return 1 would let it pass.
 
@@ -36,7 +46,7 @@ This keeps assertions meaningful. With `p(0) = 0`, the assertion `mirror_ensures
 
 | Question | How the protocol supplies the function or result | Scope of the answer |
 |---|---|---|
-| Does this particular policy work? | Supply a named pure Quint definition. Check its result belongs to the contract at every relevant input. | That policy. Relating it to TypeScript needs separate evidence. |
+| Does this particular policy work? | Supply a named pure Quint definition (handwritten or an exported `f_impl`). Check its result belongs to the contract at every relevant input. | That policy. Relating a handwritten policy to TypeScript needs separate evidence; `f_impl` comes from a recognized body translation. |
 | Does every admissible pure function work? | On a closed finite input domain, choose an admissible table at initialization. Keep it fixed across calls and steps. Explore all such tables. | All covered interpretations in the checked model. Two inputs and two outputs give four tables. In general there can be exponentially many. |
 | Is a step safe for any allowed result? | Choose from `f_valid(args)` once in the action. Reuse that result when checking the same call. | A transition that can choose afresh next time. This can admit extra traces. A safety proof transfers if the model covers the concrete transitions. A counterexample may require replay. |
 
@@ -62,4 +72,4 @@ Candidate enumeration needs its own definedness argument. For example, a proof t
 
 ## Decision
 
-Retire the arbitrary fallback. Keep uniqueness as one possible justification for a scalar. Start with the six searches actually called in the case studies. Review the hand-written interpretations and the scope of each check before automating more. The accompanying pilot tests this design for bounded integer selectors. It leaves general partial-call handling and automatic validation of supplied functions open.
+Retire the arbitrary fallback for 0.2.0. Keep contract-facing output invariant under implementation changes, exporting recognized bodies separately as `f_impl` rather than substituting them for contracts. Keep uniqueness as one possible justification for supplying a scalar, and resist adding more machinery until the case studies demand it. Review the hand-written and `f_impl` interpretations and the scope of each check before automating more. The accompanying pilot tests this parameterization for bounded integer selectors; separating recognized bodies into `f_impl`, general partial-call handling, and automatic validation of supplied functions remain to be integrated in the 0.2.0 implementation.
