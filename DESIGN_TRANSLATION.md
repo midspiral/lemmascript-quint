@@ -19,14 +19,14 @@ pure def pick_valid(n: int): Set[int] = Set(0, 1)
 pure def mirror(n: int): int = pick(n)
 ```
 
-| Expression | Result |
-|---|---|
-| `pick(0)` | `0` |
-| `pick_valid(0)` | `{0, 1}` |
-| `mirror(0)` | `0` |
-| `mirror_valid(0)` | `{0}` |
+| Expression | Original implementation | Reversed implementation |
+|---|---|---|
+| `pick(0)` | `0` | `1` |
+| `pick_valid(0)` | `{0, 1}` | `{0, 1}` |
+| `mirror(0)` | `0` | `1` |
+| `mirror_valid(0)` | `{0}` | `{1}` |
 
-All four answers are right at the same time: `pick_valid(0)` explores every result permitted by `pick`'s contract, while `pick(0)` and `mirror(0)` use `pick`'s mathematical definition.
+All four answers are right at the same time: `pick_valid(0)` explores every result permitted by `pick`'s contract regardless of `pick`'s scalar definition, while `pick(0)`, `mirror(0)`, and `mirror_valid(0)` use `pick`'s mathematical definition.
 
 ## When Quint has no definition for `pick`
 
@@ -52,7 +52,7 @@ Accordingly, the translation distinguishes three categories:
 2. **Abstract or unlowered pure functions.** Never synthesize an arbitrary fallback like `.fold(-1, ...)`. Instead, every emitted definition that calls the function as a value receives a typed parameter (`model_f`). Pass the parameter through callers transitively, and reuse the same parameter at every occurrence—including in quantifiers and in predicates on candidate results. Although they share the same parameterization mechanism, the two cases differ conceptually:
    - **Abstract:** the specification intentionally leaves the function open (e.g., `//@ extern`).
    - **Unlowered:** the function has a definite meaning in LemmaScript/Dafny that the translator cannot express (e.g., a search loop or general recursion). Supplying a concrete Quint interpretation for an unlowered function incurs a correspondence obligation if we want to preserve the original specification exactly.
-3. **Contract oracles.** Keep `f_requires`, `f_ensures` and, when a complete finite candidate domain is available, `f_valid`, so protocols and mutation checks can always explore all contract-permitted results independently of any concrete definition:
+3. **Contract oracles.** Keep `f_requires`, `f_ensures` and, when a complete finite candidate domain is available, `f_valid`. For fixed interpretations of all referenced functions, `f_valid` enumerates every result permitted by `f`'s contract. The existence of a scalar definition for `f` does not restrict this enumeration to its actual return value:
 
 ```text
 f_valid(x) = { r in D(x) | f_ensures(x, r) }
