@@ -802,6 +802,33 @@ class QuintEmitter {
     return null;
   }
 
+  // A leading condition independent of the binder guards construction of the
+  // domain itself. Share this rewrite between emission and definedness checks.
+  private factorQuantifierGuard(e: TExpr): TExpr | null {
+    if (e.kind !== "forall" && e.kind !== "exists") return null;
+    const body = e.body as TExpr;
+    let guard = body;
+    if (e.kind === "forall") {
+      if (body.kind !== "binop" || body.op !== "==>") return null;
+      guard = body.left as TExpr;
+    }
+    const parts = this.splitAnd(guard);
+    const firstUse = parts.findIndex(p => this.mentionsVar(p, e.var as string));
+    if (firstUse <= 0) return null;
+    const and = (left: TExpr, right: TExpr): TExpr =>
+      ({ kind: "binop", op: "&&", left, right, ty: { kind: "bool" } });
+    const prefix = parts.slice(0, firstUse).reduce(and);
+    const rest = parts.slice(firstUse).reduce(and);
+    const inner = e.kind === "forall" ? { ...body, left: rest } : rest;
+    return {
+      kind: "binop",
+      op: e.kind === "forall" ? "==>" : "&&",
+      left: prefix,
+      right: { ...e, body: inner },
+      ty: { kind: "bool" },
+    };
+  }
+
   private emitQuantifier(kind: "forall" | "exists", v: string, body: TExpr): string {
     const qv = safeParamName(v);
     if (kind === "forall" && body.kind === "binop" && body.op === "==>") {
@@ -958,9 +985,11 @@ class QuintEmitter {
         return `{ ${fieldStr} }`;
       }
       case "forall":
-        return this.emitQuantifier("forall", e.var as string, e.body as TExpr);
-      case "exists":
-        return this.emitQuantifier("exists", e.var as string, e.body as TExpr);
+      case "exists": {
+        const factored = this.factorQuantifierGuard(e);
+        if (factored) return this.emitExpr(factored);
+        return this.emitQuantifier(e.kind, e.var as string, e.body as TExpr);
+      }
       default:
         throw new Error(`Unsupported expression kind in Quint contract emitter: ${e.kind}`);
     }
@@ -1570,6 +1599,8 @@ class QuintEmitter {
 
       case "forall":
       case "exists": {
+        const factored = this.factorQuantifierGuard(e);
+        if (factored) return this.candidateGuard(factored, tracked, controlDep, fnName, callerKey);
         const v = e.var as string;
         const qv = safeParamName(v);
         const body = e.body as TExpr;

@@ -38,6 +38,32 @@ export function choose(xs: number[]): number {
 `);
 });
 
+test("a guard before the quantifier domain protects its construction and preconditions", t => {
+  checkOracle(t, String.raw`
+export function lastIndex(xs: number[]): number {
+  //@ verify
+  //@ requires xs.length > 0
+  //@ ensures \result === xs.length - 1
+  return xs.length - 1;
+}
+export function endsZero(xs: number[]): boolean {
+  //@ verify
+  //@ ensures xs.length === 0 ==> \result
+  //@ ensures \result ==> forall(i, xs.length > 0 && i === lastIndex(xs) ==> xs[i] === 0)
+  return xs.length === 0 || xs[xs.length - 1] === 0;
+}
+export function endsPositive(xs: number[]): boolean {
+  //@ verify
+  //@ ensures !\result ==> !exists(i, xs.length > 0 && i === lastIndex(xs) && xs[i] > 0)
+  return xs.length > 0 && xs[xs.length - 1] > 0;
+}
+`, `
+  run emptyTest = endsZero_valid([]) == Set(true) and endsPositive_valid([]) == Set(false, true)
+  run nonemptyTest = endsZero_valid([3]) == Set(false) and
+    endsZero_valid([0]) == Set(true, false) and endsPositive_valid([3]) == Set(true)
+`);
+});
+
 test("a candidate can control whether an input-only partial call executes", t => {
   checkOracle(t, String.raw`
 export function readAt(xs: number[], i: number): number {
@@ -88,6 +114,11 @@ export function count(xs: number[]): number {
 test("mutation cannot silently rebind a pick interpretation to offset", t => {
   if (spawnSync("quint", ["--version"]).status !== 0) return t.skip("Quint unavailable");
   const { cwd, src } = fixture(t, String.raw`
+// A helper without model parameters can share its name with an Object method.
+export function hasOwnProperty(n: number): boolean {
+  //@ ensures \result === (n > 0)
+  return n > 0;
+}
 export function pick(n: number): number {
   //@ ensures 10 <= \result && \result <= 11
   return 10;

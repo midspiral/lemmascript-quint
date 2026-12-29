@@ -328,21 +328,10 @@ function findReboundParameters(
   baseline: QuintEmitResult["emitted"],
   mutated: QuintEmitResult["emitted"],
 ): { def: string; from: string[]; to: string[] }[] {
-  const toDefs = (e: QuintEmitResult["emitted"]) =>
-    new Set([
-      ...e.helpers,
-      ...e.requires.map(n => `${n}_requires`),
-      ...e.ensures.map(n => `${n}_ensures`),
-      ...e.oracles.map(n => `${n}_valid`),
-    ]);
-  const baselineDefs = toDefs(baseline);
-  const mutatedDefs = toDefs(mutated);
   const rebound: { def: string; from: string[]; to: string[] }[] = [];
-  for (const def of baselineDefs) {
-    if (!mutatedDefs.has(def)) continue;
-    const from = baseline.parameters[def] ?? [];
-    const to = mutated.parameters[def] ?? [];
-    if (from.length > 0 && from.length === to.length && from.some((p, i) => p !== to[i])) {
+  for (const [def, from] of Object.entries(baseline.parameters)) {
+    const to = mutated.parameters[def];
+    if (Array.isArray(to) && from.length === to.length && from.some((p, i) => p !== to[i])) {
       rebound.push({ def, from, to });
     }
   }
