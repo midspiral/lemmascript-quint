@@ -168,3 +168,120 @@ export function wrap(n: number): number {
   assert.ok(equality, "missing equality mutant");
   assert.notEqual(equality.status, "killed", "the remaining bounds still force offset to 0 or 1");
 });
+
+test("guarded partial quantifier domains fail closed instead of silently dropping legal oracle results", t => {
+  const cases: { name: string; source: string }[] = [
+    {
+      name: "partial point equality after non-bound filter and guard",
+      source: String.raw`
+export function firstOf(xs: number[]): number {
+  //@ verify
+  //@ requires xs.length > 0
+  //@ ensures \result === xs[0]
+  return xs[0];
+}
+export function check(xs: number[], skip: number): boolean {
+  //@ verify
+  //@ ensures \result ==> forall(i, i !== skip && xs.length > 0 && i === firstOf(xs) ==> i > 0)
+  return xs.length === 0 || firstOf(xs) === skip || firstOf(xs) > 0;
+}
+`,
+    },
+    {
+      name: "partial point equality after one-sided bound plus filter and guard",
+      source: String.raw`
+export function firstOf(xs: number[]): number {
+  //@ verify
+  //@ requires xs.length > 0
+  //@ ensures \result === xs[0]
+  return xs[0];
+}
+export function check(xs: number[], skip: number): boolean {
+  //@ verify
+  //@ ensures \result ==> forall(i, 0 <= i && i !== skip && xs.length > 0 && i === firstOf(xs) ==> i > 0)
+  return xs.length === 0 || firstOf(xs) < 0 || firstOf(xs) === skip || firstOf(xs) > 0;
+}
+`,
+    },
+    {
+      name: "partial domain expression inside a disjunction branch",
+      source: String.raw`
+export function check(xs: number[]): boolean {
+  //@ verify
+  //@ ensures \result ==> forall(i, (xs.length > 0 && i === xs[0]) || i === 5 ==> i >= 0)
+  return xs.length === 0 || xs[0] >= 0;
+}
+`,
+    },
+    {
+      name: "partial collection domain after earlier filter and map guard",
+      source: String.raw`
+export function check(m: ReadonlyMap<number, ReadonlySet<number>>, k: number): boolean {
+  //@ verify
+  //@ ensures \result ==> forall(i, i !== 0 && m.has(k) && m.get(k).has(i) ==> i > 0)
+  return !m.has(k);
+}
+`,
+    },
+  ];
+
+  for (const c of cases) {
+    const { src } = fixture(t, c.source);
+    const res = emitQuint(loadTypedInfo(src, { bodies: true }), "item.ts");
+    assert.ok(
+      res.diagnostics.some(d => d.severity === "error" && d.fn === "check"),
+      `${c.name}: expected emission error rather than silently narrowing check_valid`,
+    );
+    assert.ok(
+      !res.emitted.oracles.includes("check"),
+      `${c.name}: check_valid must not be emitted when a partial domain would be hoisted`,
+    );
+  }
+});
+
+test("guarded partial result domain omits _valid instead of hoisting partial call, while total later domains still work", t => {
+  checkOracle(t, String.raw`
+export function firstOf(xs: number[]): number {
+  //@ verify
+  //@ requires xs.length > 0
+  //@ ensures \result === xs[0]
+  return xs[0];
+}
+export function guardedChoice(xs: number[]): number {
+  //@ verify
+  //@ ensures (xs.length === 0 && \result === 0) || (xs.length > 0 && \result === firstOf(xs))
+  if (xs.length === 0) return 0;
+  return firstOf(xs);
+}
+export function totalLaterDomain(xs: number[], skip: number): boolean {
+  //@ verify
+  //@ ensures \result ==> forall(i, i !== skip && 0 <= i && i < xs.length ==> xs[i] >= 0)
+  return xs.length === 0;
+}
+`, `
+  run emptyChecks =
+    guardedChoice_ensures([], 0) and
+    not(guardedChoice_ensures([], 1)) and
+    totalLaterDomain_valid([], 0) == Set(true, false)
+`);
+
+  // Verify guardedChoice_valid was omitted rather than crashing on [].
+  const { src } = fixture(t, String.raw`
+export function firstOf(xs: number[]): number {
+  //@ verify
+  //@ requires xs.length > 0
+  //@ ensures \result === xs[0]
+  return xs[0];
+}
+export function guardedChoice(xs: number[]): number {
+  //@ verify
+  //@ ensures (xs.length === 0 && \result === 0) || (xs.length > 0 && \result === firstOf(xs))
+  if (xs.length === 0) return 0;
+  return firstOf(xs);
+}
+`);
+  const res = emitQuint(loadTypedInfo(src, { bodies: true }), "item.ts");
+  assert.equal(res.diagnostics.filter(d => d.severity === "error").length, 0);
+  assert.ok(res.emitted.ensures.includes("guardedChoice"));
+  assert.ok(!res.emitted.oracles.includes("guardedChoice"));
+});

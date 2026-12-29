@@ -626,11 +626,22 @@ class QuintEmitter {
     }
   }
 
+  private precedingMayGuardDomain(conjuncts: TExpr[], targetIdx: number, v: string): boolean {
+    if (targetIdx === 0) return false;
+    if (targetIdx === 1 && this.isTotalOneSidedIntBound(conjuncts[0], v)) return false;
+    return true;
+  }
+
   private extractIntDomain(v: string, guard: TExpr): ExtractedDomain | null {
     if (guard.kind === "binop" && guard.op === "||") {
       const d1 = this.extractIntDomain(v, guard.left as TExpr);
       const d2 = this.extractIntDomain(v, guard.right as TExpr);
       if (d1 && d2) {
+        // Never hoist a potentially partial domain expression out of a disjunction
+        // branch where the other branch or a local conjunct may guard its preconditions.
+        if (!d1.domExprs.every(e => this.isTotalExpr(e)) || !d2.domExprs.every(e => this.isTotalExpr(e))) {
+          return null;
+        }
         const extra = (d1.extra.length === 0 && d2.extra.length === 0) ? [] : [guard];
         return {
           domain: `${d1.domain}.union(${d2.domain})`,
@@ -659,54 +670,60 @@ class QuintEmitter {
       return null;
     };
 
-    for (const c of conjuncts) {
+    const canHoistAt = (idx: number, exprs: TExpr[]): boolean =>
+      exprs.every(e => this.isTotalExpr(e)) || !this.precedingMayGuardDomain(conjuncts, idx, v);
+
+    for (let idx = 0; idx < conjuncts.length; idx++) {
+      const c = conjuncts[idx];
       if (c.kind === "binop") {
         const left = c.left as TExpr;
         const right = c.right as TExpr;
         const op = c.op as string;
         if ((op === "===" || op === "==") && this.isVarNamed(left, v) && !this.mentionsVar(right, v)) {
-          eqRhs = right;
-          eqExpr = c;
-          break;
-        }
-        if ((op === "===" || op === "==") && this.isVarNamed(right, v) && !this.mentionsVar(left, v)) {
-          eqRhs = left;
-          eqExpr = c;
-          break;
-        }
-        if (op === "<=" && this.isVarNamed(right, v) && !this.mentionsVar(left, v)) {
-          if (lo === null) { lo = this.emitExpr(left); loExpr = c; loDomExprs = [left]; }
+          if (canHoistAt(idx, [right])) {
+            eqRhs = right;
+            eqExpr = c;
+            break;
+          }
+        } else if ((op === "===" || op === "==") && this.isVarNamed(right, v) && !this.mentionsVar(left, v)) {
+          if (canHoistAt(idx, [left])) {
+            eqRhs = left;
+            eqExpr = c;
+            break;
+          }
+        } else if (op === "<=" && this.isVarNamed(right, v) && !this.mentionsVar(left, v)) {
+          if (lo === null && canHoistAt(idx, [left])) { lo = this.emitExpr(left); loExpr = c; loDomExprs = [left]; }
         } else if (op === "<" && this.isVarNamed(right, v) && !this.mentionsVar(left, v)) {
-          if (lo === null) { lo = `(${this.emitExpr(left)} + 1)`; loExpr = c; loDomExprs = [left]; }
+          if (lo === null && canHoistAt(idx, [left])) { lo = `(${this.emitExpr(left)} + 1)`; loExpr = c; loDomExprs = [left]; }
         } else if (op === ">=" && this.isVarNamed(left, v) && !this.mentionsVar(right, v)) {
-          if (lo === null) { lo = this.emitExpr(right); loExpr = c; loDomExprs = [right]; }
+          if (lo === null && canHoistAt(idx, [right])) { lo = this.emitExpr(right); loExpr = c; loDomExprs = [right]; }
         } else if (op === ">" && this.isVarNamed(left, v) && !this.mentionsVar(right, v)) {
-          if (lo === null) { lo = `(${this.emitExpr(right)} + 1)`; loExpr = c; loDomExprs = [right]; }
+          if (lo === null && canHoistAt(idx, [right])) { lo = `(${this.emitExpr(right)} + 1)`; loExpr = c; loDomExprs = [right]; }
         } else if (op === "<" && this.isVarNamed(left, v) && !this.mentionsVar(right, v)) {
-          if (hi === null) {
+          if (hi === null && canHoistAt(idx, [right])) {
             hi = `(${this.emitExpr(right)} - 1)`;
             hiExpr = c;
             hiDomExprs = [right];
             hiLenObj = arrayLengthOwner(right);
           }
         } else if (op === "<=" && this.isVarNamed(left, v) && !this.mentionsVar(right, v)) {
-          if (hi === null) { hi = this.emitExpr(right); hiExpr = c; hiDomExprs = [right]; }
+          if (hi === null && canHoistAt(idx, [right])) { hi = this.emitExpr(right); hiExpr = c; hiDomExprs = [right]; }
         } else if (op === ">" && this.isVarNamed(right, v) && !this.mentionsVar(left, v)) {
-          if (hi === null) {
+          if (hi === null && canHoistAt(idx, [left])) {
             hi = `(${this.emitExpr(left)} - 1)`;
             hiExpr = c;
             hiDomExprs = [left];
             hiLenObj = arrayLengthOwner(left);
           }
         } else if (op === ">=" && this.isVarNamed(right, v) && !this.mentionsVar(left, v)) {
-          if (hi === null) { hi = this.emitExpr(left); hiExpr = c; hiDomExprs = [left]; }
+          if (hi === null && canHoistAt(idx, [left])) { hi = this.emitExpr(left); hiExpr = c; hiDomExprs = [left]; }
         } else if ((op === "<=" || op === "<") && left.kind === "binop" && left.op === "+" && !this.mentionsVar(right, v)) {
           const ll = left.left as TExpr;
           const lr = left.right as TExpr;
           let offset: TExpr | null = null;
           if (this.isVarNamed(ll, v) && !this.mentionsVar(lr, v)) offset = lr;
           else if (this.isVarNamed(lr, v) && !this.mentionsVar(ll, v)) offset = ll;
-          if (offset && hi === null) {
+          if (offset && hi === null && canHoistAt(idx, [right, offset])) {
             const base = `(${this.emitExpr(right)} - ${this.emitExpr(offset)})`;
             hi = op === "<=" ? base : `(${base} - 1)`;
             hiExpr = c;
@@ -740,11 +757,16 @@ class QuintEmitter {
     let domExpr: TExpr | null = null;
     const extra: TExpr[] = [];
 
-    for (const c of conjuncts) {
+    for (let idx = 0; idx < conjuncts.length; idx++) {
+      const c = conjuncts[idx];
       if (domain === null && c.kind === "binop" && c.op === "in") {
         const left = c.left as TExpr;
         const right = c.right as TExpr;
-        if (this.isVarNamed(left, v) && !this.mentionsVar(right, v)) {
+        if (
+          this.isVarNamed(left, v) &&
+          !this.mentionsVar(right, v) &&
+          (idx === 0 || this.isTotalExpr(right))
+        ) {
           const rStr = this.emitExpr(right);
           if (right.ty?.kind === "set") {
             domain = rStr;
@@ -772,7 +794,8 @@ class QuintEmitter {
           fnE.kind === "field" &&
           args.length === 1 &&
           this.isVarNamed(args[0], v) &&
-          !this.mentionsVar(fnE.obj as TExpr, v)
+          !this.mentionsVar(fnE.obj as TExpr, v) &&
+          (idx === 0 || this.isTotalExpr(fnE.obj as TExpr))
         ) {
           const obj = fnE.obj as TExpr;
           const objStr = this.emitExpr(obj);
@@ -901,7 +924,7 @@ class QuintEmitter {
         return `${dom.domain}.exists(${qv} => ${pred})`;
       }
     }
-    throw new Error(`Cannot lower unbounded quantifier '${kind}(${v}, ...)' to finite Quint domain`);
+    throw new Error(`Cannot lower quantifier '${kind}(${v}, ...)' to a safe finite Quint domain`);
   }
 
   private emitExpr(e: TExpr): string {

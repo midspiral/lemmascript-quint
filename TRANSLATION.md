@@ -93,8 +93,8 @@ Quint requires every quantifier to iterate over an explicit finite `Set`. The em
 - **Point equality:** `v === val` → `Set(val)`.
 - **Disjunctions of bounded ranges (frame conditions):**
   `(0 <= i && i < start) || (start + k <= i && i < seats.length)` → `0.to(start - 1).union((start + k).to(seats.length() - 1))`.
-- **Preserving extra conjuncts (soundness rule):** If a guard contains additional conditions—such as a *second* lower/upper bound (`0 <= i && lo2 <= i && i < n`), a bound alongside `i === 0`, or an extra filter (`xs[i] > 0`)—nothing is ever dropped. The extracted finite set serves as a sound superset domain, and all remaining conjuncts are preserved in order inside `implies` (for `forall`) or `and` (for `exists`). Domain extraction scans conjuncts left-to-right and stops as soon as either a point equality (`v === E`) or a complete `[lo, hi]` range is established, so later partial bounds are never hoisted ahead of an earlier point equality and later point equalities are never hoisted outside an earlier potentially empty range.
-- **Unbounded quantifiers** (e.g., `forall(x, x >= 0 ==> x + 1 > x)` with no finite upper bound) **fail closed** with an error diagnostic.
+- **Preserving extra conjuncts and partial domains (soundness rule):** If a guard contains additional conditions—such as a *second* lower/upper bound (`0 <= i && lo2 <= i && i < n`), a bound alongside `i === 0`, or an extra filter (`xs[i] > 0`)—nothing is ever dropped. The extracted finite set serves as a sound superset domain, and all remaining conjuncts are preserved in order inside `implies` (for `forall`) or `and` (for `exists`). Domain extraction scans conjuncts left-to-right and stops as soon as either a point equality (`v === E`) or a complete `[lo, hi]` range is established, and never hoists a potentially partial domain expression (such as an array index, `Map.get`, or function call) past an earlier guard or out of a disjunction branch—failing closed instead of risking runtime errors or silently excluding legal oracle results.
+- **Unbounded or guarded-partial quantifiers** (e.g., `forall(x, x >= 0 ==> x + 1 > x)` or `forall(i, i !== skip && xs.length > 0 && i === firstOf(xs) ==> ...)`) **fail closed** with an error diagnostic.
 
 ---
 
@@ -109,7 +109,7 @@ Emitted whenever `fn` has one or more `//@ requires` clauses, conjoined with `an
 Quint protocol specs often call pure helpers (like `isFreeBlock`, `stampGe`, `countFree`, or `holdBlock`). Because Quint forbids general recursion, the emitter lowers `fn` to a `pure def` in **only two sound ways**:
 
 - **Path A — Definitional Contract (`//@ ensures \result === E`):**
-  If any postcondition directly equates `\result` to a non-recursive expression `E` (that does not mention `\result` or `fn`), `fn` is emitted straight from `E`.
+  For local functions, if any postcondition directly equates `\result` to a non-recursive expression `E` (that does not mention `\result` or `fn`), `fn` is emitted straight from `E`. Pure `//@ extern` and imported declarations are conservatively kept parameterized as `model_<fn>` even when their contract has the form `\result === E`.
   - *Example (Folio):* `changeText` has `//@ ensures \result === (c.deleted ? c : { ...c, text, textClock: clock, textActor: actor })` → emitted directly as `pure def changeText(...)`.
 - **Path B — Verified Structural List Folds (requires `--bodies`):**
   If there is no definitional contract, the emitter checks whether `fn`’s TypeScript body matches one of five exact, strictly verified structural recursion schemas—and rejects (fails closed) if *any* argument, base case, or variable reference deviates:

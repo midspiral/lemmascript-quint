@@ -48,9 +48,9 @@ In LemmaScript, a `//@ pure` function can be part of the mathematical vocabulary
 
 Accordingly, the translation distinguishes three categories:
 
-1. **Defined pure functions.** Export a scalar definition `f` directly whenever the translation can express its exact meaning faithfully—either from an exact definitional contract (`\result === E`) or from a recognized structural body of a pure function (the structural list folds already supported on `main`).
+1. **Defined pure functions.** Export a scalar definition `f` directly for local functions whenever the translation can express their exact meaning faithfully—either from an exact definitional contract (`\result === E`) or from a recognized structural body of a pure function (the structural list folds already supported on `main`).
 2. **Abstract or unlowered pure functions.** Never synthesize an arbitrary fallback like `.fold(-1, ...)`. Instead, every emitted definition that calls the function as a value receives a typed parameter (`model_f`). Pass the parameter through callers transitively, and reuse the same parameter at every occurrence—including in quantifiers and in predicates on candidate results. Although they share the same parameterization mechanism, the two cases differ conceptually:
-   - **Abstract:** the specification intentionally leaves the function open (e.g., `//@ extern`).
+   - **Abstract:** the specification intentionally leaves the function open (e.g., `//@ extern` and imported pure declarations, which are conservatively kept parameterized even when their contract is an exact equation `\result === E`).
    - **Unlowered:** the function has a definite meaning in LemmaScript/Dafny that the translator cannot express (e.g., a search loop or general recursion). Supplying a concrete Quint interpretation for an unlowered function incurs a correspondence obligation if we want to preserve the original specification exactly.
 3. **Contract oracles.** Keep `f_requires`, `f_ensures` and, when a complete finite candidate domain is available, `f_valid`. For fixed interpretations of all referenced functions, `f_valid` enumerates every result permitted by `f`'s contract. The existence of a scalar definition for `f` does not restrict this enumeration to its actual return value:
 
