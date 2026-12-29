@@ -103,6 +103,17 @@ export interface TypedFnInfo {
   body?: TStmt[];
 }
 
+export interface TypedExternInfo {
+  qualified: string;
+  flat: string;
+  typeParams?: string[];
+  params: TParam[];
+  returnTy: Ty;
+  requires: TExpr[];
+  ensures: TExpr[];
+  impure?: boolean;
+}
+
 export interface TypedInfoOutput {
   schema: number;
   lemmascript?: string;
@@ -110,6 +121,7 @@ export interface TypedInfoOutput {
   backendDirective?: string | null;
   options?: Record<string, unknown>;
   typeDecls: TypeDeclInfo[];
+  externs?: TypedExternInfo[];
   functions: TypedFnInfo[];
 }
 

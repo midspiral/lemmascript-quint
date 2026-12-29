@@ -23,7 +23,7 @@ import { spawnSync } from "node:child_process";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { emitQuintFile, QuintEmitError } from "./emit.js";
+import { emitQuint, QuintEmitError, type QuintEmitOptions, type QuintEmitResult } from "./emit.js";
 import { loadTypedInfo, type TExpr, type TypedInfoOutput } from "./typed-info.js";
 
 export type MutationStatus = "killed" | "survived" | "emit-error" | "typecheck-error" | "runtime-error";
@@ -184,7 +184,8 @@ function runQuintOnSandbox(
 
 /** Extract emitted `ensures` clause lines for a function from baseline Quint text. */
 function extractClausePreviews(baselineQuint: string, fnName: string): string[] {
-  const re = new RegExp(`pure def ${fnName}_ensures\\([^)]*\\): bool =\\n([\\s\\S]*?)\\n\\n`);
+  const escaped = fnName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const re = new RegExp(`pure def ${escaped}_ensures\\([^\\n]*\\): bool =\\n([\\s\\S]*?)\\n\\n`);
   const m = baselineQuint.match(re);
   if (!m) return [];
   return m[1]
@@ -315,6 +316,28 @@ function buildFunctionMutations(fnName: string, ensures: TExpr[], previews: stri
   return out;
 }
 
+function emitStrict(mod: TypedInfoOutput, sourceName: string, options?: QuintEmitOptions): QuintEmitResult {
+  const res = emitQuint(mod, sourceName, options);
+  if (res.diagnostics.some(d => d.severity === "error")) {
+    throw new QuintEmitError(sourceName, res.diagnostics);
+  }
+  return res;
+}
+
+function findReboundParameters(
+  baseline: QuintEmitResult["emitted"],
+  mutated: QuintEmitResult["emitted"],
+): { def: string; from: string[]; to: string[] }[] {
+  const rebound: { def: string; from: string[]; to: string[] }[] = [];
+  for (const [def, from] of Object.entries(baseline.parameters)) {
+    const to = mutated.parameters[def];
+    if (Array.isArray(to) && from.length === to.length && from.some((p, i) => p !== to[i])) {
+      rebound.push({ def, from, to });
+    }
+  }
+  return rebound;
+}
+
 export function mutateContracts(options: MutateContractsOptions): MutationReport {
   const cwd = options.cwd ?? process.cwd();
   const absSource = path.resolve(cwd, options.sourcePath);
@@ -333,7 +356,8 @@ export function mutateContracts(options: MutateContractsOptions): MutationReport
 
   const emitOpts = options.include ? { include: options.include } : undefined;
   const typed = loadTypedInfo(absSource, { lscPath: options.lscPath, bodies: true, cwd });
-  const baselineQnt = emitQuintFile(typed, path.basename(absSource), emitOpts);
+  const baselineRes = emitStrict(typed, path.basename(absSource), emitOpts);
+  const baselineQnt = baselineRes.code;
 
   // Build an isolated temp workspace preserving the relative path between spec and contracts.
   const ancestor = commonAncestorDir([path.dirname(absSpec), path.dirname(absContracts)]);
@@ -405,9 +429,9 @@ export function mutateContracts(options: MutateContractsOptions): MutationReport
           ),
         };
 
-        let mutatedQnt: string;
+        let mutatedRes: QuintEmitResult;
         try {
-          mutatedQnt = emitQuintFile(mutated, path.basename(absSource), emitOpts);
+          mutatedRes = emitStrict(mutated, path.basename(absSource), emitOpts);
         } catch (err) {
           results.push({
             fn: fn.name,
@@ -422,7 +446,25 @@ export function mutateContracts(options: MutateContractsOptions): MutationReport
           continue;
         }
 
-        writeFileSync(sandboxContracts, mutatedQnt);
+        const rebound = findReboundParameters(baselineRes.emitted, mutatedRes.emitted);
+        if (rebound.length > 0) {
+          const summary = rebound
+            .map(r => `${r.def} ([${r.from.join(", ")}] -> [${r.to.join(", ")}])`)
+            .join("; ");
+          results.push({
+            fn: fn.name,
+            clauseIndex: cand.clauseIndex,
+            subClauseIndex: cand.subClauseIndex,
+            clauseLabel: cand.clauseLabel,
+            clausePreview: cand.clausePreview,
+            status: "typecheck-error",
+            durationMs: Date.now() - t0,
+            detail: `Error: mutated contract rebound interpretation parameters for ${summary}`,
+          });
+          continue;
+        }
+
+        writeFileSync(sandboxContracts, mutatedRes.code);
         const traceSuffix = cand.subClauseIndex !== undefined ? `${cand.clauseIndex}_${cand.subClauseIndex}` : `${cand.clauseIndex}`;
         const traceOut = path.join(sandbox, `mut_${fn.name}_${traceSuffix}.itf.json`);
         if (existsSync(traceOut)) rmSync(traceOut);

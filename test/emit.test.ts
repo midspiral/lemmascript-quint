@@ -222,6 +222,9 @@ test("emits Quintet allocator.ts via lsc info --typed --bodies and passes quint 
   assert.ok(res.emitted.helpers.includes("releaseSeats"));
   assert.ok(res.emitted.oracles.includes("findContiguous"));
   assert.ok(res.emitted.oracles.includes("pickNextWaitlisted"));
+  assert.ok(!res.emitted.helpers.includes("findContiguous"));
+  assert.deepEqual(res.emitted.parameters.pickNextWaitlisted_valid, ["findContiguous"]);
+  assert.doesNotMatch(res.code, /\.fold\(-1/);
   quintTypecheck(res.code, "allocator.contracts.qnt", t);
 });
 

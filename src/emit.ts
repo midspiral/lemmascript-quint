@@ -8,8 +8,9 @@
  *     (`\result === E`) or verified structural list folds
  *   - Precondition predicates (`<fn>_requires`) from `//@ requires`
  *   - Postcondition relations (`<fn>_ensures`) from `//@ ensures`
- *   - Bounded nondeterministic contract oracles (`<fn>_valid`) + contract-backed
- *     selectors for bounded scalar contracts
+ *   - Bounded nondeterministic contract oracles (`<fn>_valid`)
+ *   - Explicit typed interpretation parameters (`model_<fn>`) for calls to
+ *     abstract or unlowered pure functions
  *
  * See TRANSLATION.md for the plain-English specification of every lowering rule.
  */
@@ -21,6 +22,7 @@ import type {
   TStmt,
   Ty,
   TypeDeclInfo,
+  TypedExternInfo,
   TypedFnInfo,
   TypedInfoOutput,
   VariantInfo,
@@ -51,6 +53,7 @@ export interface QuintEmitResult {
     requires: string[];
     ensures: string[];
     oracles: string[];
+    parameters: Record<string, string[]>;
   };
 }
 
@@ -70,7 +73,32 @@ export class QuintEmitError extends Error {
 
 export type QuintInputModule = Pick<TypedInfoOutput, "typeDecls" | "functions"> & {
   file?: string;
+  externs?: TypedExternInfo[];
 };
+
+interface CallableDecl {
+  name: string;
+  params: TParam[];
+  returnTy: Ty;
+  requires: TExpr[];
+  ensures: TExpr[];
+  isExtern: boolean;
+  fn?: TypedFnInfo;
+}
+
+interface EmittedRef {
+  fn: string;
+  section: "requires" | "ensures" | "helper";
+  callerKey: string;
+  callee: string;
+  targetKind: "fn" | "requires";
+}
+
+interface ExtractedDomain {
+  domain: string;
+  extra: TExpr[];
+  domExprs: TExpr[];
+}
 
 interface UnionMeta {
   decl: TypeDeclInfo;
@@ -172,6 +200,9 @@ function defaultExprForTy(
 class QuintEmitter {
   private unions = new Map<string, UnionMeta>();
   private records = new Map<string, TypeDeclInfo>();
+  private localFns = new Map<string, TypedFnInfo>();
+  private pureExterns = new Map<string, TypedExternInfo>();
+  private callableDecls = new Map<string, CallableDecl>();
   private localFnNames = new Set<string>();
   private emittedPureFns = new Set<string>();
   private emittedTypes: string[] = [];
@@ -180,11 +211,50 @@ class QuintEmitter {
   private emittedOracles: string[] = [];
   private diagnostics: QuintDiagnostic[] = [];
   private renameStack: Map<string, string>[] = [];
-  private emittedLocalRefs: { fn: string; section: "requires" | "ensures" | "helper"; callee: string }[] = [];
+  private needs = new Map<string, string[]>();
+  private params = new Map<string, { name: string; ty: string; value: boolean }>();
+  private availableRequires = new Set<string>();
+  private foldCalls: Set<string> | null = null;
+  private emittedRefs: EmittedRef[] = [];
 
-  constructor(private mod: QuintInputModule, private options: QuintEmitOptions = {}) {
+  constructor(
+    private mod: QuintInputModule,
+    private options: QuintEmitOptions = {},
+    private isScanPass = false,
+  ) {
     for (const fn of mod.functions) {
+      this.localFns.set(fn.name, fn);
       this.localFnNames.add(fn.name);
+      this.callableDecls.set(fn.name, {
+        name: fn.name,
+        params: fn.params,
+        returnTy: fn.returnTy,
+        requires: fn.requires,
+        ensures: fn.ensures,
+        isExtern: false,
+        fn,
+      });
+    }
+    for (const ext of mod.externs ?? []) {
+      if (
+        ext.impure ||
+        (ext.typeParams && ext.typeParams.length > 0) ||
+        ext.returnTy.kind === "void" ||
+        this.localFns.has(ext.flat) ||
+        this.pureExterns.has(ext.flat)
+      ) {
+        continue;
+      }
+      this.pureExterns.set(ext.flat, ext);
+      this.localFnNames.add(ext.flat);
+      this.callableDecls.set(ext.flat, {
+        name: ext.flat,
+        params: ext.params,
+        returnTy: ext.returnTy,
+        requires: ext.requires,
+        ensures: ext.ensures,
+        isExtern: true,
+      });
     }
     for (const td of mod.typeDecls) {
       if (td.kind === "discriminated-union" && td.variants) {
@@ -419,68 +489,165 @@ class QuintEmitter {
   }
 
   private collectLocalCalls(e: TExpr, out: Set<string>): void {
-    switch (e.kind) {
-      case "call": {
-        const fnE = e.fn as TExpr;
+    this.visitExpr(e, node => {
+      if (node.kind === "call") {
+        const fnE = node.fn as TExpr;
         if (fnE.kind === "var" && this.localFnNames.has(fnE.name as string)) {
           out.add(fnE.name as string);
-        } else {
-          this.collectLocalCalls(fnE, out);
         }
-        for (const a of e.args as TExpr[]) this.collectLocalCalls(a, out);
-        break;
       }
+    });
+  }
+
+  private visitExpr(e: TExpr, visit: (node: TExpr) => void): void {
+    visit(e);
+    switch (e.kind) {
       case "binop":
-        this.collectLocalCalls(e.left as TExpr, out);
-        this.collectLocalCalls(e.right as TExpr, out);
+        this.visitExpr(e.left as TExpr, visit);
+        this.visitExpr(e.right as TExpr, visit);
         break;
       case "unop":
       case "checkedUnwrap":
-        this.collectLocalCalls(e.expr as TExpr, out);
+        this.visitExpr(e.expr as TExpr, visit);
         break;
       case "index":
-        this.collectLocalCalls(e.obj as TExpr, out);
-        this.collectLocalCalls(e.idx as TExpr, out);
+        this.visitExpr(e.obj as TExpr, visit);
+        this.visitExpr(e.idx as TExpr, visit);
         break;
       case "field":
-        this.collectLocalCalls(e.obj as TExpr, out);
+        this.visitExpr(e.obj as TExpr, visit);
+        break;
+      case "call":
+        this.visitExpr(e.fn as TExpr, visit);
+        for (const a of e.args as TExpr[]) this.visitExpr(a, visit);
         break;
       case "conditional":
-        this.collectLocalCalls(e.cond as TExpr, out);
-        this.collectLocalCalls(e.then as TExpr, out);
-        this.collectLocalCalls(e.else as TExpr, out);
+        this.visitExpr(e.cond as TExpr, visit);
+        this.visitExpr(e.then as TExpr, visit);
+        this.visitExpr(e.else as TExpr, visit);
         break;
       case "arrayLiteral":
-        for (const x of e.elems as TExpr[]) this.collectLocalCalls(x, out);
+        for (const x of e.elems as TExpr[]) this.visitExpr(x, visit);
         break;
       case "record":
-        if (e.spread) this.collectLocalCalls(e.spread as TExpr, out);
-        for (const f of e.fields as { name: string; value: TExpr }[]) this.collectLocalCalls(f.value, out);
+        if (e.spread) this.visitExpr(e.spread as TExpr, visit);
+        for (const f of e.fields as { name: string; value: TExpr }[]) this.visitExpr(f.value, visit);
         break;
       case "forall":
       case "exists":
-        this.collectLocalCalls(e.body as TExpr, out);
+        this.visitExpr(e.body as TExpr, visit);
         break;
       default:
         break;
     }
   }
 
-  private recordLocalCalls(fn: string, section: "requires" | "ensures" | "helper", exprs: TExpr[]): void {
-    const calls = new Set<string>();
-    for (const e of exprs) this.collectLocalCalls(e, calls);
-    for (const callee of calls) {
-      this.emittedLocalRefs.push({ fn, section, callee });
+  private exprMentionsAny(e: TExpr, vars: Set<string>): boolean {
+    for (const v of vars) {
+      if (this.mentionsVar(e, v)) return true;
+    }
+    return false;
+  }
+
+  private resultName(decl: CallableDecl): string {
+    const used = new Set<string>([decl.name]);
+    for (const p of decl.params) {
+      used.add(p.name);
+      used.add(safeParamName(p.name));
+    }
+    for (const id of this.needs.get(`${decl.name}_ensures`) ?? []) {
+      const mp = this.params.get(id);
+      if (mp) used.add(mp.name);
+    }
+    for (const expr of [...decl.requires, ...decl.ensures]) {
+      this.visitExpr(expr, node => {
+        if (node.kind === "var") {
+          const n = node.name as string;
+          used.add(n);
+          used.add(safeParamName(n));
+        } else if (node.kind === "forall" || node.kind === "exists") {
+          const v = node.var as string;
+          used.add(v);
+          used.add(safeParamName(v));
+        }
+      });
+    }
+    if (!used.has("res")) return "res";
+    if (!used.has("_res")) return "_res";
+    for (let i = 0; ; i++) {
+      const cand = `_res${i}`;
+      if (!used.has(cand)) return cand;
     }
   }
 
-  private extractIntDomain(v: string, guard: TExpr): { domain: string; extra: TExpr[] } | null {
+  private validBinderName(decl: CallableDecl): string {
+    const used = new Set<string>();
+    for (const p of decl.params) used.add(safeParamName(p.name));
+    for (const id of this.needs.get(`${decl.name}_valid`) ?? []) {
+      const mp = this.params.get(id);
+      if (mp) used.add(mp.name);
+    }
+    if (!used.has("_r")) return "_r";
+    for (let i = 0; ; i++) {
+      const cand = `_r${i}`;
+      if (!used.has(cand)) return cand;
+    }
+  }
+
+  private combineAnd(parts: (string | null | undefined)[]): string | null {
+    const filtered = parts.filter((p): p is string => Boolean(p));
+    if (filtered.length === 0) return null;
+    if (filtered.length === 1) return filtered[0];
+    return `(${filtered.join(" and ")})`;
+  }
+
+  private defHead(name: string, sig: string, ret: string): string {
+    return sig ? `  pure def ${name}(${sig}): ${ret} =` : `  pure def ${name}: ${ret} =`;
+  }
+
+  private emitCall(name: string, args: string): string {
+    const p = this.params.get(name);
+    if (p) {
+      return p.value ? p.name : `${p.name}(${args})`;
+    }
+    const allArgs = this.withInputs(name, args, false);
+    if (!allArgs && this.callableDecls.has(name)) {
+      return name;
+    }
+    return `${name}(${allArgs})`;
+  }
+
+  private recordLocalCalls(fn: string, section: "requires" | "ensures" | "helper", exprs: TExpr[]): void {
+    const calls = new Set<string>();
+    for (const e of exprs) this.collectLocalCalls(e, calls);
+    const callerKey = section === "helper" ? fn : `${fn}_${section}`;
+    for (const callee of calls) {
+      this.emittedRefs.push({ fn, section, callerKey, callee, targetKind: "fn" });
+    }
+  }
+
+  private precedingMayGuardDomain(conjuncts: TExpr[], targetIdx: number, v: string): boolean {
+    if (targetIdx === 0) return false;
+    if (targetIdx === 1 && this.isTotalOneSidedIntBound(conjuncts[0], v)) return false;
+    return true;
+  }
+
+  private extractIntDomain(v: string, guard: TExpr): ExtractedDomain | null {
     if (guard.kind === "binop" && guard.op === "||") {
       const d1 = this.extractIntDomain(v, guard.left as TExpr);
       const d2 = this.extractIntDomain(v, guard.right as TExpr);
       if (d1 && d2) {
+        // Never hoist a potentially partial domain expression out of a disjunction
+        // branch where the other branch or a local conjunct may guard its preconditions.
+        if (!d1.domExprs.every(e => this.isTotalExpr(e)) || !d2.domExprs.every(e => this.isTotalExpr(e))) {
+          return null;
+        }
         const extra = (d1.extra.length === 0 && d2.extra.length === 0) ? [] : [guard];
-        return { domain: `${d1.domain}.union(${d2.domain})`, extra };
+        return {
+          domain: `${d1.domain}.union(${d2.domain})`,
+          extra,
+          domExprs: [...d1.domExprs, ...d2.domExprs],
+        };
       }
       return null;
     }
@@ -488,11 +655,13 @@ class QuintEmitter {
     const conjuncts = this.splitAnd(guard);
     let lo: string | null = null;
     let loExpr: TExpr | null = null;
+    let loDomExprs: TExpr[] = [];
     let hi: string | null = null;
     let hiExpr: TExpr | null = null;
+    let hiDomExprs: TExpr[] = [];
     let hiLenObj: string | null = null;
-    let eqVal: string | null = null;
-    const extra: TExpr[] = [];
+    let eqRhs: TExpr | null = null;
+    let eqExpr: TExpr | null = null;
 
     const arrayLengthOwner = (expr: TExpr): string | null => {
       if (expr.kind === "field" && expr.field === "length" && (expr.obj as TExpr).ty?.kind === "array") {
@@ -501,117 +670,117 @@ class QuintEmitter {
       return null;
     };
 
-    for (const c of conjuncts) {
+    const canHoistAt = (idx: number, exprs: TExpr[]): boolean =>
+      exprs.every(e => this.isTotalExpr(e)) || !this.precedingMayGuardDomain(conjuncts, idx, v);
+
+    for (let idx = 0; idx < conjuncts.length; idx++) {
+      const c = conjuncts[idx];
       if (c.kind === "binop") {
         const left = c.left as TExpr;
         const right = c.right as TExpr;
         const op = c.op as string;
         if ((op === "===" || op === "==") && this.isVarNamed(left, v) && !this.mentionsVar(right, v)) {
-          if (eqVal === null) eqVal = this.emitExpr(right); else extra.push(c);
-          continue;
-        }
-        if ((op === "===" || op === "==") && this.isVarNamed(right, v) && !this.mentionsVar(left, v)) {
-          if (eqVal === null) eqVal = this.emitExpr(left); else extra.push(c);
-          continue;
-        }
-        if (op === "<=" && this.isVarNamed(right, v) && !this.mentionsVar(left, v)) {
-          if (lo === null) { lo = this.emitExpr(left); loExpr = c; } else extra.push(c);
-          continue;
-        }
-        if (op === "<" && this.isVarNamed(right, v) && !this.mentionsVar(left, v)) {
-          if (lo === null) { lo = `(${this.emitExpr(left)} + 1)`; loExpr = c; } else extra.push(c);
-          continue;
-        }
-        if (op === ">=" && this.isVarNamed(left, v) && !this.mentionsVar(right, v)) {
-          if (lo === null) { lo = this.emitExpr(right); loExpr = c; } else extra.push(c);
-          continue;
-        }
-        if (op === ">" && this.isVarNamed(left, v) && !this.mentionsVar(right, v)) {
-          if (lo === null) { lo = `(${this.emitExpr(right)} + 1)`; loExpr = c; } else extra.push(c);
-          continue;
-        }
-        if (op === "<" && this.isVarNamed(left, v) && !this.mentionsVar(right, v)) {
-          if (hi === null) {
+          if (canHoistAt(idx, [right])) {
+            eqRhs = right;
+            eqExpr = c;
+            break;
+          }
+        } else if ((op === "===" || op === "==") && this.isVarNamed(right, v) && !this.mentionsVar(left, v)) {
+          if (canHoistAt(idx, [left])) {
+            eqRhs = left;
+            eqExpr = c;
+            break;
+          }
+        } else if (op === "<=" && this.isVarNamed(right, v) && !this.mentionsVar(left, v)) {
+          if (lo === null && canHoistAt(idx, [left])) { lo = this.emitExpr(left); loExpr = c; loDomExprs = [left]; }
+        } else if (op === "<" && this.isVarNamed(right, v) && !this.mentionsVar(left, v)) {
+          if (lo === null && canHoistAt(idx, [left])) { lo = `(${this.emitExpr(left)} + 1)`; loExpr = c; loDomExprs = [left]; }
+        } else if (op === ">=" && this.isVarNamed(left, v) && !this.mentionsVar(right, v)) {
+          if (lo === null && canHoistAt(idx, [right])) { lo = this.emitExpr(right); loExpr = c; loDomExprs = [right]; }
+        } else if (op === ">" && this.isVarNamed(left, v) && !this.mentionsVar(right, v)) {
+          if (lo === null && canHoistAt(idx, [right])) { lo = `(${this.emitExpr(right)} + 1)`; loExpr = c; loDomExprs = [right]; }
+        } else if (op === "<" && this.isVarNamed(left, v) && !this.mentionsVar(right, v)) {
+          if (hi === null && canHoistAt(idx, [right])) {
             hi = `(${this.emitExpr(right)} - 1)`;
             hiExpr = c;
+            hiDomExprs = [right];
             hiLenObj = arrayLengthOwner(right);
-          } else extra.push(c);
-          continue;
-        }
-        if (op === "<=" && this.isVarNamed(left, v) && !this.mentionsVar(right, v)) {
-          if (hi === null) { hi = this.emitExpr(right); hiExpr = c; } else extra.push(c);
-          continue;
-        }
-        if (op === ">" && this.isVarNamed(right, v) && !this.mentionsVar(left, v)) {
-          if (hi === null) {
+          }
+        } else if (op === "<=" && this.isVarNamed(left, v) && !this.mentionsVar(right, v)) {
+          if (hi === null && canHoistAt(idx, [right])) { hi = this.emitExpr(right); hiExpr = c; hiDomExprs = [right]; }
+        } else if (op === ">" && this.isVarNamed(right, v) && !this.mentionsVar(left, v)) {
+          if (hi === null && canHoistAt(idx, [left])) {
             hi = `(${this.emitExpr(left)} - 1)`;
             hiExpr = c;
+            hiDomExprs = [left];
             hiLenObj = arrayLengthOwner(left);
-          } else extra.push(c);
-          continue;
-        }
-        if (op === ">=" && this.isVarNamed(right, v) && !this.mentionsVar(left, v)) {
-          if (hi === null) { hi = this.emitExpr(left); hiExpr = c; } else extra.push(c);
-          continue;
-        }
-        if ((op === "<=" || op === "<") && left.kind === "binop" && left.op === "+" && !this.mentionsVar(right, v)) {
+          }
+        } else if (op === ">=" && this.isVarNamed(right, v) && !this.mentionsVar(left, v)) {
+          if (hi === null && canHoistAt(idx, [left])) { hi = this.emitExpr(left); hiExpr = c; hiDomExprs = [left]; }
+        } else if ((op === "<=" || op === "<") && left.kind === "binop" && left.op === "+" && !this.mentionsVar(right, v)) {
           const ll = left.left as TExpr;
           const lr = left.right as TExpr;
           let offset: TExpr | null = null;
           if (this.isVarNamed(ll, v) && !this.mentionsVar(lr, v)) offset = lr;
           else if (this.isVarNamed(lr, v) && !this.mentionsVar(ll, v)) offset = ll;
-          if (offset) {
-            if (hi === null) {
-              const base = `(${this.emitExpr(right)} - ${this.emitExpr(offset)})`;
-              hi = op === "<=" ? base : `(${base} - 1)`;
-              hiExpr = c;
-            } else {
-              extra.push(c);
-            }
-            continue;
+          if (offset && hi === null && canHoistAt(idx, [right, offset])) {
+            const base = `(${this.emitExpr(right)} - ${this.emitExpr(offset)})`;
+            hi = op === "<=" ? base : `(${base} - 1)`;
+            hiExpr = c;
+            hiDomExprs = [right, offset];
           }
         }
+        // Stop as soon as a complete [lo, hi] range is established so later
+        // conjuncts (e.g. `i === lastIndex(xs)`) are never hoisted ahead of it.
+        if (lo !== null && hi !== null) break;
       }
-      extra.push(c);
     }
 
-    if (eqVal !== null) {
-      const preserved: TExpr[] = [];
-      if (loExpr) preserved.push(loExpr);
-      if (hiExpr) preserved.push(hiExpr);
-      preserved.push(...extra);
-      return { domain: `Set(${eqVal})`, extra: preserved };
+    if (eqRhs !== null) {
+      const preserved = conjuncts.filter(x => x !== eqExpr);
+      return { domain: `Set(${this.emitExpr(eqRhs)})`, extra: preserved, domExprs: [eqRhs] };
     }
     if (lo !== null && hi !== null) {
+      const extra = conjuncts.filter(x => x !== loExpr && x !== hiExpr);
+      const domExprs = [...loDomExprs, ...hiDomExprs];
       if (lo === "0" && hiLenObj !== null) {
-        return { domain: `${hiLenObj}.indices()`, extra };
+        return { domain: `${hiLenObj}.indices()`, extra, domExprs };
       }
-      return { domain: `${lo}.to(${hi})`, extra };
+      return { domain: `${lo}.to(${hi})`, extra, domExprs };
     }
     return null;
   }
 
-  private extractCollectionDomain(v: string, guard: TExpr): { domain: string; extra: TExpr[] } | null {
+  private extractCollectionDomain(v: string, guard: TExpr): ExtractedDomain | null {
     const conjuncts = this.splitAnd(guard);
     let domain: string | null = null;
+    let domExpr: TExpr | null = null;
     const extra: TExpr[] = [];
 
-    for (const c of conjuncts) {
+    for (let idx = 0; idx < conjuncts.length; idx++) {
+      const c = conjuncts[idx];
       if (domain === null && c.kind === "binop" && c.op === "in") {
         const left = c.left as TExpr;
         const right = c.right as TExpr;
-        if (this.isVarNamed(left, v) && !this.mentionsVar(right, v)) {
+        if (
+          this.isVarNamed(left, v) &&
+          !this.mentionsVar(right, v) &&
+          (idx === 0 || this.isTotalExpr(right))
+        ) {
           const rStr = this.emitExpr(right);
           if (right.ty?.kind === "set") {
             domain = rStr;
+            domExpr = right;
             continue;
           }
           if (right.ty?.kind === "map") {
             domain = `${rStr}.keys()`;
+            domExpr = right;
             continue;
           }
           if (right.ty?.kind === "array") {
             domain = `${rStr}.foldl(Set(), (_s, _el) => _s.union(Set(_el)))`;
+            domExpr = right;
             continue;
           }
         }
@@ -625,19 +794,24 @@ class QuintEmitter {
           fnE.kind === "field" &&
           args.length === 1 &&
           this.isVarNamed(args[0], v) &&
-          !this.mentionsVar(fnE.obj as TExpr, v)
+          !this.mentionsVar(fnE.obj as TExpr, v) &&
+          (idx === 0 || this.isTotalExpr(fnE.obj as TExpr))
         ) {
-          const objStr = this.emitExpr(fnE.obj as TExpr);
+          const obj = fnE.obj as TExpr;
+          const objStr = this.emitExpr(obj);
           if (bid === "set.has") {
             domain = objStr;
+            domExpr = obj;
             continue;
           }
           if (bid === "map.has") {
             domain = `${objStr}.keys()`;
+            domExpr = obj;
             continue;
           }
           if (bid === "array.includes") {
             domain = `${objStr}.foldl(Set(), (_s, _el) => _s.union(Set(_el)))`;
+            domExpr = obj;
             continue;
           }
         }
@@ -646,9 +820,84 @@ class QuintEmitter {
     }
 
     if (domain !== null) {
-      return { domain, extra };
+      return { domain, extra, domExprs: domExpr ? [domExpr] : [] };
     }
     return null;
+  }
+
+  private isTotalExpr(e: TExpr): boolean {
+    switch (e.kind) {
+      case "var":
+      case "num":
+      case "bigint":
+      case "bool":
+      case "str":
+        return true;
+      case "unop":
+        return this.isTotalExpr(e.expr as TExpr);
+      case "binop":
+        return e.op !== "/" && e.op !== "%" && this.isTotalExpr(e.left as TExpr) && this.isTotalExpr(e.right as TExpr);
+      case "field":
+        return this.isTotalExpr(e.obj as TExpr);
+      case "conditional":
+        return this.isTotalExpr(e.cond as TExpr) && this.isTotalExpr(e.then as TExpr) && this.isTotalExpr(e.else as TExpr);
+      default:
+        return false;
+    }
+  }
+
+  private isTotalOneSidedIntBound(p: TExpr, v: string): boolean {
+    if (p.kind !== "binop") return false;
+    const op = p.op as string;
+    if (op !== "<" && op !== "<=" && op !== ">" && op !== ">=") return false;
+    const left = p.left as TExpr;
+    const right = p.right as TExpr;
+    return (
+      (this.isVarNamed(left, v) && !this.mentionsVar(right, v) && this.isTotalExpr(right)) ||
+      (this.isVarNamed(right, v) && !this.mentionsVar(left, v) && this.isTotalExpr(left))
+    );
+  }
+
+  // A leading condition independent of the binder guards construction of the
+  // domain itself. Also allow factoring past a single total one-sided bound
+  // (e.g. `0 <= i && xs.length > 0 && i === lastIndex(xs)`). Share this rewrite
+  // between emission and definedness checks.
+  private factorQuantifierGuard(e: TExpr): TExpr | null {
+    if (e.kind !== "forall" && e.kind !== "exists") return null;
+    const v = e.var as string;
+    const body = e.body as TExpr;
+    let guard = body;
+    if (e.kind === "forall") {
+      if (body.kind !== "binop" || body.op !== "==>") return null;
+      guard = body.left as TExpr;
+    }
+    const parts = this.splitAnd(guard);
+    const firstUse = parts.findIndex(p => this.mentionsVar(p, v));
+    const and = (left: TExpr, right: TExpr): TExpr =>
+      ({ kind: "binop", op: "&&", left, right, ty: { kind: "bool" } });
+    let prefixParts: TExpr[];
+    let restParts: TExpr[];
+    if (firstUse > 0) {
+      prefixParts = parts.slice(0, firstUse);
+      restParts = parts.slice(firstUse);
+    } else if (firstUse === 0 && parts.length >= 3 && this.isTotalOneSidedIntBound(parts[0], v)) {
+      const nextUse = parts.findIndex((p, idx) => idx > 0 && this.mentionsVar(p, v));
+      if (nextUse <= 1) return null;
+      prefixParts = parts.slice(1, nextUse);
+      restParts = [parts[0], ...parts.slice(nextUse)];
+    } else {
+      return null;
+    }
+    const prefix = prefixParts.reduce(and);
+    const rest = restParts.reduce(and);
+    const inner = e.kind === "forall" ? { ...body, left: rest } : rest;
+    return {
+      kind: "binop",
+      op: e.kind === "forall" ? "==>" : "&&",
+      left: prefix,
+      right: { ...e, body: inner },
+      ty: { kind: "bool" },
+    };
   }
 
   private emitQuantifier(kind: "forall" | "exists", v: string, body: TExpr): string {
@@ -675,7 +924,7 @@ class QuintEmitter {
         return `${dom.domain}.exists(${qv} => ${pred})`;
       }
     }
-    throw new Error(`Cannot lower unbounded quantifier '${kind}(${v}, ...)' to finite Quint domain`);
+    throw new Error(`Cannot lower quantifier '${kind}(${v}, ...)' to a safe finite Quint domain`);
   }
 
   private emitExpr(e: TExpr): string {
@@ -767,7 +1016,13 @@ class QuintEmitter {
           }
         }
         const args = rawArgs.map(a => this.emitExpr(a)).join(", ");
-        if (fnE.kind === "var") return `${fnE.name}(${args})`;
+        if (fnE.kind === "var") {
+          const name = String(fnE.name);
+          if (this.foldCalls && this.callableDecls.has(name)) {
+            this.foldCalls.add(name);
+          }
+          return this.emitCall(name, args);
+        }
         return `${this.emitExpr(fnE)}(${args})`;
       }
       case "checkedUnwrap":
@@ -801,9 +1056,11 @@ class QuintEmitter {
         return `{ ${fieldStr} }`;
       }
       case "forall":
-        return this.emitQuantifier("forall", e.var as string, e.body as TExpr);
-      case "exists":
-        return this.emitQuantifier("exists", e.var as string, e.body as TExpr);
+      case "exists": {
+        const factored = this.factorQuantifierGuard(e);
+        if (factored) return this.emitExpr(factored);
+        return this.emitQuantifier(e.kind, e.var as string, e.body as TExpr);
+      }
       default:
         throw new Error(`Unsupported expression kind in Quint contract emitter: ${e.kind}`);
     }
@@ -1274,11 +1531,234 @@ class QuintEmitter {
     }
   }
 
-  private extractResultDomain(fn: TypedFnInfo): string | null {
-    if (fn.returnTy.kind === "bool") return "Set(true, false)";
-    if (fn.returnTy.kind !== "int" && fn.returnTy.kind !== "nat") return null;
+  /**
+   * Short-circuit well-formedness guard for candidate-dependent partial operations
+   * inside an enumerated `ensures` clause (partial callees, array indexing, map lookup,
+   * integer division/modulo). Tracks both data dependence (`tracked`) and control
+   * dependence (`controlDep`) on `\result`, leaving unconditional input-only
+   * subexpressions untouched.
+   */
+  private candidateGuard(
+    e: TExpr,
+    tracked: Set<string>,
+    controlDep: boolean,
+    fnName: string,
+    callerKey: string,
+  ): string | null {
+    if (!controlDep && !this.exprMentionsAny(e, tracked)) return null;
+
+    switch (e.kind) {
+      case "var":
+      case "num":
+      case "bigint":
+      case "bool":
+      case "str":
+      case "havoc":
+        return null;
+
+      case "unop":
+      case "checkedUnwrap":
+        return this.candidateGuard(e.expr as TExpr, tracked, controlDep, fnName, callerKey);
+
+      case "field":
+        return this.candidateGuard(e.obj as TExpr, tracked, controlDep, fnName, callerKey);
+
+      case "index": {
+        const obj = e.obj as TExpr;
+        const idx = e.idx as TExpr;
+        const wfObj = this.candidateGuard(obj, tracked, controlDep, fnName, callerKey);
+        const wfIdx = this.candidateGuard(idx, tracked, controlDep, fnName, callerKey);
+        const boundsGuard =
+          obj.ty?.kind === "array" &&
+          (controlDep || this.exprMentionsAny(obj, tracked) || this.exprMentionsAny(idx, tracked))
+            ? `((0 <= ${this.emitExpr(idx)}) and (${this.emitExpr(idx)} < ${this.emitExpr(obj)}.length()))`
+            : null;
+        return this.combineAnd([wfObj, wfIdx, boundsGuard]);
+      }
+
+      case "binop": {
+        const left = e.left as TExpr;
+        const right = e.right as TExpr;
+        const op = e.op as string;
+        const wfL = this.candidateGuard(left, tracked, controlDep, fnName, callerKey);
+        if (op === "&&" || op === "==>" || op === "||") {
+          const rControlDep = controlDep || this.exprMentionsAny(left, tracked);
+          const wfR = this.candidateGuard(right, tracked, rControlDep, fnName, callerKey);
+          if (!wfR) return wfL;
+          const joiner = op === "||" ? "or" : "implies";
+          return this.combineAnd([wfL, `(${this.emitExpr(left)} ${joiner} ${wfR})`]);
+        }
+        const wfR = this.candidateGuard(right, tracked, controlDep, fnName, callerKey);
+        if (op === "/" || op === "%") {
+          const divGuard = controlDep || this.exprMentionsAny(right, tracked) ? `(${this.emitExpr(right)} != 0)` : null;
+          return this.combineAnd([wfL, wfR, divGuard]);
+        }
+        return this.combineAnd([wfL, wfR]);
+      }
+
+      case "conditional": {
+        const cond = e.cond as TExpr;
+        const thenE = e.then as TExpr;
+        const elseE = e.else as TExpr;
+        const wfC = this.candidateGuard(cond, tracked, controlDep, fnName, callerKey);
+        const branchControlDep = controlDep || this.exprMentionsAny(cond, tracked);
+        const wfT = this.candidateGuard(thenE, tracked, branchControlDep, fnName, callerKey);
+        const wfE = this.candidateGuard(elseE, tracked, branchControlDep, fnName, callerKey);
+        if (!wfT && !wfE) return wfC;
+        return this.combineAnd([wfC, `(if (${this.emitExpr(cond)}) ${wfT ?? "true"} else ${wfE ?? "true"})`]);
+      }
+
+      case "arrayLiteral":
+        return this.combineAnd((e.elems as TExpr[]).map(x => this.candidateGuard(x, tracked, controlDep, fnName, callerKey)));
+
+      case "record":
+        return this.combineAnd([
+          e.spread ? this.candidateGuard(e.spread as TExpr, tracked, controlDep, fnName, callerKey) : null,
+          ...(e.fields as { name: string; value: TExpr }[]).map(f =>
+            this.candidateGuard(f.value, tracked, controlDep, fnName, callerKey),
+          ),
+        ]);
+
+      case "call": {
+        const bid = (e as { builtinId?: string }).builtinId;
+        const fnE = e.fn as TExpr;
+        const rawArgs = e.args as TExpr[];
+        if (fnE.kind === "field") {
+          const obj = fnE.obj as TExpr;
+          const method = fnE.field as string;
+          const wfObj = this.candidateGuard(obj, tracked, controlDep, fnName, callerKey);
+          const wfArgs = rawArgs.map(a => this.candidateGuard(a, tracked, controlDep, fnName, callerKey));
+          let keyGuard: string | null = null;
+          if (
+            (bid === "map.get" || (obj.ty?.kind === "map" && method === "get")) &&
+            rawArgs.length === 1 &&
+            (controlDep || this.exprMentionsAny(obj, tracked) || this.exprMentionsAny(rawArgs[0], tracked))
+          ) {
+            keyGuard = `(${this.emitExpr(rawArgs[0])}).in(${this.emitExpr(obj)}.keys())`;
+          }
+          return this.combineAnd([wfObj, ...wfArgs, keyGuard]);
+        }
+        if (fnE.kind === "var") {
+          const name = String(fnE.name);
+          const wfArgs = rawArgs.map(a => this.candidateGuard(a, tracked, controlDep, fnName, callerKey));
+          const callee = this.callableDecls.get(name);
+          const hasRequires =
+            callee &&
+            callee.requires.length > 0 &&
+            (this.isScanPass || this.availableRequires.has(name));
+          if (hasRequires && (controlDep || rawArgs.some(a => this.exprMentionsAny(a, tracked)))) {
+            this.emittedRefs.push({
+              fn: fnName,
+              section: "ensures",
+              callerKey,
+              callee: name,
+              targetKind: "requires",
+            });
+            const reqKey = `${name}_requires`;
+            const argStr = rawArgs.map(a => this.emitExpr(a)).join(", ");
+            const reqArgs = this.withInputs(reqKey, argStr, false);
+            const reqGuard = reqArgs ? `${reqKey}(${reqArgs})` : reqKey;
+            return this.combineAnd([...wfArgs, reqGuard]);
+          }
+          return this.combineAnd(wfArgs);
+        }
+        return this.combineAnd([
+          this.candidateGuard(fnE, tracked, controlDep, fnName, callerKey),
+          ...rawArgs.map(a => this.candidateGuard(a, tracked, controlDep, fnName, callerKey)),
+        ]);
+      }
+
+      case "forall":
+      case "exists": {
+        const factored = this.factorQuantifierGuard(e);
+        if (factored) return this.candidateGuard(factored, tracked, controlDep, fnName, callerKey);
+        const v = e.var as string;
+        const qv = safeParamName(v);
+        const body = e.body as TExpr;
+        let guard: TExpr;
+        let concl: TExpr | null = null;
+        if (e.kind === "forall") {
+          if (body.kind !== "binop" || body.op !== "==>") return null;
+          guard = body.left as TExpr;
+          concl = body.right as TExpr;
+        } else {
+          guard = body;
+        }
+        const dom = this.extractIntDomain(v, guard) ?? this.extractCollectionDomain(v, guard);
+        if (!dom) return null;
+        const domWf = this.combineAnd(dom.domExprs.map(de => this.candidateGuard(de, tracked, controlDep, fnName, callerKey)));
+        const domMentionsTracked = dom.domExprs.some(de => this.exprMentionsAny(de, tracked));
+        const innerWf = this.withRenames({ [v]: qv }, () => {
+          const extraTracked = new Set(tracked);
+          if (domMentionsTracked) extraTracked.add(v);
+          else extraTracked.delete(v);
+          let curControlDep = controlDep || domMentionsTracked;
+          const parts: (string | null)[] = [];
+          const seenExtra: string[] = [];
+          for (const ex of dom.extra) {
+            const wfEx = this.candidateGuard(ex, extraTracked, curControlDep, fnName, callerKey);
+            if (wfEx) {
+              parts.push(seenExtra.length > 0 ? `((${seenExtra.join(" and ")}) implies ${wfEx})` : wfEx);
+            }
+            seenExtra.push(this.emitExpr(ex));
+            if (this.exprMentionsAny(ex, extraTracked)) {
+              extraTracked.add(v);
+              curControlDep = true;
+            }
+          }
+          if (concl) {
+            const wfConcl = this.candidateGuard(concl, extraTracked, curControlDep, fnName, callerKey);
+            if (wfConcl) {
+              parts.push(seenExtra.length > 0 ? `((${seenExtra.join(" and ")}) implies ${wfConcl})` : wfConcl);
+            }
+          }
+          return this.combineAnd(parts);
+        });
+        const quantWf = innerWf ? `${dom.domain}.forall(${qv} => ${innerWf})` : null;
+        return this.combineAnd([domWf, quantWf]);
+      }
+
+      default:
+        return null;
+    }
+  }
+
+  private emitEnsuresClause(e: TExpr, guardCandidates: boolean, fnName: string, callerKey: string): string {
+    const body = `(${this.emitExpr(e)})`;
+    if (!guardCandidates) return body;
+    const wf = this.candidateGuard(e, new Set(["\\result"]), false, fnName, callerKey);
+    return wf ? `(${wf} and ${body})` : body;
+  }
+
+  private tryEmitFoldBody(fn: TypedFnInfo): string | null {
+    // Structural folds represent pure mathematical functions; never lower impure bodies (e.g. havoc).
+    if (fn.isPure === false) return null;
+    return (
+      this.tryEmitStructuralFold(fn) ??
+      this.tryEmitFirstMatchFold(fn) ??
+      this.tryEmitRepeatList(fn) ??
+      this.tryEmitStructuralListMap(fn) ??
+      this.tryEmitSliceUpdate(fn)
+    );
+  }
+
+  private collectFoldBodyCalls(fn: TypedFnInfo): Set<string> {
+    const calls = new Set<string>();
+    const prev = this.foldCalls;
+    this.foldCalls = calls;
+    try {
+      const body = this.tryEmitFoldBody(fn);
+      return body ? calls : new Set();
+    } finally {
+      this.foldCalls = prev;
+    }
+  }
+
+  private extractResultDomain(decl: CallableDecl): string | null {
+    if (decl.returnTy.kind === "bool") return "Set(true, false)";
+    if (decl.returnTy.kind !== "int" && decl.returnTy.kind !== "nat") return null;
     let fallback: string | null = null;
-    for (const ens of fn.ensures) {
+    for (const ens of decl.ensures) {
       const dom = this.extractIntDomain("\\result", ens);
       if (dom) {
         if (dom.extra.length === 0) return dom.domain;
@@ -1286,8 +1766,8 @@ class QuintEmitter {
       }
     }
     if (fallback !== null) return fallback;
-    if (fn.ensures.length > 1) {
-      const combined = fn.ensures.reduce((acc, e): TExpr => ({
+    if (decl.ensures.length > 1) {
+      const combined = decl.ensures.reduce((acc, e): TExpr => ({
         kind: "binop",
         op: "&&",
         left: acc,
@@ -1304,163 +1784,284 @@ class QuintEmitter {
     return params.map(p => `${safeParamName(p.name)}: ${this.emitTy(p.ty)}`).join(", ");
   }
 
-  private selectFunctions(): TypedFnInfo[] {
-    if (!this.options.include || this.options.include.length === 0) {
-      return this.mod.functions;
-    }
-    const byName = new Map(this.mod.functions.map(f => [f.name, f]));
-    const wanted = new Set<string>();
+  private selectDeclarations(): CallableDecl[] {
     const queue: string[] = [];
-    for (const name of this.options.include) {
-      if (!byName.has(name)) {
-        this.diagnostics.push({
-          severity: "error",
-          fn: name,
-          section: "helper",
-          message: `Included function '${name}' does not exist in module`,
-        });
-        continue;
+    const wanted = new Set<string>();
+
+    if (!this.options.include || this.options.include.length === 0) {
+      for (const fn of this.mod.functions) {
+        wanted.add(fn.name);
+        queue.push(fn.name);
       }
-      if (!wanted.has(name)) {
-        wanted.add(name);
-        queue.push(name);
+    } else {
+      for (const name of this.options.include) {
+        if (!this.callableDecls.has(name)) {
+          this.diagnostics.push({
+            severity: "error",
+            fn: name,
+            section: "helper",
+            message: `Included function '${name}' does not exist in module`,
+          });
+          continue;
+        }
+        if (!wanted.has(name)) {
+          wanted.add(name);
+          queue.push(name);
+        }
       }
     }
+
     while (queue.length > 0) {
-      const cur = byName.get(queue.shift()!)!;
+      const cur = this.callableDecls.get(queue.shift()!)!;
       const refs = new Set<string>();
       for (const r of cur.requires) this.collectLocalCalls(r, refs);
       for (const e of cur.ensures) this.collectLocalCalls(e, refs);
+      if (!cur.isExtern && cur.fn && !this.tryExtractDefinitionalSpec(cur.fn)) {
+        for (const c of this.collectFoldBodyCalls(cur.fn)) refs.add(c);
+      }
       for (const ref of refs) {
-        if (!wanted.has(ref) && byName.has(ref)) {
+        if (!wanted.has(ref) && this.callableDecls.has(ref)) {
           wanted.add(ref);
           queue.push(ref);
         }
       }
     }
-    return this.mod.functions.filter(f => wanted.has(f.name));
+
+    const selectedExterns = [...this.pureExterns.values()]
+      .filter(e => wanted.has(e.flat))
+      .map(e => this.callableDecls.get(e.flat)!);
+    const selectedFns = this.mod.functions
+      .filter(f => wanted.has(f.name))
+      .map(f => this.callableDecls.get(f.name)!);
+    return [...selectedExterns, ...selectedFns];
+  }
+
+  /**
+   * First pass discovers which definitions lower to scalars and which referenced
+   * local/extern functions remain abstract or unlowered, then propagates typed
+   * interpretation parameters (`model_<fn>`) transitively across callers.
+   */
+  private planParameters(): void {
+    const scan = new QuintEmitter(this.mod, this.options, true);
+    scan.emitFunctions();
+    this.availableRequires = new Set(scan.emittedRequires);
+
+    const emittedEnsuresSet = new Set(scan.emittedEnsures);
+    const inputs = new Set<string>();
+    for (const ref of scan.emittedRefs) {
+      if (ref.targetKind !== "fn") continue;
+      const callee = ref.callee;
+      if (scan.emittedPureFns.has(callee)) continue;
+      const decl = this.callableDecls.get(callee);
+      if (!decl || decl.returnTy.kind === "void") continue;
+      if (!decl.isExtern && (decl.fn?.isPure === false || !emittedEnsuresSet.has(callee))) continue;
+      inputs.add(callee);
+    }
+
+    const used = new Set<string>(QUINT_RESERVED);
+    for (const b of ["res", "_res", "_r", "_acc", "_el", "_i", "_h", "_idx", "_s"]) used.add(b);
+    for (const tok of JSON.stringify(this.mod).match(/[A-Za-z_][A-Za-z_0-9]*/g) ?? []) used.add(tok);
+    for (const decl of this.callableDecls.values()) {
+      for (const p of decl.params) used.add(safeParamName(p.name));
+    }
+
+    for (const id of [...inputs].sort()) {
+      const decl = this.callableDecls.get(id)!;
+      let paramTys: string[];
+      let retTy: string;
+      try {
+        paramTys = decl.params.map(p => this.emitTy(p.ty));
+        retTy = this.emitTy(decl.returnTy);
+      } catch {
+        inputs.delete(id);
+        continue;
+      }
+      let name = `model_${id}`;
+      while (used.has(name)) name += "_";
+      used.add(name);
+      this.params.set(id, {
+        name,
+        ty: paramTys.length > 0 ? `(${paramTys.join(", ")}) => ${retTy}` : retTy,
+        value: paramTys.length === 0,
+      });
+    }
+
+    const free = new Map<string, Set<string>>();
+    let changed = true;
+    while (changed) {
+      changed = false;
+      for (const ref of scan.emittedRefs) {
+        const target = free.get(ref.callerKey) ?? new Set<string>();
+        free.set(ref.callerKey, target);
+        const deps: Iterable<string> =
+          ref.targetKind === "requires"
+            ? (free.get(`${ref.callee}_requires`) ?? [])
+            : inputs.has(ref.callee)
+              ? [ref.callee]
+              : (free.get(ref.callee) ?? []);
+        for (const id of deps) {
+          if (!target.has(id)) {
+            target.add(id);
+            changed = true;
+          }
+        }
+      }
+    }
+
+    for (const [key, ids] of free) {
+      if (ids.size > 0) this.needs.set(key, [...ids].sort());
+    }
+    for (const id of scan.emittedOracles) {
+      const deps = this.needs.get(`${id}_ensures`);
+      if (deps) this.needs.set(`${id}_valid`, deps);
+    }
+  }
+
+  private withInputs(key: string, rest: string, typed = true): string {
+    const extra = (this.needs.get(key) ?? []).map(id => {
+      const { name, ty } = this.params.get(id)!;
+      return typed ? `${name}: ${ty}` : name;
+    });
+    return [...extra, rest].filter(Boolean).join(", ");
   }
 
   private emitFunctions(): string[] {
     const out: string[] = [];
-    const targetFunctions = this.selectFunctions();
+    const targetDecls = this.selectDeclarations();
 
-    for (const fn of targetFunctions) {
-      const hasContracts = fn.requires.length > 0 || fn.ensures.length > 0;
+    for (const decl of targetDecls) {
+      const hasContracts = decl.requires.length > 0 || decl.ensures.length > 0;
       const paramRenames: Record<string, string> = {};
-      for (const p of fn.params) paramRenames[p.name] = safeParamName(p.name);
+      for (const p of decl.params) paramRenames[p.name] = safeParamName(p.name);
 
       let paramSig: string;
       let retTy: string;
       try {
-        paramSig = this.emitParams(fn.params);
-        retTy = this.emitTy(fn.returnTy);
+        paramSig = this.emitParams(decl.params);
+        retTy = this.emitTy(decl.returnTy);
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
-        if (hasContracts || this.options.include?.includes(fn.name)) {
-          this.diagnostics.push({ severity: "error", fn: fn.name, section: "type", message: msg });
-          out.push(`  // Note: ${fn.name} omitted (${msg})`);
+        if (hasContracts || decl.isExtern || this.options.include?.includes(decl.name)) {
+          this.diagnostics.push({ severity: "error", fn: decl.name, section: "type", message: msg });
+          out.push(`  // Note: ${decl.name} omitted (${msg})`);
           out.push("");
         }
         continue;
       }
-      const paramCall = fn.params.map(p => safeParamName(p.name)).join(", ");
+      const paramCall = decl.params.map(p => safeParamName(p.name)).join(", ");
 
-      if (fn.requires.length > 0) {
+      if (decl.requires.length > 0) {
         try {
           const reqStr = this.withRenames(paramRenames, () =>
-            fn.requires.map(r => `(${this.emitExpr(r)})`).join(" and "),
+            decl.requires.map(r => `(${this.emitExpr(r)})`).join(" and "),
           );
-          out.push(`  pure def ${fn.name}_requires(${paramSig}): bool =`);
+          const reqKey = `${decl.name}_requires`;
+          out.push(this.defHead(reqKey, this.withInputs(reqKey, paramSig), "bool"));
           out.push(`    ${reqStr}`);
           out.push("");
-          this.emittedRequires.push(fn.name);
-          this.recordLocalCalls(fn.name, "requires", fn.requires);
+          this.emittedRequires.push(decl.name);
+          this.recordLocalCalls(decl.name, "requires", decl.requires);
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
-          this.diagnostics.push({ severity: "error", fn: fn.name, section: "requires", message: msg });
-          out.push(`  // Note: ${fn.name}_requires omitted (${msg})`);
+          this.diagnostics.push({ severity: "error", fn: decl.name, section: "requires", message: msg });
+          out.push(`  // Note: ${decl.name}_requires omitted (${msg})`);
           out.push("");
         }
       }
 
-      const defSpec = this.tryExtractDefinitionalSpec(fn);
-      if (defSpec) {
-        try {
-          const bodyStr = this.withRenames(paramRenames, () => this.emitExpr(defSpec));
-          out.push(`  pure def ${fn.name}(${paramSig}): ${retTy} =`);
-          out.push(`    ${bodyStr}`);
-          out.push("");
-          this.emittedPureFns.add(fn.name);
-          this.recordLocalCalls(fn.name, "helper", [defSpec]);
-        } catch {
-          // Diagnosed cleanly when emitting `<fn>_ensures` below
-        }
-      } else {
-        const foldBody =
-          this.tryEmitStructuralFold(fn) ??
-          this.tryEmitFirstMatchFold(fn) ??
-          this.tryEmitRepeatList(fn) ??
-          this.tryEmitStructuralListMap(fn) ??
-          this.tryEmitSliceUpdate(fn);
-        if (foldBody) {
-          out.push(`  pure def ${fn.name}(${paramSig}): ${retTy} =`);
-          out.push(`    ${foldBody}`);
-          out.push("");
-          this.emittedPureFns.add(fn.name);
+      if (!decl.isExtern && decl.fn) {
+        const defSpec = this.tryExtractDefinitionalSpec(decl.fn);
+        if (defSpec) {
+          try {
+            const bodyStr = this.withRenames(paramRenames, () => this.emitExpr(defSpec));
+            out.push(this.defHead(decl.name, this.withInputs(decl.name, paramSig), retTy));
+            out.push(`    ${bodyStr}`);
+            out.push("");
+            this.emittedPureFns.add(decl.name);
+            this.recordLocalCalls(decl.name, "helper", [defSpec]);
+          } catch {
+            // Diagnosed cleanly when emitting `<fn>_ensures` below
+          }
+        } else {
+          const foldCalls = new Set<string>();
+          this.foldCalls = foldCalls;
+          let foldBody: string | null = null;
+          try {
+            foldBody = this.tryEmitFoldBody(decl.fn);
+          } finally {
+            this.foldCalls = null;
+          }
+          if (foldBody) {
+            out.push(this.defHead(decl.name, this.withInputs(decl.name, paramSig), retTy));
+            out.push(`    ${foldBody}`);
+            out.push("");
+            this.emittedPureFns.add(decl.name);
+            for (const callee of foldCalls) {
+              this.emittedRefs.push({
+                fn: decl.name,
+                section: "helper",
+                callerKey: decl.name,
+                callee,
+                targetKind: "fn",
+              });
+            }
+          }
         }
       }
 
-      if (fn.ensures.length > 0) {
-        const resName = fn.params.some(p => p.name === "res") ? "_res" : "res";
+      if (decl.ensures.length > 0) {
+        const resName = this.resultName(decl);
+        const ensKey = `${decl.name}_ensures`;
         try {
+          const resDomain = this.withRenames(paramRenames, () => this.extractResultDomain(decl));
           const ensStr = this.withRenames({ ...paramRenames, "\\result": resName }, () =>
-            fn.ensures.map(e => `(${this.emitExpr(e)})`).join(" and\n    "),
+            decl.ensures
+              .map(e => this.emitEnsuresClause(e, resDomain !== null, decl.name, ensKey))
+              .join(" and\n    "),
           );
           const ensParams = paramSig ? `${paramSig}, ${resName}: ${retTy}` : `${resName}: ${retTy}`;
-          out.push(`  pure def ${fn.name}_ensures(${ensParams}): bool =`);
+          out.push(this.defHead(ensKey, this.withInputs(ensKey, ensParams), "bool"));
           out.push(`    ${ensStr}`);
           out.push("");
-          this.emittedEnsures.push(fn.name);
-          this.recordLocalCalls(fn.name, "ensures", fn.ensures);
+          this.emittedEnsures.push(decl.name);
+          this.recordLocalCalls(decl.name, "ensures", decl.ensures);
 
-          const resDomain = this.withRenames(paramRenames, () => this.extractResultDomain(fn));
           if (resDomain) {
-            const callWithR = paramCall ? `${paramCall}, _r` : "_r";
-            out.push(`  // Nondeterministic oracle: ALL return values permitted by ${fn.name}'s LemmaScript contract`);
-            out.push(`  pure def ${fn.name}_valid(${paramSig}): Set[${retTy}] =`);
-            out.push(`    ${resDomain}.filter(_r => ${fn.name}_ensures(${callWithR}))`);
+            const rBinder = this.validBinderName(decl);
+            const callWithR = paramCall ? `${paramCall}, ${rBinder}` : rBinder;
+            const validKey = `${decl.name}_valid`;
+            out.push(`  // Nondeterministic oracle: ALL return values permitted by ${decl.name}'s LemmaScript contract`);
+            out.push(this.defHead(validKey, this.withInputs(validKey, paramSig), `Set[${retTy}]`));
+            out.push(`    ${resDomain}.filter(${rBinder} => ${ensKey}(${this.withInputs(ensKey, callWithR, false)}))`);
             out.push("");
-            this.emittedOracles.push(fn.name);
-
-            if (!this.emittedPureFns.has(fn.name) && (fn.returnTy.kind === "int" || fn.returnTy.kind === "nat")) {
-              out.push(`  // Contract-backed selector (unique when ${fn.name}'s contract is uniquely determining)`);
-              out.push(`  pure def ${fn.name}(${paramSig}): ${retTy} =`);
-              out.push(`    ${fn.name}_valid(${paramCall}).fold(-1, (_acc, _r) => _r)`);
-              out.push("");
-              this.emittedPureFns.add(fn.name);
-            }
+            this.emittedOracles.push(decl.name);
           }
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
-          this.diagnostics.push({ severity: "error", fn: fn.name, section: "ensures", message: msg });
-          out.push(`  // Note: ${fn.name}_ensures omitted (${msg})`);
+          this.diagnostics.push({ severity: "error", fn: decl.name, section: "ensures", message: msg });
+          out.push(`  // Note: ${decl.name}_ensures omitted (${msg})`);
           out.push("");
         }
       }
     }
 
     const reportedMissing = new Set<string>();
-    for (const ref of this.emittedLocalRefs) {
-      if (!this.emittedPureFns.has(ref.callee)) {
+    for (const ref of this.emittedRefs) {
+      if (ref.targetKind !== "fn") continue;
+      if (!this.emittedPureFns.has(ref.callee) && !this.params.has(ref.callee)) {
         const key = `${ref.fn}:${ref.section}:${ref.callee}`;
         if (reportedMissing.has(key)) continue;
         reportedMissing.add(key);
+        const decl = this.callableDecls.get(ref.callee);
+        const msg =
+          decl && !decl.isExtern && decl.fn?.isPure === false
+            ? `Contract references impure local function '${ref.callee}', which cannot be modeled as a pure Quint interpretation`
+            : `Contract references local function '${ref.callee}', which has no non-recursive Quint lowering`;
         this.diagnostics.push({
           severity: "error",
           fn: ref.fn,
           section: ref.section,
-          message: `Contract references local function '${ref.callee}', which has no non-recursive Quint lowering`,
+          message: msg,
         });
       }
     }
@@ -1471,6 +2072,7 @@ class QuintEmitter {
   emit(sourceName: string): QuintEmitResult {
     const base = path.basename(sourceName, ".ts");
     const modName = this.options.moduleName ?? `${sanitizeIdent(base)}_contracts`;
+    this.planParameters();
     const lines: string[] = [
       `// Generated by lemmascript-quint from ${sourceName}`,
       `// Regenerate with: lemmascript-quint emit ${sourceName}`,
@@ -1491,6 +2093,7 @@ class QuintEmitter {
         requires: [...this.emittedRequires],
         ensures: [...this.emittedEnsures],
         oracles: [...this.emittedOracles],
+        parameters: Object.fromEntries(this.needs),
       },
     };
   }
