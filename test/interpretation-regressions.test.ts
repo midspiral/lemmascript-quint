@@ -25,6 +25,76 @@ function checkOracle(t: TestContext, source: string, checks: string) {
     { cwd, stdio: "inherit" });
 }
 
+test("nat quantifiers and nat results exclude negative integers", t => {
+  checkOracle(t, String.raw`
+export function allowed(xs: number[]): boolean {
+  //@ ensures \result ==> forall(i: nat, -1 <= i && i < xs.length ==> xs[i] > 0)
+  return false;
+}
+export function hasNegative(): boolean {
+  //@ ensures \result === exists(i: nat, i === -1)
+  return false;
+}
+export function wildcardNat(): boolean {
+  //@ ensures \result === exists(_: nat, _ === 1)
+  return true;
+}
+export function natBinderHygiene(_nat: number): boolean {
+  //@ ensures \result === exists(i: nat, i === _nat)
+  return _nat >= 0;
+}
+export function nonnegative(): boolean {
+  //@ ensures \result === forall(i: nat, -1 <= i && i <= 1 ==> i >= 0)
+  return true;
+}
+export function pick(): number {
+  //@ type \result nat
+  //@ ensures -1 <= \result && \result <= 1
+  return 0;
+}
+export function zero(xs: number[]): number {
+  //@ ensures \result > 0 ==> xs[0] > 0
+  //@ ensures \result === 0
+  return 0;
+}
+`, `
+  run existsTest = hasNegative_valid == Set(false)
+  run wildcardTest = wildcardNat_valid == Set(true)
+  run hygieneTest = natBinderHygiene_valid(-1) == Set(false) and natBinderHygiene_valid(3) == Set(true)
+  run forallTest = nonnegative_valid == Set(true)
+  run resultTest = pick_valid == Set(0, 1)
+  run candidateGuardTest = allowed_valid([]) == Set(true, false)
+  run guardedResultTest = zero_valid([]) == Set(0) and not(zero_ensures([], 1))
+`);
+});
+
+test("dropping a field equality preserves the declared nat type", t => {
+  if (spawnSync("quint", ["--version"]).status !== 0) return t.skip("Quint unavailable");
+  const { cwd, src } = fixture(t, String.raw`
+export interface Cell {
+  count: number //@ type nat
+  ready: boolean
+}
+export function cellOf(): Cell {
+  //@ ensures \result.count === 0
+  //@ ensures \result.ready === true
+  return { count: 0, ready: true };
+}
+`);
+  writeFileSync(path.join(cwd, "probe.qnt"), `module probe {
+  import item_contracts.* from "./item.contracts"
+  var x: int
+  action init = x' = 0
+  action step = x' = x
+  val Inv = cellOf_candidates.size() > 0 and cellOf_candidates.forall(c => c.count >= 0)
+}`);
+  const report = mutateContracts({ cwd, sourcePath: src, specPath: "probe.qnt",
+    main: "probe", invariant: "Inv", candidates: ["cellOf"], functions: ["cellOf"],
+    maxSamples: 1, maxSteps: 1 });
+  assert.ok(report.baselineOk, report.baselineError);
+  assert.equal(report.results.find(r => r.clauseIndex === 0)?.status, "survived");
+});
+
 test("an early point equality protects a later partial upper bound", t => {
   checkOracle(t, String.raw`
 export function choose(xs: number[]): number {

@@ -206,6 +206,42 @@ export function hasBoth(s: Set<number>, a: number, b: number): boolean {
   quintTypecheck(qnt, "bounds.contracts.qnt", t);
 });
 
+test("nat domains filter negative values hygienically across quantifiers, results, and candidates", (t) => {
+  const qnt = compileSource(
+    "nat-filter.ts",
+    String.raw`
+export interface Counter {
+  count: number //@ type nat
+  ready: boolean
+}
+export function makeCounter(): Counter {
+  //@ ensures \result.count === 0
+  //@ ensures \result.ready === true
+  return { count: 0, ready: true };
+}
+export function pickNat(): number {
+  //@ type \result nat
+  //@ ensures -1 <= \result && \result <= 1
+  return 0;
+}
+export function natBinderHygiene(_nat: number): boolean {
+  //@ ensures \result === exists(i: nat, i === _nat)
+  return _nat >= 0;
+}
+export function wildcardNat(): boolean {
+  //@ ensures \result === exists(_: nat, _ === 1)
+  return true;
+}
+`,
+    { candidates: ["makeCounter"] },
+  );
+  assert.match(qnt, /pickNat_valid: Set\[int\] =\s+\(-1\)\.to\(1\)\.filter\(_r => \(0 <= _r\) and pickNat_ensures\(_r\)\)/);
+  assert.match(qnt, /natBinderHygiene\(_nat: int\): bool =\s+Set\(_nat\)\.filter\(_nat0 => _nat0 >= 0\)\.exists\(/);
+  assert.match(qnt, /wildcardNat: bool =\s+Set\(1\)\.filter\(_nat => _nat >= 0\)\.exists\(/);
+  assert.match(qnt, /makeCounter_universe[\s\S]*?\.filter\(_nat => _nat >= 0\)\.map\(_v =>/);
+  quintTypecheck(qnt, "nat-filter.contracts.qnt", t);
+});
+
 // ── Real case-study integration checks (source of truth) ─────
 
 test("emits Quintet allocator.ts via lsc info --typed --bodies and passes quint typecheck", (t) => {
