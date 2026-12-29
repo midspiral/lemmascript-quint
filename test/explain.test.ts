@@ -691,3 +691,76 @@ test("createMutationSandbox cleans up partial temp directory when copying fails"
     assert.deepEqual(leftovers, [], `expected failed sandbox to be removed, found: ${leftovers.join(", ")}`);
   });
 });
+
+test("mutate --explain probes parameterized Boolean _valid helpers with model_<fn>", (t) => {
+  if (!hasQuint()) {
+    t.skip("quint CLI unavailable");
+    return;
+  }
+
+  withTempDir("lsq-explain-param-", (root) => {
+    mkdirSync(path.join(root, "src"));
+    mkdirSync(path.join(root, "specs"));
+    const sourcePath = path.join(root, "src/param_bool.ts");
+    const specPath = path.join(root, "specs/param_bool.qnt");
+
+    writeFileSync(
+      sourcePath,
+      [
+        "export function pick(n: number): number {",
+        "  //@ ensures 0 <= \\result && \\result <= 1",
+        "  return n === 0 ? 0 : 1;",
+        "}",
+        "",
+        "export function checkPick(n: number, extra: number): boolean {",
+        "  //@ ensures \\result === (pick(n) === 0 && extra > 0)",
+        "  return pick(n) === 0 && extra > 0;",
+        "}",
+        "",
+      ].join("\n"),
+    );
+
+    writeFileSync(
+      specPath,
+      [
+        "module param_bool {",
+        '  import param_bool_contracts.* from "../src/param_bool.contracts"',
+        "  pure def actualPick(n: int): int = if (n == 0) 0 else 1",
+        "  var count: int",
+        "  action init = { count' = 0 }",
+        "  action step = {",
+        "    nondet ok = checkPick_valid(actualPick, 0, 0).oneOf()",
+        "    count' = if (ok) count + 1 else count",
+        "  }",
+        "  val Inv = count >= 0",
+        "}",
+        "",
+      ].join("\n"),
+    );
+
+    const report = mutateContracts({
+      sourcePath,
+      specPath,
+      main: "param_bool",
+      invariant: "Inv",
+      functions: ["checkPick"],
+      maxSamples: 5,
+      maxSteps: 3,
+      seed: "0x42",
+      explain: true,
+    });
+    assert.equal(report.baselineOk, true, report.baselineError);
+    assert.equal(report.summary.total, 2);
+    // Dropping pick(n) === 0 removes model_pick from checkPick_valid -> expected typecheck-error
+    const dropPick = report.results.find(r => r.subClauseIndex === 0);
+    assert.equal(dropPick?.status, "typecheck-error");
+    // Dropping extra > 0 keeps model_pick, survives Inv, and --explain captures the witness!
+    const dropExtra = report.results.find(r => r.subClauseIndex === 1);
+    assert.equal(dropExtra?.status, "survived");
+    assert.equal(dropExtra?.explanation?.kind, "difference");
+    assert.equal(dropExtra?.explanation?.helper, "checkPick_valid");
+    assert.equal(dropExtra?.explanation?.witness.args, "(0, 0)");
+    assert.equal(dropExtra?.explanation?.witness.originalSet, "Set(false)");
+    assert.equal(dropExtra?.explanation?.witness.mutatedSet, "Set(true)");
+  });
+});

@@ -101,11 +101,25 @@ jobs:
           ref: ${{ env.LEMMASCRIPT_REF }}
           path: LemmaScript
 
-      - uses: actions/checkout@v6
-        with:
-          repository: ${{ matrix.repo }}
-          ref: ${{ matrix.branch }}
-          path: ${{ matrix.name }}
+      # Staging override: on a non-main branch <b>, if the case-study repo has a
+      # branch named <pinned>-<b>, clone that instead of the pinned branch.
+      # Matches case-studies-extra.yml and LemmaScript's CI convention.
+      - name: Clone case study
+        env:
+          DEFAULT_BRANCH: ${{ matrix.branch }}
+          LQ_BRANCH: ${{ github.head_ref || github.ref_name }}
+        run: |
+          repo="https://github.com/${{ matrix.repo }}.git"
+          branch="$DEFAULT_BRANCH"
+          if [ "$LQ_BRANCH" != "main" ]; then
+            staging="$DEFAULT_BRANCH-$LQ_BRANCH"
+            if git ls-remote --exit-code --heads "$repo" "$staging" >/dev/null 2>&1; then
+              echo "Using staging branch $staging (default: $DEFAULT_BRANCH)"
+              echo "- \`${{ matrix.repo }}\`: staging branch \`$staging\` in place of \`$DEFAULT_BRANCH\`" >> "$GITHUB_STEP_SUMMARY"
+              branch="$staging"
+            fi
+          fi
+          git clone --branch "$branch" "$repo" "${{ matrix.name }}"
 
       - uses: actions/setup-node@v6
         with:

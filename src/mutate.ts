@@ -253,7 +253,8 @@ function runQuintOnSandbox(
 
 /** Extract emitted `ensures` clause lines for a function from baseline Quint text. */
 function extractClausePreviews(baselineQuint: string, fnName: string): string[] {
-  const re = new RegExp(`pure def ${fnName}_ensures\\([^)]*\\): bool =\\n([\\s\\S]*?)\\n\\n`);
+  const escaped = fnName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const re = new RegExp(`pure def ${escaped}_ensures\\([^\\n]*\\): bool =\\n([\\s\\S]*?)\\n\\n`);
   const m = baselineQuint.match(re);
   if (!m) return [];
   return m[1]
@@ -394,6 +395,20 @@ function emitStrictWithMetadata(
     throw new QuintEmitError(sourceName, res.diagnostics);
   }
   return res;
+}
+
+function findReboundParameters(
+  baseline: QuintEmitResult["emitted"],
+  mutated: QuintEmitResult["emitted"],
+): { def: string; from: string[]; to: string[] }[] {
+  const rebound: { def: string; from: string[]; to: string[] }[] = [];
+  for (const [def, from] of Object.entries(baseline.parameters)) {
+    const to = Object.hasOwn(mutated.parameters, def) ? mutated.parameters[def] : undefined;
+    if (Array.isArray(to) && from.length === to.length && from.some((p, i) => p !== to[i])) {
+      rebound.push({ def, from, to });
+    }
+  }
+  return rebound;
 }
 
 function computeFrozenTransitiveDeps(
@@ -912,10 +927,9 @@ export function mutateContracts(options: MutateContractsOptions): MutationReport
           ),
         };
 
-        let mutatedQnt: string;
-        let mutatedOracles: Set<string>;
+        let mutatedRes: QuintEmitResult & { meta: QuintEmitMetadata };
         try {
-          const mutatedRes = emitStrictWithMetadata(mutated, path.basename(absSource), mutEmitOpts);
+          mutatedRes = emitStrictWithMetadata(mutated, path.basename(absSource), mutEmitOpts);
           const driftError = findFrozenDependencyDrift(
             frozenTransitiveDeps,
             baseline.meta.helperDefinitions,
@@ -924,8 +938,6 @@ export function mutateContracts(options: MutateContractsOptions): MutationReport
           if (driftError) {
             throw new Error(driftError);
           }
-          mutatedQnt = mutatedRes.code;
-          mutatedOracles = new Set(mutatedRes.emitted.oracles);
         } catch (err) {
           results.push({
             fn: fn.name,
@@ -940,7 +952,26 @@ export function mutateContracts(options: MutateContractsOptions): MutationReport
           continue;
         }
 
-        writeFileSync(sandboxContracts, mutatedQnt);
+        const rebound = findReboundParameters(baseline.emitted, mutatedRes.emitted);
+        if (rebound.length > 0) {
+          const summary = rebound
+            .map(r => `${r.def} ([${r.from.join(", ")}] -> [${r.to.join(", ")}])`)
+            .join("; ");
+          results.push({
+            fn: fn.name,
+            clauseIndex: cand.clauseIndex,
+            subClauseIndex: cand.subClauseIndex,
+            clauseLabel: cand.clauseLabel,
+            clausePreview: cand.clausePreview,
+            status: "typecheck-error",
+            durationMs: Date.now() - t0,
+            detail: `Error: mutated contract rebound interpretation parameters for ${summary}`,
+          });
+          continue;
+        }
+
+        const mutatedOracles = new Set(mutatedRes.emitted.oracles);
+        writeFileSync(sandboxContracts, mutatedRes.code);
         const traceSuffix = cand.subClauseIndex !== undefined ? `${cand.clauseIndex}_${cand.subClauseIndex}` : `${cand.clauseIndex}`;
         const traceOut = path.join(sandbox, `mut_${fn.name}_${traceSuffix}.itf.json`);
         if (existsSync(traceOut)) rmSync(traceOut);

@@ -1,6 +1,6 @@
 {
   "name": "lemmascript-quint",
-  "version": "0.1.2",
+  "version": "0.2.0",
   "description": "Bridge LemmaScript proofs and Quint protocol verification: contract emission, mutation testing, and model-based testing",
   "author": "midspiral <hello@midspiral.com>",
   "license": "MIT",

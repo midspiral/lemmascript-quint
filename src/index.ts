@@ -19,6 +19,7 @@ export {
   type TStmt,
   type Ty,
   type TypeDeclInfo,
+  type TypedExternInfo,
   type TypedFnInfo,
   type TypedInfoOutput,
   type VariantInfo,

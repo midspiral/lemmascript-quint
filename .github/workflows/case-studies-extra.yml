@@ -1,0 +1,397 @@
+# Extra Case Studies (on-demand + nightly on main)
+#
+# Runs additional case studies outside the main PR CI matrix so everyday PRs
+# stay fast while the broader lemmascript-quint suite can still be checked on
+# any branch or before a release.
+#
+# Default run exercises contract emission + drift check (where applicable),
+# Quint protocol simulation, and quint-connect MBT. Heavy contract/protocol
+# mutation suites and exhaustive TLC runs can be opted in via dispatch inputs.
+#
+# How to trigger via `gh` CLI:
+#   # All extra case studies against main (emit/drift + Quint sim + MBT):
+#   gh workflow run case-studies-extra.yml
+#
+#   # All extra case studies against a PR/feature branch:
+#   gh workflow run case-studies-extra.yml -f ref=<branch>
+#   # (or `--ref <branch>` to run that branch's copy of this workflow)
+#
+#   # Test a paired LemmaScript branch as well:
+#   gh workflow run case-studies-extra.yml -f ref=<branch> -f ls_ref=<ls-branch>
+#
+#   # One repo against main (full `owner/repo` or short repo name):
+#   gh workflow run case-studies-extra.yml -f repo=CHARM-BDF/charmdec
+#   gh workflow run case-studies-extra.yml -f repo=charmdec
+#
+#   # Include heavy mutation and/or exhaustive TLC suites:
+#   gh workflow run case-studies-extra.yml -f repo=cordis-lemmascript -f run_mutate=true -f run_tlc=true
+#
+# Or from the GitHub UI: Actions -> Extra Case Studies -> Run workflow.
+# When `ref` is not `main`, each job uses `<pinned>-<ref>` if that staging
+# branch exists in the case-study repo (matching LemmaScript's convention).
+
+name: Extra Case Studies
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'lemmascript-quint branch or ref to test (default: workflow ref)'
+        required: false
+        default: ''
+      ls_ref:
+        description: 'LemmaScript branch or ref to test (default: main)'
+        required: false
+        default: 'main'
+      repo:
+        description: 'Single case-study repo to run (e.g. CHARM-BDF/charmdec or charmdec; empty = all)'
+        required: false
+        default: ''
+      run_mutate:
+        description: 'Also run contract/protocol mutation suites where supported'
+        type: boolean
+        required: false
+        default: false
+      run_tlc:
+        description: 'Also run exhaustive TLC model checking where supported'
+        type: boolean
+        required: false
+        default: false
+  schedule:
+    - cron: '0 8 * * *'
+
+permissions:
+  contents: read
+
+env:
+  QUINT_VERSION: 0.32.0
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.select.outputs.matrix }}
+      lq_ref: ${{ steps.select.outputs.lq_ref }}
+      ls_ref: ${{ steps.select.outputs.ls_ref }}
+      run_mutate: ${{ steps.select.outputs.run_mutate }}
+      run_tlc: ${{ steps.select.outputs.run_tlc }}
+    steps:
+      - name: Select case studies
+        id: select
+        env:
+          FILTER: ${{ inputs.repo || '' }}
+          TARGET_LQ_REF: ${{ inputs.ref || github.ref_name }}
+          TARGET_LS_REF: ${{ inputs.ls_ref || 'main' }}
+          RUN_MUTATE: ${{ inputs.run_mutate == true }}
+          RUN_TLC: ${{ inputs.run_tlc == true }}
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const all = [
+              // Contract-emitting + Quint protocol + MBT case studies
+              {
+                name: "raft-lemmascript",
+                repo: "midspiral/raft-lemmascript",
+                branch: "main",
+                needsLs: true,
+                installCmd: "npm ci",
+                linkLq: false,
+                quintCmd: "npm run quint:check",
+                contracts: "src/raft.contracts.qnt",
+                mbtCmd: "npm run test:mbt",
+                mutateCmd: "npm run test:mutate",
+                mutateNeedsJava: false,
+                tlcCmd: "",
+              },
+              {
+                name: "cordis-lemmascript",
+                repo: "midspiral/cordis-lemmascript",
+                branch: "main",
+                needsLs: true,
+                installCmd: "",
+                linkLq: false,
+                quintCmd: "npm run verify:quint",
+                contracts: "src/kernel.contracts.qnt",
+                mbtCmd: "npm run test:mbt",
+                mutateCmd: "npm run verify:mutate",
+                mutateNeedsJava: false,
+                tlcCmd: "npm run verify:tlc",
+              },
+              {
+                name: "theseus-lemmascript",
+                repo: "midspiral/theseus-lemmascript",
+                branch: "main",
+                needsLs: true,
+                installCmd: "",
+                linkLq: false,
+                quintCmd: "npm run verify:quint",
+                contracts: "src/kernel.contracts.qnt",
+                mbtCmd: "npm run test:mbt",
+                mutateCmd: "npm run verify:mutate",
+                mutateNeedsJava: false,
+                tlcCmd: "npm run verify:tlc",
+              },
+              {
+                name: "chord-lemmascript",
+                repo: "midspiral/chord-lemmascript",
+                branch: "main",
+                needsLs: true,
+                installCmd: "",
+                linkLq: false,
+                quintCmd: "npm run verify:quint",
+                contracts: "src/kernel.contracts.qnt",
+                mbtCmd: "npm run test:mbt",
+                mutateCmd: "npm run verify:mutate",
+                mutateNeedsJava: false,
+                tlcCmd: "npm run verify:tlc",
+              },
+              {
+                name: "chord-harness-lemmascript",
+                repo: "midspiral/chord-harness-lemmascript",
+                branch: "main",
+                needsLs: true,
+                installCmd: "npm install",
+                linkLq: false,
+                quintCmd: "npm run verify:quint",
+                contracts: "src/harness_kernel.contracts.qnt",
+                mbtCmd: "npm run test:mbt",
+                mutateCmd: "",
+                mutateNeedsJava: false,
+                tlcCmd: "npm run verify:tlc",
+              },
+              {
+                name: "charmdec",
+                repo: "CHARM-BDF/charmdec",
+                branch: "main",
+                needsLs: true,
+                installCmd: "npm ci",
+                linkLq: true,
+                quintCmd: "npm run verify:quint:emit && npm run verify:quint:sim",
+                contracts: "specs/ledger.contracts.qnt",
+                mbtCmd: "npm run test:mbt",
+                mutateCmd: "npm run verify:quint:mutate",
+                mutateNeedsJava: false,
+                tlcCmd: "npm run verify:quint:tlc",
+              },
+              {
+                name: "waymark",
+                repo: "metareflection/waymark",
+                branch: "main",
+                needsLs: true,
+                installCmd: "npm ci",
+                linkLq: true,
+                quintCmd: "npm run verify:quint:emit && npm run verify:quint:sim",
+                contracts: "specs/landscape.contracts.qnt",
+                mbtCmd: "npm run test:mbt",
+                mutateCmd: "npm run verify:quint:mutate",
+                mutateNeedsJava: false,
+                tlcCmd: "npm run verify:quint:tlc",
+              },
+              // quint-connect (MBT) and verify (TLC) case studies
+              {
+                name: "fugue-lemmascript",
+                repo: "midspiral/fugue-lemmascript",
+                branch: "main",
+                needsLs: false,
+                installCmd: "npm ci",
+                linkLq: false,
+                quintCmd: "npm run quint:check",
+                contracts: "",
+                mbtCmd: "npm run test:mbt && npm run test:sync-mbt",
+                mutateCmd: "npm run test:mutate",
+                mutateNeedsJava: true,
+                tlcCmd: "npm run quint:verify",
+              },
+              {
+                name: "continuo-lemmascript",
+                repo: "midspiral/continuo-lemmascript",
+                branch: "main",
+                needsLs: false,
+                installCmd: "npm ci",
+                linkLq: false,
+                quintCmd: "npm run quint:check",
+                contracts: "",
+                mbtCmd: "npm run test:mbt",
+                mutateCmd: "npm run test:mutate",
+                mutateNeedsJava: true,
+                tlcCmd: "npm run quint:verify",
+              },
+              {
+                name: "chorus-lemmascript",
+                repo: "midspiral/chorus-lemmascript",
+                branch: "main",
+                needsLs: false,
+                installCmd: "npm ci",
+                linkLq: false,
+                quintCmd: "npm run quint:check",
+                contracts: "",
+                mbtCmd: "npm run test:mbt",
+                mutateCmd: "",
+                mutateNeedsJava: false,
+                tlcCmd: "",
+              },
+            ];
+            const f = (process.env.FILTER || "").trim();
+            const selected = !f
+              ? all
+              : all.filter(x => x.repo === f || x.repo.endsWith("/" + f));
+            if (selected.length === 0) {
+              console.error(`Unknown repo "${f}". Available:\n` + all.map(x => "  " + x.repo).join("\n"));
+              process.exit(1);
+            }
+            const lqRef = (process.env.TARGET_LQ_REF || "main").trim() || "main";
+            const lsRef = (process.env.TARGET_LS_REF || "main").trim() || "main";
+            const runMutate = process.env.RUN_MUTATE === "true";
+            const runTlc = process.env.RUN_TLC === "true";
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, `matrix=${JSON.stringify({ include: selected })}\n`);
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, `lq_ref=${lqRef}\n`);
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, `ls_ref=${lsRef}\n`);
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, `run_mutate=${runMutate}\n`);
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, `run_tlc=${runTlc}\n`);
+          '
+
+  case-studies:
+    name: case-studies (${{ matrix.name }})
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.prepare.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.prepare.outputs.lq_ref }}
+          path: lemmascript-quint
+
+      - uses: actions/checkout@v6
+        if: matrix.needsLs
+        with:
+          repository: midspiral/LemmaScript
+          ref: ${{ needs.prepare.outputs.ls_ref }}
+          path: LemmaScript
+
+      # Staging override: on a non-main branch <b>, if the case-study repo has a
+      # branch named <pinned>-<b>, clone that instead of the pinned branch.
+      - name: Clone case study
+        env:
+          DEFAULT_BRANCH: ${{ matrix.branch }}
+          LQ_BRANCH: ${{ needs.prepare.outputs.lq_ref }}
+        run: |
+          repo="https://github.com/${{ matrix.repo }}.git"
+          branch="$DEFAULT_BRANCH"
+          if [ "$LQ_BRANCH" != "main" ]; then
+            staging="$DEFAULT_BRANCH-$LQ_BRANCH"
+            if git ls-remote --exit-code --heads "$repo" "$staging" >/dev/null 2>&1; then
+              echo "Using staging branch $staging (default: $DEFAULT_BRANCH)"
+              echo "- \`${{ matrix.repo }}\`: staging branch \`$staging\` in place of \`$DEFAULT_BRANCH\`" >> "$GITHUB_STEP_SUMMARY"
+              branch="$staging"
+            fi
+          fi
+          git clone --branch "$branch" "$repo" "${{ matrix.name }}"
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: lemmascript-quint/package-lock.json
+
+      - name: Setup Java (for TLC)
+        if: (needs.prepare.outputs.run_tlc == 'true' && matrix.tlcCmd != '') || (needs.prepare.outputs.run_mutate == 'true' && matrix.mutateNeedsJava)
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Cache Quint verifier binaries (Apalache / TLC)
+        if: (needs.prepare.outputs.run_tlc == 'true' && matrix.tlcCmd != '') || (needs.prepare.outputs.run_mutate == 'true' && matrix.mutateNeedsJava)
+        uses: actions/cache@v4
+        with:
+          path: ~/.quint
+          key: quint-${{ env.QUINT_VERSION }}-${{ runner.os }}-v1
+
+      - name: Build LemmaScript
+        if: matrix.needsLs
+        working-directory: LemmaScript
+        run: npm ci && npm run build
+
+      - name: Build lemmascript-quint
+        working-directory: lemmascript-quint
+        run: npm ci && npm run build && chmod +x dist/cli.js
+
+      - name: Install case study dependencies
+        if: matrix.installCmd != ''
+        working-directory: ${{ matrix.name }}
+        run: ${{ matrix.installCmd }}
+
+      # For repos that depend on `lemmascript-quint` via npm, point their local
+      # package and bin shim at the checked-out lemmascript-quint build under test.
+      - name: Link checked-out lemmascript-quint into node_modules
+        if: matrix.linkLq
+        working-directory: ${{ matrix.name }}
+        run: |
+          rm -rf node_modules/lemmascript-quint
+          ln -s "$GITHUB_WORKSPACE/lemmascript-quint" node_modules/lemmascript-quint
+          mkdir -p node_modules/.bin
+          ln -sf ../lemmascript-quint/dist/cli.js node_modules/.bin/lemmascript-quint
+          node -e '
+            const fs = require("node:fs");
+            const path = require("node:path");
+            const expected = fs.realpathSync(path.join(process.env.GITHUB_WORKSPACE, "lemmascript-quint"));
+            const actual = fs.realpathSync(path.resolve("node_modules/lemmascript-quint"));
+            if (actual !== expected) {
+              console.error(`Expected ${expected}, got ${actual}`);
+              process.exit(1);
+            }
+            console.log(`Linked node_modules/lemmascript-quint -> ${actual}`);
+          '
+
+      - name: Install Quint CLI
+        run: npm install --global @informalsystems/quint@${{ env.QUINT_VERSION }}
+
+      - name: Emit contracts and run Quint protocol checks
+        working-directory: ${{ matrix.name }}
+        env:
+          LEMMASCRIPT: ${{ matrix.needsLs && format('{0}/LemmaScript', github.workspace) || '' }}
+          LEMMASCRIPT_ROOT: ${{ matrix.needsLs && format('{0}/LemmaScript', github.workspace) || '' }}
+          LEMMASCRIPT_QUINT_ROOT: ${{ github.workspace }}/lemmascript-quint
+        run: ${{ matrix.quintCmd }}
+
+      - name: Check generated Quint contracts are up to date
+        if: matrix.contracts != ''
+        working-directory: ${{ matrix.name }}
+        run: |
+          git diff --exit-code -- ${{ matrix.contracts }}
+          untracked=$(git ls-files --others --exclude-standard -- '*.contracts.qnt')
+          if [ -n "$untracked" ]; then
+            echo "ERROR: Untracked generated Quint contract files:"
+            echo "$untracked"
+            exit 1
+          fi
+
+      - name: Run quint-connect MBT
+        working-directory: ${{ matrix.name }}
+        env:
+          LEMMASCRIPT: ${{ matrix.needsLs && format('{0}/LemmaScript', github.workspace) || '' }}
+          LEMMASCRIPT_ROOT: ${{ matrix.needsLs && format('{0}/LemmaScript', github.workspace) || '' }}
+          LEMMASCRIPT_QUINT_ROOT: ${{ github.workspace }}/lemmascript-quint
+          WRANGLER_SEND_METRICS: 'false'
+        run: ${{ matrix.mbtCmd }}
+
+      - name: Run contract/protocol mutation suite
+        if: needs.prepare.outputs.run_mutate == 'true' && matrix.mutateCmd != ''
+        working-directory: ${{ matrix.name }}
+        env:
+          LEMMASCRIPT: ${{ matrix.needsLs && format('{0}/LemmaScript', github.workspace) || '' }}
+          LEMMASCRIPT_ROOT: ${{ matrix.needsLs && format('{0}/LemmaScript', github.workspace) || '' }}
+          LEMMASCRIPT_QUINT_ROOT: ${{ github.workspace }}/lemmascript-quint
+        run: ${{ matrix.mutateCmd }}
+
+      - name: Run exhaustive TLC verification
+        if: needs.prepare.outputs.run_tlc == 'true' && matrix.tlcCmd != ''
+        working-directory: ${{ matrix.name }}
+        env:
+          LEMMASCRIPT: ${{ matrix.needsLs && format('{0}/LemmaScript', github.workspace) || '' }}
+          LEMMASCRIPT_ROOT: ${{ matrix.needsLs && format('{0}/LemmaScript', github.workspace) || '' }}
+          LEMMASCRIPT_QUINT_ROOT: ${{ github.workspace }}/lemmascript-quint
+        run: ${{ matrix.tlcCmd }}

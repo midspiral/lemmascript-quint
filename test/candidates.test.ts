@@ -936,11 +936,10 @@ test("mutateContracts reports emit-error when a candidate universe dependency di
         "  return n;",
         "}",
         "",
-        "export function boundedPick(n: number): number {",
-        "  //@ requires 0 <= n && n <= 5",
-        "  //@ ensures 0 <= \\result && \\result <= 5",
-        "  //@ ensures \\result >= n",
-        "  //@ ensures \\result <= n",
+        "export function guardedBias(n: number): number {",
+        "  //@ requires n >= 0",
+        "  //@ ensures \\result === n",
+        "  //@ ensures \\result >= 0",
         "  return n;",
         "}",
         "",
@@ -951,8 +950,8 @@ test("mutateContracts reports emit-error when a candidate universe dependency di
         "",
         "export function mergePair(a: Pair, b: Pair): Pair {",
         "  //@ ensures \\result.x === (preferA(a.x, b.x) ? a.x : b.x)",
-        "  //@ ensures \\result.y === soloBias(boundedPick(a.y))",
-        "  return { x: preferA(a.x, b.x) ? a.x : b.x, y: soloBias(boundedPick(a.y)) };",
+        "  //@ ensures \\result.y === soloBias(guardedBias(a.y))",
+        "  return { x: preferA(a.x, b.x) ? a.x : b.x, y: soloBias(guardedBias(a.y)) };",
         "}",
         "",
       ].join("\n"),
@@ -1028,22 +1027,23 @@ test("mutateContracts reports emit-error when a candidate universe dependency di
     assert.equal(transReport.summary.emitError, 2);
     assert.ok(transReport.results.every(r => r.status === "emit-error" && r.detail?.includes("innerGate")));
 
-    // 2b. Contract-backed int selector dependency mutated (`boundedPick`) -> emit-error
-    const selectorReport = mutateContracts({
+    // 2b. Definitional helper downgraded to unlowered parameterized function (`guardedBias[0]`) -> emit-error
+    const downgradedReport = mutateContracts({
       sourcePath,
       specPath,
       main: "pair",
       invariant: "Inv",
       candidates: ["mergePair"],
-      functions: ["boundedPick"],
+      functions: ["guardedBias"],
       maxSamples: 20,
       maxSteps: 5,
       seed: "0x42",
     });
-    assert.equal(selectorReport.baselineOk, true, selectorReport.baselineError);
-    assert.ok(selectorReport.summary.total >= 2);
-    assert.equal(selectorReport.summary.emitError, selectorReport.summary.total);
-    assert.ok(selectorReport.results.every(r => r.status === "emit-error" && r.detail?.includes("boundedPick")));
+    assert.equal(downgradedReport.baselineOk, true, downgradedReport.baselineError);
+    assert.equal(downgradedReport.summary.total, 2);
+    const dropDef = downgradedReport.results.find(r => r.clauseIndex === 0);
+    assert.equal(dropDef?.status, "emit-error");
+    assert.ok(dropDef?.detail?.includes("mergePair_universe") || dropDef?.detail?.includes("guardedBias"));
 
     // 3. Unrelated helper mutation still works normally (not blocked by mergePair_universe)
     const unrelatedReport = mutateContracts({
@@ -1272,5 +1272,102 @@ test("mutateContracts with --candidates=mergeCell runs cleanly on self-contained
     assert.equal(report.summary.runtimeError, 0);
     const delClause = report.results.find(r => r.clausePreview.includes("res.deleted"));
     assert.equal(delClause?.status, "killed");
+  });
+});
+
+// ── Interaction with 0.2.0 parameterized pure calls (model_<fn>) ─
+
+test("candidates threads model_<fn> parameters for unlowered pure callees and preserves them when frozen", (t) => {
+  const src = `
+export interface Pair { x: number; y: number; }
+
+export function boundedPick(n: number): number {
+  //@ ensures \\result >= 0
+  return n >= 0 ? n : 0;
+}
+
+export function mergeWithPick(a: Pair, b: Pair): Pair {
+  //@ ensures \\result.x === a.x
+  //@ ensures \\result.y === boundedPick(a.y)
+  return { x: a.x, y: boundedPick(a.y) };
+}
+`;
+  withTempDir("lsq-cand-model-", (root) => {
+    mkdirSync(path.join(root, "src"));
+    mkdirSync(path.join(root, "specs"));
+    const sourcePath = path.join(root, "src/pickpair.ts");
+    const specPath = path.join(root, "specs/pickpair.qnt");
+    writeFileSync(sourcePath, src);
+
+    const typed = loadTypedInfo(sourcePath, { bodies: true });
+    const res = emitQuint(typed, "pickpair.ts", { candidates: ["mergeWithPick"] });
+    assert.deepEqual(res.diagnostics, []);
+    assert.deepEqual(res.emitted.candidates, ["mergeWithPick"]);
+    assert.deepEqual(res.emitted.parameters.mergeWithPick_ensures, ["boundedPick"]);
+    assert.deepEqual(res.emitted.parameters.mergeWithPick_universe, ["boundedPick"]);
+    assert.deepEqual(res.emitted.parameters.mergeWithPick_candidates, ["boundedPick"]);
+    assert.match(res.code, /pure def mergeWithPick_universe\(model_boundedPick: \(int\) => int, a: Pair, b: Pair\): Set\[Pair\] = \{/);
+    assert.match(res.code, /pure def mergeWithPick_candidates\(model_boundedPick: \(int\) => int, a: Pair, b: Pair\): Set\[Pair\] =/);
+    quintTypecheck(res.code, "pickpair.contracts.qnt", t);
+
+    if (!hasQuint()) {
+      t.skip("quint CLI unavailable");
+      return;
+    }
+
+    writeFileSync(
+      specPath,
+      [
+        "module pickpair {",
+        '  import pickpair_contracts.* from "../src/pickpair.contracts"',
+        "  pure def idPick(n: int): int = n",
+        "  var cur: Pair",
+        "  action init = { cur' = { x: 1, y: 2 } }",
+        "  action step = {",
+        "    nondet picked = mergeWithPick_candidates(idPick, { x: 1, y: 2 }, { x: 3, y: 4 }).oneOf()",
+        "    cur' = picked",
+        "  }",
+        "  val Inv = cur.x == 1 and cur.y == 2",
+        "}",
+        "",
+      ].join("\n"),
+    );
+
+    // Mutating mergeWithPick drops its second clause (the only mention of boundedPick in _ensures),
+    // yet frozen mergeWithPick_universe retains model_boundedPick so mergeWithPick_candidates keeps
+    // its signature, typechecks cleanly, and kills both clauses!
+    const report = mutateContracts({
+      sourcePath,
+      specPath,
+      main: "pickpair",
+      invariant: "Inv",
+      candidates: ["mergeWithPick"],
+      functions: ["mergeWithPick"],
+      maxSamples: 30,
+      maxSteps: 5,
+      seed: "0x42",
+    });
+    assert.equal(report.baselineOk, true, report.baselineError);
+    assert.equal(report.summary.total, 2);
+    assert.equal(report.summary.emitError, 0);
+    assert.equal(report.summary.typecheckError, 0);
+    assert.equal(report.summary.killed, 2);
+
+    // Dropping boundedPick's sole ensures clause leaves it uncontracted -> emit-error
+    const dropPickReport = mutateContracts({
+      sourcePath,
+      specPath,
+      main: "pickpair",
+      invariant: "Inv",
+      candidates: ["mergeWithPick"],
+      functions: ["boundedPick"],
+      maxSamples: 10,
+      maxSteps: 3,
+      seed: "0x42",
+    });
+    assert.equal(dropPickReport.baselineOk, true, dropPickReport.baselineError);
+    assert.equal(dropPickReport.summary.total, 1);
+    assert.equal(dropPickReport.summary.emitError, 1);
+    assert.ok(dropPickReport.results[0].detail?.includes("boundedPick"));
   });
 });
