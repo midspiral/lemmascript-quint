@@ -1,6 +1,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { canonicalStringify, decodeITF, decodeNondetPicks } from "../src/connect.js";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { canonicalStringify, decodeITF, decodeNondetPicks, runQuintMBT } from "../src/connect.js";
 
 test("decodeITF preserves exact bigints beyond Number.MAX_SAFE_INTEGER, Sets, Maps, and tuples", () => {
   const huge = "340282366920938463463374607431768211455"; // 2^128 - 1
@@ -51,4 +55,48 @@ test("canonicalStringify normalizes object keys and Set/Map order while preservi
   // BigInt, number, and string remain distinct
   assert.notEqual(canonicalStringify(1n), canonicalStringify(1));
   assert.notEqual(canonicalStringify(1n), canonicalStringify("1"));
+});
+
+test("MBT rejects a run with no initialized states", async t => {
+  if (spawnSync("quint", ["--version"]).status !== 0) return t.skip("Quint unavailable");
+  const cwd = mkdtempSync(path.join(tmpdir(), "lsq-empty-"));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  writeFileSync(path.join(cwd, "empty.qnt"), `module empty {
+    var x: int
+    action init = all { false, x' = 0 }
+    action keep = x' = x
+    action step = any { keep }
+  }`);
+  await assert.rejects(runQuintMBT({
+    cwd, spec: "empty.qnt", nTraces: 3, maxSteps: 2,
+    createDriver: () => ({ step() {}, getState: () => 0n }),
+    extractSpecState: state => state.x as bigint,
+  }), /no (?:initial|states|traces)|empty (?:run|trace|state)|zero (?:steps|states|traces)/i);
+});
+
+test("MBT replays initialized traces cleanly", async t => {
+  if (spawnSync("quint", ["--version"]).status !== 0) return t.skip("Quint unavailable");
+  const cwd = mkdtempSync(path.join(tmpdir(), "lsq-ok-"));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  writeFileSync(path.join(cwd, "ok.qnt"), `module ok {
+    var x: int
+    action init = x' = 0
+    action inc = x' = x + 1
+    action step = any { inc }
+  }`);
+  const report = await runQuintMBT({
+    cwd, spec: "ok.qnt", nTraces: 2, maxSteps: 2,
+    createDriver: () => {
+      let x = 0n;
+      return {
+        step(action) { if (action === "inc") x += 1n; },
+        getState: () => x,
+      };
+    },
+    extractSpecState: state => state.x as bigint,
+  });
+  assert.equal(report.tracesReplayed, 2);
+  assert.equal(report.totalSteps, 6);
+  assert.equal(report.actionCounts.init, 2);
+  assert.equal(report.actionCounts.inc, 4);
 });

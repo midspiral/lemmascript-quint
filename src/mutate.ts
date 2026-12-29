@@ -182,6 +182,27 @@ function spawnOutput(res: ReturnType<typeof spawnSync>): string {
   return res.error ? res.error.message : `quint exited with status ${res.status ?? "null"}`;
 }
 
+function stripAnsi(s: string): string {
+  return s.replace(/\x1b\[[0-9;]*m/g, "");
+}
+
+/**
+ * Distinguish a genuine Quint invariant violation from runtime or backend errors.
+ * Matches Quint's anchored status/error markers rather than loose substrings like
+ * "violation" that can appear in file paths or source snippets.
+ */
+export function isQuintViolationOutput(stdout: string, stderr: string): boolean {
+  const cleanOut = stripAnsi(stdout);
+  const cleanErr = stripAnsi(stderr);
+  if (/^\[error\]\s+Runtime error\b/m.test(cleanOut) || /^error:\s+Runtime error\b/m.test(cleanErr)) {
+    return false;
+  }
+  return (
+    /^\[violation\]\s+Found an issue\b/m.test(cleanOut) ||
+    /^error:\s+(?:Invariant violated|found a counterexample)\b/im.test(cleanErr)
+  );
+}
+
 function runQuintOnSandbox(
   sandboxSpec: string,
   sandboxContracts: string,
@@ -232,11 +253,13 @@ function runQuintOnSandbox(
   if (opts.main) args.push("--main", opts.main);
 
   const run = spawnSync("quint", args, { encoding: "utf8" });
+  const stdout = run.stdout ? String(run.stdout) : "";
+  const stderr = run.stderr ? String(run.stderr) : "";
   const output = spawnOutput(run);
   if (run.status === 0) {
     return { kind: "ok", output };
   }
-  if (/(invariant.*violat|Invariant violated|Found an issue|violation)/i.test(output)) {
+  if (isQuintViolationOutput(stdout, stderr)) {
     let steps: number | undefined;
     if (existsSync(traceOut)) {
       try {
