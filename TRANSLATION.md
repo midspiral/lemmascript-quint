@@ -142,14 +142,9 @@ For bounded integer functions without an exact definition or a supported structu
 
 If Dafny is missing, times out, rejects an obligation or cannot handle the input, the bounded oracle remains available. No scalar selector is synthesized. The manifest distinguishes `definitions`, `folds`, proved `selectors` and set-only `relational` functions. See `unproven` for the underlying reasons.
 
-For example, suppose `pick(n)` may return either 0 or 1. With the single postcondition `\result === pick(n)`, the caller becomes a relation.
+If `pick(n)` permits both 0 and 1, a postcondition such as `\result === pick(n)` needs a scalar that the contract cannot supply. Strict emission reports the caller, clause and callee. Either give `pick` a defining equality or emit just the oracle with `--include=pick` and choose from `pick_valid(n)` in a handwritten Quint action.
 
-```quint
-pure def mirror_valid(n: int): Set[int] = pick_valid(n)
-pure def mirror_ensures(n: int, res: int): bool = res.in(mirror_valid(n))
-```
-
-Within one defining expression the emitter shares choices for equal arguments, including across nested relational wrappers. Thus `pick(x) - pick(x)` can only be zero. Supported expressions include calls, literals, integer addition, subtraction, multiplication and comparisons. Branches, quantifiers, extra clauses and unsupported scalar contexts fail strict emission when they require an unresolved choice. Calls to local functions with preconditions are guarded by `<callee>_requires` in relational composition, contract predicates, and oracle domains so out-of-precondition candidates are excluded instead of crashing evaluation. Different top-level evaluations do not share a choice history. Large products of independent choices can be expensive.
+A selector with preconditions can be called directly in Quint on valid inputs. Generated calls are more restricted. For example, evaluating `one(\result)` in a filter may try `one(0)` even if the verified function always returns 1. Strict emission rejects calls to local functions with preconditions in candidate-dependent filters or extracted bounds. This applies to exact helpers too. This conservative rule can reject safe calls. Input-only guards can still use a selector. Once a quantifier has a finite integer range, later equalities stay inside it so an empty range skips their evaluation.
 
 **Mutation testing.** Each changed contract gets new obligations. The runner tries the full relation first. If losing a previously proved selector prevents compilation, simulation can search for a counterexample using the minimum and maximum permitted answers in the temporary sandbox. The report identifies the witness used. A witness requires a counterexample trace to count as killed. Without one, the original emission or typecheck error stands. Public emission and symbolic verification do not use these witnesses.
 

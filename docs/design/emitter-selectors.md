@@ -32,14 +32,14 @@ export function mirror(n: number): number {
 }
 ```
 
-Dafny verified both functions. TypeScript returns `mirror(0) === 0`. The generated `pick_valid(0)` correctly contains both 0 and 1. But [the emitter](../../src/emit.ts#L1427-L1443) also defines a scalar helper.
+Dafny verified both functions. TypeScript returns `mirror(0) === 0`. The generated `pick_valid(0)` correctly contains both 0 and 1. On that revision, the emitter also defined a scalar helper.
 
 ```quint
 pure def pick(n: int): int =
   pick_valid(n).fold(-1, (_acc, _r) => _r)
 ```
 
-The caller uses that single value in `mirror_ensures` and `mirror_valid`. On the tested backend it selected 1 for both inputs. The generated relation therefore excludes the real result of `mirror(0)`. The fold also returns its initial value when the set is empty. There is no uniqueness check at the [local reference check](../../src/emit.ts#L1453-L1468).
+The caller uses that single value in `mirror_ensures` and `mirror_valid`. On the tested backend it selected 1 for both inputs. The generated relation therefore excludes the real result of `mirror(0)`. The fold also returns its initial value when the set is empty. The old emitter only checked that the referenced helper existed.
 
 Save this as `probe.qnt` beside the source.
 
@@ -58,7 +58,9 @@ lemmascript-quint check choice.ts
 quint test probe.qnt --backend=typescript --seed=0x42
 ```
 
-On the original revision the first two commands succeed and `mirrorZeroTest` fails. With [relational emission](../../TRANSLATION.md#scalar-selectors-and-relational-calls), all three tests pass. As a control, replace the bound with `//@ ensures \result === (n === 0 ? 0 : 1)` and update `oracleTest` to expect `Set(0)`. All three tests pass. This isolates a translation issue downstream of Dafny.
+On the original revision the first two commands succeed and `mirrorZeroTest` fails. With [strict scalar checking](../../TRANSLATION.md#scalar-selectors-and-relational-calls), the second command rejects the use of `pick` in `mirror`. To inspect the set alone, run `lemmascript-quint check choice.ts --include=pick` and keep only `oracleTest` in the probe.
+
+For the deterministic control, replace the bound with `//@ ensures \result === (n === 0 ? 0 : 1)`, change `oracleTest` to expect `Set(0)`, and run all three commands on the full module. All three tests pass.
 
 ## Acceptance checks
 

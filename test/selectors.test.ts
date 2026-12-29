@@ -50,41 +50,19 @@ function check(code: string, tests: string, error?: RegExp) {
   }
 }
 
-test("relational composition preserves both actual calls, nesting and equal arguments", () => {
-  const typed = fixture(weak + String.raw`
-export function diff(x: number, y: number): number {
-  //@ ensures \result === mirror(x) - pick(y)
-  return mirror(x) - pick(y);
-}
-export function twice(x: number): number {
-  //@ ensures \result === pick(x) + pick(x)
-  return pick(x) + pick(x);
-}
-export function nested(x: number): number {
-  //@ ensures \result === pick(pick(x)) - pick(x)
-  return pick(pick(x)) - pick(x);
-}
-`);
-  const code = emitQuintFile(typed, "sample.ts");
-  assert.doesNotMatch(code, /pure def (pick|mirror|diff|twice|nested)\(/);
-  assert.doesNotMatch(code, /fold\(-1/);
-  check(code, `
-    run actualTest = 0.in(mirror_valid(0)) and 1.in(mirror_valid(1))
-    run relationTest = mirror_ensures(0, 1) and not(mirror_ensures(0, 2))
-    run equalTest = diff_valid(1, 1) == Set(0)
-    run gridTest = (-10).to(10).forall(x => (-10).to(10).forall(y =>
-      diff_valid(x, y) == (if (x == y) Set(0) else Set(-1, 0, 1))))
-    run distinctTest = diff_valid(0, 1) == Set(-1, 0, 1)
-    run repeatedTest = twice_valid(9) == Set(0, 2)
-    run nestedTest = nested_valid(0) == Set(-1, 0)
-  `);
+test("a weak contract keeps its set but cannot supply a scalar to a caller", () => {
+  const typed = fixture(weak);
+  const code = emitQuintFile(typed, "sample.ts", { include: ["pick"] });
+  assert.doesNotMatch(code, /pure def pick\(|fold\(-1/);
+  check(code, "run oracleTest = pick_valid(0) == Set(0, 1)");
+  assert.throws(() => emitQuintFile(typed, "sample.ts"), /mirror \(ensures\).*pick.*pick_valid/);
 });
 
 test("exact definitions remain scalar and unproved calls in lazy contexts fail closed", () => {
   const exact = fixture(weak.replace("0 <= \\result && \\result <= 1", "\\result === (n === 0 ? 0 : 1)"));
   check(emitQuintFile(exact, "sample.ts"), "run exactTest = mirror(0) == 0 and mirror_valid(1) == Set(1)");
   const lazy = fixture(weak.replace("\\result === pick(n)", "\\result === (n > 0 ? pick(n) : 0)"));
-  assert.throws(() => emitQuintFile(lazy, "sample.ts"), /mirror.*Unsupported relational context conditional/);
+  assert.throws(() => emitQuintFile(lazy, "sample.ts"), /mirror \(ensures\).*pick.*pick_valid/);
 });
 
 test("Dafny proves bounded uniqueness, empty sets throw, removal of uniqueness drops the selector", () => {
@@ -114,27 +92,33 @@ export function impossible(n: number): number {
   check(mutant.code, "run weakenedTest = bounded_valid(2) == Set(0, 1, 2)");
 });
 
-test("missing Dafny cannot create scalar evidence, even for forward references", () => {
-  const typed = fixture(weak + String.raw`
-export function guard(n: number): number {
-  //@ requires mirror(n) >= 0
-  //@ ensures \result === n
+test("a proved selector can be called before its declaration, missing Dafny fails closed", () => {
+  const typed = fixture(String.raw`
+export function bounded(n: number): number {
+  //@ ensures n <= \result && \result <= n
   return n;
+}
+export function guard(n: number): number {
+  //@ requires bounded(n) >= 0
+  //@ ensures \result === bounded(n)
+  return bounded(n);
 }
 `);
   typed.functions.reverse();
+  check(emitQuintFile(typed, "sample.ts"), "run forwardTest = guard_requires(3) and guard(3) == 3");
   const saved = process.env.PATH;
   try {
     process.env.PATH = "";
-    assert.throws(() => emitQuintFile(typed, "sample.ts"), /guard \(requires\).*mirror.*mirror_valid/);
-    const res = emitQuint(typed, "sample.ts", { include: ["mirror"] });
+    assert.throws(() => emitQuintFile(typed, "sample.ts"), /guard \(requires\).*bounded.*bounded_valid/);
+    const res = emitQuint(typed, "sample.ts", { include: ["bounded"] });
     assert.deepEqual(res.emitted.selectors, []);
-    assert.match(res.code, /pure def mirror_valid/);
+    assert.deepEqual(res.emitted.relational, ["bounded"]);
+    assert.match(res.code, /pure def bounded_valid/);
   } finally {
-    process.env.PATH = saved;
+    if (saved === undefined) delete process.env.PATH;
+    else process.env.PATH = saved;
   }
 });
-
 
 test("range proofs do not authorize an out-of-contract call", () => {
   const typed = fixture(String.raw`
@@ -170,7 +154,7 @@ export function one(i: number): number {
 }
 `;
 
-test("relational map respects the precondition of a scalar callee", () => {
+test("nested calls cannot turn an unproved choice into a scalar", () => {
   const typed = fixture(partial + String.raw`
 export function pick(n: number): number {
   //@ verify
@@ -185,14 +169,10 @@ export function mirror(n: number): number {
   return one(pick(n));
 }
 `);
-  const code = emitQuintFile(typed, "sample.ts");
-  check(code, `
-    run domainTest = pick_valid(0) == Set(0, 1)
-    run mirrorTest = mirror_valid(0) == Set(1)
-  `);
+  assert.throws(() => emitQuintFile(typed, "sample.ts"), /mirror \(ensures\).*pick.*pick_valid/);
 });
 
-test("oracle filter respects the precondition of a scalar callee", () => {
+test("a candidate filter cannot assume a guarded selector accepts every candidate", () => {
   const typed = fixture(partial + String.raw`
 export function pick(n: number): number {
   //@ verify
@@ -202,7 +182,42 @@ export function pick(n: number): number {
   return 1;
 }
 `);
-  check(emitQuintFile(typed, "sample.ts"), "run pickTest = pick_valid(0) == Set(1)");
+  assert.throws(() => emitQuintFile(typed, "sample.ts"), /pick \(ensures\).*one.*preconditions/);
+  const code = emitQuintFile(typed, "sample.ts", { include: ["one"] });
+  check(code, "run explicitTest = one_requires(1) and one(1) == 1");
+});
+
+test("candidate filters also check exact helpers with preconditions", () => {
+  const typed = fixture(String.raw`//@ backend dafny
+export function readAt(xs: number[], i: number): number {
+  //@ verify
+  //@ pure
+  //@ requires 0 <= i && i < xs.length
+  //@ ensures \result === xs[i]
+  return xs[i];
+}
+export function first(xs: number[]): number {
+  //@ verify
+  //@ pure
+  //@ requires xs.length === 1
+  //@ ensures 0 <= \result && \result <= 1
+  //@ ensures readAt(xs, \result) === xs[0]
+  return 0;
+}
+`);
+  assert.throws(() => emitQuintFile(typed, "sample.ts"), /first \(ensures\).*readAt.*preconditions/);
+});
+
+test("a guarded selector cannot be hoisted into an enumeration bound", () => {
+  const typed = fixture(partial + String.raw`
+export function limit(n: number): number {
+  //@ verify
+  //@ pure
+  //@ ensures \result === 0 || (0 <= \result && \result <= one(n))
+  return 0;
+}
+`);
+  assert.throws(() => emitQuintFile(typed, "sample.ts"), /limit \(ensures\).*one.*preconditions/);
 });
 
 test("a quantifier named res cannot capture the selector result", () => {
@@ -223,125 +238,6 @@ export function rank(xs: number[]): number {
   check(result.code, `
     run domainTest = rank_valid([1]) == Set(1)
     run selectorTest = rank([1]) == 1
-  `);
-});
-
-test("relational composition guards chained, interleaved, leading and relational partial callees", () => {
-  const typed = fixture(partial + String.raw`
-export function two(i: number): number {
-  //@ verify
-  //@ pure
-  //@ requires i === 1
-  //@ ensures i + 1 <= \result && \result <= i + 1
-  return i + 1;
-}
-export function pick(n: number): number {
-  //@ verify
-  //@ pure
-  //@ ensures 0 <= \result && \result <= 1
-  return 1;
-}
-export function relPartial(i: number): number {
-  //@ verify
-  //@ pure
-  //@ requires i === 1
-  //@ ensures i <= \result && \result <= i + 1
-  return i;
-}
-export function chained(n: number): number {
-  //@ verify
-  //@ pure
-  //@ ensures \result === two(one(pick(n)))
-  return two(one(pick(n)));
-}
-export function interleaved(n: number): number {
-  //@ verify
-  //@ pure
-  //@ ensures \result === pick(one(pick(n)))
-  return pick(one(pick(n)));
-}
-export function leading(n: number): number {
-  //@ verify
-  //@ pure
-  //@ requires n === 1
-  //@ ensures \result === one(n) + pick(n)
-  return one(n) + pick(n);
-}
-export function composedPartialRel(n: number): number {
-  //@ verify
-  //@ pure
-  //@ ensures \result === relPartial(pick(n))
-  return relPartial(pick(n));
-}
-`);
-  const code = emitQuintFile(typed, "sample.ts");
-  check(code, `
-    run chainedTest = chained_valid(0) == Set(2)
-    run interleavedDiffTest = interleaved_valid(0) == Set(0, 1)
-    run interleavedSameTest = interleaved_valid(1) == Set(1)
-    run leadingValidTest = leading_valid(1) == Set(1, 2)
-    run leadingInvalidTest = leading_valid(0) == Set()
-    run composedPartialRelTest = composedPartialRel_valid(0) == Set(1, 2)
-  `);
-});
-
-test("oracle filtering preserves short-circuit guards, negation, quantifiers and partial bounds", () => {
-  const typed = fixture(partial + String.raw`
-export function guardedImpl(n: number): number {
-  //@ verify
-  //@ pure
-  //@ ensures 0 <= \result && \result <= 1
-  //@ ensures \result === 1 ==> one(\result) === 1
-  return 0;
-}
-export function guardedOr(n: number): number {
-  //@ verify
-  //@ pure
-  //@ ensures 0 <= \result && \result <= 1
-  //@ ensures \result === 0 || one(\result) === 1
-  return 0;
-}
-export function negated(n: number): number {
-  //@ verify
-  //@ pure
-  //@ ensures 0 <= \result && \result <= 1
-  //@ ensures !(one(\result) === 2)
-  return 1;
-}
-export function quantified(xs: number[]): number {
-  //@ verify
-  //@ pure
-  //@ requires xs.length === 1 && xs[0] === 0
-  //@ ensures 0 <= \result && \result <= 1
-  //@ ensures forall(i, 0 <= i && i < one(\result) ==> xs[i] === 0)
-  return 1;
-}
-export function partialBound(n: number): number {
-  //@ verify
-  //@ pure
-  //@ ensures \result === 0 || (0 <= \result && \result <= one(n))
-  return 0;
-}
-export function pinnedSelector(n: number): number {
-  //@ verify
-  //@ pure
-  //@ ensures 0 <= \result && \result <= 1
-  //@ ensures one(\result) === 1
-  //@ ensures \result >= 1
-  return 1;
-}
-`);
-  const result = emitQuint(typed, "sample.ts");
-  assert.deepEqual(result.diagnostics, []);
-  assert.ok(result.emitted.selectors.includes("pinnedSelector"));
-  check(result.code, `
-    run guardedImplTest = guardedImpl_valid(0) == Set(0, 1)
-    run guardedOrTest = guardedOr_valid(0) == Set(0, 1)
-    run negatedTest = negated_valid(0) == Set(1)
-    run quantifiedTest = quantified_valid([0]) == Set(1)
-    run partialBoundZeroTest = partialBound_valid(0) == Set(0)
-    run partialBoundOneTest = partialBound_valid(1) == Set(0, 1)
-    run pinnedSelectorTest = pinnedSelector(0) == 1
   `);
 });
 
