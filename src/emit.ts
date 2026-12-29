@@ -16,6 +16,36 @@
  */
 
 import path from "node:path";
+import {
+  BinderFactory,
+  QUINT_RESERVED,
+  qBinop,
+  qBlock,
+  qBool,
+  qCallBinder,
+  qCallExpr,
+  qCallGlobal,
+  qField,
+  qGlobal,
+  qIf,
+  qIndex,
+  qInt,
+  qJoin,
+  qLambda,
+  qList,
+  qMethod,
+  qParen,
+  qRecord,
+  qStr,
+  qTuple,
+  qUnop,
+  qVar,
+  renderPureDef,
+  sanitizeBinderHint,
+  type Binder,
+  type QExpr,
+  type QLet,
+} from "./quint-ir.js";
 import type {
   TExpr,
   TParam,
@@ -131,7 +161,7 @@ interface EmittedRef {
 }
 
 interface ExtractedDomain {
-  domain: string;
+  domain: QExpr;
   extra: TExpr[];
   domExprs: TExpr[];
 }
@@ -143,13 +173,6 @@ interface UnionMeta {
   variantByName: Map<string, VariantInfo>;
   fieldOwners: Map<string, { variant: VariantInfo; ctor: string; ty: Ty }[]>;
 }
-
-const QUINT_RESERVED = new Set([
-  "all", "any", "and", "or", "not", "iff", "implies", "if", "else", "match",
-  "val", "var", "def", "pure", "action", "temporal", "run", "type", "const",
-  "module", "import", "export", "from", "as", "nondet", "oneOf", "in",
-  "item", "result", "List", "Set", "Map", "int", "bool", "str",
-]);
 
 const QUINT_BINOPS: Record<string, string> = {
   "===": "==",
@@ -181,11 +204,6 @@ function sanitizeIdent(s: string): string {
   const cleaned = s.replace(/[^A-Za-z0-9_]/g, "_");
   if (!cleaned) return "_x";
   return /^[0-9]/.test(cleaned) ? `_${cleaned}` : cleaned;
-}
-
-function safeParamName(name: string): string {
-  if (name === "item") return "_item";
-  return QUINT_RESERVED.has(name) ? `_${name}` : name;
 }
 
 function defaultExprForTy(
@@ -280,7 +298,9 @@ class QuintEmitter {
   private helperDefinitions = new Map<string, string>();
   private helperCalls = new Map<string, Set<string>>();
   private diagnostics: QuintDiagnostic[] = [];
-  private renameStack: Map<string, string>[] = [];
+  private binders = new BinderFactory();
+  private envStack: Map<string, Binder>[] = [];
+  private activeModelBinders = new Map<string, Binder>();
   private needs = new Map<string, string[]>();
   private params = new Map<string, { name: string; ty: string; value: boolean }>();
   private availableRequires = new Set<string>();
@@ -357,21 +377,70 @@ class QuintEmitter {
     }
   }
 
-  private lookupVar(name: string): string {
-    for (let i = this.renameStack.length - 1; i >= 0; i--) {
-      const hit = this.renameStack[i].get(name);
+  private lookupBinder(name: string): Binder | null {
+    for (let i = this.envStack.length - 1; i >= 0; i--) {
+      const hit = this.envStack[i].get(name);
       if (hit !== undefined) return hit;
     }
-    return safeParamName(name);
+    return null;
   }
 
-  private withRenames<T>(map: Map<string, string> | Record<string, string>, fn: () => T): T {
-    this.renameStack.push(map instanceof Map ? new Map(map) : new Map(Object.entries(map)));
+  private withScope<T>(bindings: Map<string, Binder> | Record<string, Binder>, fn: () => T): T {
+    this.envStack.push(bindings instanceof Map ? new Map(bindings) : new Map(Object.entries(bindings)));
     try {
       return fn();
     } finally {
-      this.renameStack.pop();
+      this.envStack.pop();
     }
+  }
+
+  private withDefScope<T>(
+    defKey: string,
+    params: readonly TParam[],
+    extraBinders: { sourceName: string; binder: Binder }[],
+    fn: (ctx: {
+      allBinders: Binder[];
+      paramBinders: Binder[];
+      modelBinders: Map<string, Binder>;
+    }) => T,
+  ): T {
+    const modelBinders = new Map<string, Binder>();
+    const allBinders: Binder[] = [];
+    for (const id of this.needs.get(defKey) ?? []) {
+      const mp = this.params.get(id)!;
+      const mb = this.binders.create(mp.name, { ty: mp.ty });
+      modelBinders.set(id, mb);
+      allBinders.push(mb);
+    }
+    const paramBinders: Binder[] = [];
+    const scope = new Map<string, Binder>();
+    for (const p of params) {
+      const pb = this.binders.create(p.name, { ty: this.emitTy(p.ty) });
+      paramBinders.push(pb);
+      allBinders.push(pb);
+      scope.set(p.name, pb);
+    }
+    for (const extra of extraBinders) {
+      allBinders.push(extra.binder);
+      scope.set(extra.sourceName, extra.binder);
+    }
+    const prevModels = this.activeModelBinders;
+    this.activeModelBinders = modelBinders;
+    this.envStack.push(scope);
+    try {
+      return fn({ allBinders, paramBinders, modelBinders });
+    } finally {
+      this.envStack.pop();
+      this.activeModelBinders = prevModels;
+    }
+  }
+
+  private emitVar(name: string): QExpr {
+    const local = this.lookupBinder(name);
+    if (local) return qVar(local);
+    const model = this.activeModelBinders.get(name);
+    if (model) return qVar(model);
+    return qGlobal(name);
   }
 
   private emitTy(ty: Ty): string {
@@ -472,16 +541,19 @@ class QuintEmitter {
     return out;
   }
 
-  private tryEmitDiscriminantTest(e: Extract<TExpr, { kind: "binop" }>): string | null {
+  private tryEmitDiscriminantTest(e: Extract<TExpr, { kind: "binop" }>): QExpr | null {
     if (e.op !== "===" && e.op !== "==" && e.op !== "!==" && e.op !== "!=") return null;
-    const check = (lhs: TExpr, rhs: TExpr): string | null => {
+    const check = (lhs: TExpr, rhs: TExpr): QExpr | null => {
       if (lhs.kind === "field" && rhs.kind === "str") {
         const obj = lhs.obj as TExpr;
         if (obj.ty?.kind === "user") {
           const meta = this.unions.get(obj.ty.name);
           if (meta && lhs.field === meta.discriminant && meta.variantByName.has(rhs.value as string)) {
-            const call = `${meta.decl.name}_is_${sanitizeIdent(rhs.value as string)}(${this.emitExpr(obj)})`;
-            return e.op === "===" || e.op === "==" ? call : `not(${call})`;
+            const call = qCallGlobal(
+              `${meta.decl.name}_is_${sanitizeIdent(rhs.value as string)}`,
+              [this.emitExpr(obj)],
+            );
+            return e.op === "===" || e.op === "==" ? call : qUnop("not", call);
           }
         }
       }
@@ -633,7 +705,7 @@ class QuintEmitter {
     const used = new Set<string>([decl.name]);
     for (const p of decl.params) {
       used.add(p.name);
-      used.add(safeParamName(p.name));
+      used.add(sanitizeBinderHint(p.name));
     }
     for (const id of this.needs.get(needsKey) ?? []) {
       const mp = this.params.get(id);
@@ -644,11 +716,11 @@ class QuintEmitter {
         if (node.kind === "var") {
           const n = node.name as string;
           used.add(n);
-          used.add(safeParamName(n));
+          used.add(sanitizeBinderHint(n));
         } else if (node.kind === "forall" || node.kind === "exists") {
           const v = node.var as string;
           used.add(v);
-          used.add(safeParamName(v));
+          used.add(sanitizeBinderHint(v));
         }
       });
     }
@@ -669,41 +741,32 @@ class QuintEmitter {
     this.helperCalls.set(fnName, set);
   }
 
-  private validBinderName(decl: CallableDecl): string {
-    const used = new Set<string>();
-    for (const p of decl.params) used.add(safeParamName(p.name));
-    for (const id of this.needs.get(`${decl.name}_valid`) ?? []) {
-      const mp = this.params.get(id);
-      if (mp) used.add(mp.name);
-    }
-    if (!used.has("_r")) return "_r";
-    for (let i = 0; ; i++) {
-      const cand = `_r${i}`;
-      if (!used.has(cand)) return cand;
-    }
-  }
-
-  private combineAnd(parts: (string | null | undefined)[]): string | null {
-    const filtered = parts.filter((p): p is string => Boolean(p));
+  private combineAnd(parts: (QExpr | null | undefined)[]): QExpr | null {
+    const filtered = parts.filter((p): p is QExpr => Boolean(p));
     if (filtered.length === 0) return null;
     if (filtered.length === 1) return filtered[0];
-    return `(${filtered.join(" and ")})`;
+    return qJoin(" and ", filtered, true);
   }
 
-  private defHead(name: string, sig: string, ret: string): string {
-    return sig ? `  pure def ${name}(${sig}): ${ret} =` : `  pure def ${name}: ${ret} =`;
+  private modelArgExprs(key: string, modelBinders = this.activeModelBinders): QExpr[] {
+    return (this.needs.get(key) ?? []).map(id => {
+      const mb = modelBinders.get(id);
+      return mb ? qVar(mb) : qGlobal(this.params.get(id)!.name);
+    });
   }
 
-  private emitCall(name: string, args: string): string {
+  private emitCall(name: string, args: QExpr[]): QExpr {
     const p = this.params.get(name);
     if (p) {
-      return p.value ? p.name : `${p.name}(${args})`;
+      const mb = this.activeModelBinders.get(name);
+      if (mb) return p.value ? qVar(mb) : qCallBinder(mb, args);
+      return p.value ? qGlobal(p.name) : qCallGlobal(p.name, args);
     }
-    const allArgs = this.withInputs(name, args, false);
-    if (!allArgs && this.callableDecls.has(name)) {
-      return name;
+    const allArgs = [...this.modelArgExprs(name), ...args];
+    if (allArgs.length === 0 && this.callableDecls.has(name)) {
+      return qGlobal(name);
     }
-    return `${name}(${allArgs})`;
+    return qCallGlobal(name, allArgs);
   }
 
   private recordLocalCalls(
@@ -739,7 +802,7 @@ class QuintEmitter {
         }
         const extra = (d1.extra.length === 0 && d2.extra.length === 0) ? [] : [guard];
         return {
-          domain: `${d1.domain}.union(${d2.domain})`,
+          domain: qMethod(d1.domain, "union", [d2.domain]),
           extra,
           domExprs: [...d1.domExprs, ...d2.domExprs],
         };
@@ -748,17 +811,17 @@ class QuintEmitter {
     }
 
     const conjuncts = this.splitAnd(guard);
-    let lo: string | null = null;
+    let lo: QExpr | null = null;
     let loExpr: TExpr | null = null;
     let loDomExprs: TExpr[] = [];
-    let hi: string | null = null;
+    let hi: QExpr | null = null;
     let hiExpr: TExpr | null = null;
     let hiDomExprs: TExpr[] = [];
-    let hiLenObj: string | null = null;
+    let hiLenObj: QExpr | null = null;
     let eqRhs: TExpr | null = null;
     let eqExpr: TExpr | null = null;
 
-    const arrayLengthOwner = (expr: TExpr): string | null => {
+    const arrayLengthOwner = (expr: TExpr): QExpr | null => {
       if (expr.kind === "field" && expr.field === "length" && (expr.obj as TExpr).ty?.kind === "array") {
         return this.emitExpr(expr.obj as TExpr);
       }
@@ -789,14 +852,14 @@ class QuintEmitter {
         } else if (op === "<=" && this.isVarNamed(right, v) && !this.mentionsVar(left, v)) {
           if (lo === null && canHoistAt(idx, [left])) { lo = this.emitExpr(left); loExpr = c; loDomExprs = [left]; }
         } else if (op === "<" && this.isVarNamed(right, v) && !this.mentionsVar(left, v)) {
-          if (lo === null && canHoistAt(idx, [left])) { lo = `(${this.emitExpr(left)} + 1)`; loExpr = c; loDomExprs = [left]; }
+          if (lo === null && canHoistAt(idx, [left])) { lo = qBinop("+", this.emitExpr(left), qInt("1")); loExpr = c; loDomExprs = [left]; }
         } else if (op === ">=" && this.isVarNamed(left, v) && !this.mentionsVar(right, v)) {
           if (lo === null && canHoistAt(idx, [right])) { lo = this.emitExpr(right); loExpr = c; loDomExprs = [right]; }
         } else if (op === ">" && this.isVarNamed(left, v) && !this.mentionsVar(right, v)) {
-          if (lo === null && canHoistAt(idx, [right])) { lo = `(${this.emitExpr(right)} + 1)`; loExpr = c; loDomExprs = [right]; }
+          if (lo === null && canHoistAt(idx, [right])) { lo = qBinop("+", this.emitExpr(right), qInt("1")); loExpr = c; loDomExprs = [right]; }
         } else if (op === "<" && this.isVarNamed(left, v) && !this.mentionsVar(right, v)) {
           if (hi === null && canHoistAt(idx, [right])) {
-            hi = `(${this.emitExpr(right)} - 1)`;
+            hi = qBinop("-", this.emitExpr(right), qInt("1"));
             hiExpr = c;
             hiDomExprs = [right];
             hiLenObj = arrayLengthOwner(right);
@@ -805,7 +868,7 @@ class QuintEmitter {
           if (hi === null && canHoistAt(idx, [right])) { hi = this.emitExpr(right); hiExpr = c; hiDomExprs = [right]; }
         } else if (op === ">" && this.isVarNamed(right, v) && !this.mentionsVar(left, v)) {
           if (hi === null && canHoistAt(idx, [left])) {
-            hi = `(${this.emitExpr(left)} - 1)`;
+            hi = qBinop("-", this.emitExpr(left), qInt("1"));
             hiExpr = c;
             hiDomExprs = [left];
             hiLenObj = arrayLengthOwner(left);
@@ -819,8 +882,8 @@ class QuintEmitter {
           if (this.isVarNamed(ll, v) && !this.mentionsVar(lr, v)) offset = lr;
           else if (this.isVarNamed(lr, v) && !this.mentionsVar(ll, v)) offset = ll;
           if (offset && hi === null && canHoistAt(idx, [right, offset])) {
-            const base = `(${this.emitExpr(right)} - ${this.emitExpr(offset)})`;
-            hi = op === "<=" ? base : `(${base} - 1)`;
+            const base = qBinop("-", this.emitExpr(right), this.emitExpr(offset));
+            hi = op === "<=" ? base : qBinop("-", base, qInt("1"));
             hiExpr = c;
             hiDomExprs = [right, offset];
           }
@@ -833,24 +896,33 @@ class QuintEmitter {
 
     if (eqRhs !== null) {
       const preserved = conjuncts.filter(x => x !== eqExpr);
-      return { domain: `Set(${this.emitExpr(eqRhs)})`, extra: preserved, domExprs: [eqRhs] };
+      return { domain: qCallGlobal("Set", [this.emitExpr(eqRhs)]), extra: preserved, domExprs: [eqRhs] };
     }
     if (lo !== null && hi !== null) {
       const extra = conjuncts.filter(x => x !== loExpr && x !== hiExpr);
       const domExprs = [...loDomExprs, ...hiDomExprs];
-      if (lo === "0" && hiLenObj !== null) {
-        return { domain: `${hiLenObj}.indices()`, extra, domExprs };
+      if (lo.kind === "int" && lo.value === "0" && hiLenObj !== null) {
+        return { domain: qMethod(hiLenObj, "indices", []), extra, domExprs };
       }
-      return { domain: `${lo}.to(${hi})`, extra, domExprs };
+      return { domain: qMethod(lo, "to", [hi]), extra, domExprs };
     }
     return null;
   }
 
   private extractCollectionDomain(v: string, guard: TExpr): ExtractedDomain | null {
     const conjuncts = this.splitAnd(guard);
-    let domain: string | null = null;
+    let domain: QExpr | null = null;
     let domExpr: TExpr | null = null;
     const extra: TExpr[] = [];
+
+    const arrayToSet = (arrQ: QExpr): QExpr => {
+      const sB = this.binders.create("_s");
+      const elB = this.binders.create("_el");
+      return qMethod(arrQ, "foldl", [
+        qCallGlobal("Set", []),
+        qLambda([sB, elB], qMethod(qVar(sB), "union", [qCallGlobal("Set", [qVar(elB)])])),
+      ]);
+    };
 
     for (let idx = 0; idx < conjuncts.length; idx++) {
       const c = conjuncts[idx];
@@ -862,19 +934,19 @@ class QuintEmitter {
           !this.mentionsVar(right, v) &&
           (idx === 0 || this.isTotalExpr(right))
         ) {
-          const rStr = this.emitExpr(right);
+          const rQ = this.emitExpr(right);
           if (right.ty?.kind === "set") {
-            domain = rStr;
+            domain = rQ;
             domExpr = right;
             continue;
           }
           if (right.ty?.kind === "map") {
-            domain = `${rStr}.keys()`;
+            domain = qMethod(rQ, "keys", []);
             domExpr = right;
             continue;
           }
           if (right.ty?.kind === "array") {
-            domain = `${rStr}.foldl(Set(), (_s, _el) => _s.union(Set(_el)))`;
+            domain = arrayToSet(rQ);
             domExpr = right;
             continue;
           }
@@ -893,19 +965,19 @@ class QuintEmitter {
           (idx === 0 || this.isTotalExpr(fnE.obj as TExpr))
         ) {
           const obj = fnE.obj as TExpr;
-          const objStr = this.emitExpr(obj);
+          const objQ = this.emitExpr(obj);
           if (bid === "set.has") {
-            domain = objStr;
+            domain = objQ;
             domExpr = obj;
             continue;
           }
           if (bid === "map.has") {
-            domain = `${objStr}.keys()`;
+            domain = qMethod(objQ, "keys", []);
             domExpr = obj;
             continue;
           }
           if (bid === "array.includes") {
-            domain = `${objStr}.foldl(Set(), (_s, _el) => _s.union(Set(_el)))`;
+            domain = arrayToSet(objQ);
             domExpr = obj;
             continue;
           }
@@ -995,55 +1067,55 @@ class QuintEmitter {
     };
   }
 
-  private emitQuantifier(kind: "forall" | "exists", v: string, body: TExpr): string {
-    const qv = safeParamName(v);
+  private emitQuantifier(kind: "forall" | "exists", v: string, body: TExpr): QExpr {
+    const qBinder = this.binders.create(v);
     if (kind === "forall" && body.kind === "binop" && body.op === "==>") {
       const dom = this.extractIntDomain(v, body.left as TExpr) ?? this.extractCollectionDomain(v, body.left as TExpr);
       if (dom) {
-        const rhs = this.withRenames({ [v]: qv }, () => {
+        const rhs = this.withScope({ [v]: qBinder }, () => {
           const concl = this.emitExpr(body.right as TExpr);
           if (dom.extra.length === 0) return concl;
-          const extraCond = dom.extra.map(x => `(${this.emitExpr(x)})`).join(" and ");
-          return `((${extraCond}) implies (${concl}))`;
+          const extraCond = qJoin(" and ", dom.extra.map(x => qParen(this.emitExpr(x))), true);
+          return qBinop("implies", extraCond, qParen(concl));
         });
-        return `${dom.domain}.forall(${qv} => ${rhs})`;
+        return qMethod(dom.domain, "forall", [qLambda([qBinder], rhs)]);
       }
     }
     if (kind === "exists") {
       const dom = this.extractIntDomain(v, body) ?? this.extractCollectionDomain(v, body);
       if (dom) {
-        const pred = this.withRenames({ [v]: qv }, () => {
-          if (dom.extra.length === 0) return "true";
-          return dom.extra.map(x => `(${this.emitExpr(x)})`).join(" and ");
+        const pred = this.withScope({ [v]: qBinder }, () => {
+          if (dom.extra.length === 0) return qBool(true);
+          return qJoin(" and ", dom.extra.map(x => qParen(this.emitExpr(x))), false);
         });
-        return `${dom.domain}.exists(${qv} => ${pred})`;
+        return qMethod(dom.domain, "exists", [qLambda([qBinder], pred)]);
       }
     }
     throw new Error(`Cannot lower quantifier '${kind}(${v}, ...)' to a safe finite Quint domain`);
   }
 
-  private emitExpr(e: TExpr): string {
+  private emitExpr(e: TExpr): QExpr {
     if (e.ty?.kind === "real") {
       throw new Error("Real-valued expression is not supported in Quint contracts (Quint only supports exact integers)");
     }
     switch (e.kind) {
       case "var":
-        return this.lookupVar(e.name as string);
+        return this.emitVar(e.name as string);
       case "num":
         if (!Number.isInteger(e.value)) {
           throw new Error(`Non-integer numeric literal '${e.value}' is not supported in Quint contracts`);
         }
-        return String(e.value);
+        return qInt(String(e.value));
       case "bigint":
-        return String(e.value);
+        return qInt(String(e.value));
       case "bool":
-        return e.value ? "true" : "false";
+        return qBool(Boolean(e.value));
       case "str":
-        return JSON.stringify(e.value);
+        return qStr(String(e.value));
       case "unop": {
         const inner = this.emitExpr(e.expr as TExpr);
-        if (e.op === "!") return `not(${inner})`;
-        if (e.op === "-") return `(-${inner})`;
+        if (e.op === "!") return qUnop("not", inner);
+        if (e.op === "-") return qUnop("-", inner);
         if (e.op === "+") return inner;
         throw new Error(`Unsupported unary operator '${e.op}' in Quint contract emitter`);
       }
@@ -1055,35 +1127,44 @@ class QuintEmitter {
           const right = e.right as TExpr;
           const l = this.emitExpr(left);
           const r = this.emitExpr(right);
-          if (right.ty?.kind === "set") return `${l}.in(${r})`;
-          if (right.ty?.kind === "map") return `${l}.in(${r}.keys())`;
-          if (right.ty?.kind === "array") return `${r}.indices().exists(_idx => (${r}[_idx] == ${l}))`;
+          if (right.ty?.kind === "set") return qMethod(l, "in", [r]);
+          if (right.ty?.kind === "map") return qMethod(l, "in", [qMethod(r, "keys", [])]);
+          if (right.ty?.kind === "array") {
+            const idxB = this.binders.create("_idx");
+            return qMethod(qMethod(r, "indices", []), "exists", [
+              qLambda([idxB], qBinop("==", qIndex(r, qVar(idxB)), l)),
+            ]);
+          }
           throw new Error(`Unsupported 'in' target type '${right.ty?.kind}' in Quint contract emitter`);
         }
         const op = Object.hasOwn(QUINT_BINOPS, e.op as string) ? QUINT_BINOPS[e.op as string] : undefined;
         if (!op) {
           throw new Error(`Unsupported binary operator '${e.op}' in Quint contract emitter`);
         }
-        return `(${this.emitExpr(e.left as TExpr)} ${op} ${this.emitExpr(e.right as TExpr)})`;
+        return qBinop(op, this.emitExpr(e.left as TExpr), this.emitExpr(e.right as TExpr));
       }
       case "conditional":
-        return `(if (${this.emitExpr(e.cond as TExpr)}) ${this.emitExpr(e.then as TExpr)} else ${this.emitExpr(e.else as TExpr)})`;
+        return qIf(
+          this.emitExpr(e.cond as TExpr),
+          this.emitExpr(e.then as TExpr),
+          this.emitExpr(e.else as TExpr),
+        );
       case "index":
-        return `${this.emitExpr(e.obj as TExpr)}[${this.emitExpr(e.idx as TExpr)}]`;
+        return qIndex(this.emitExpr(e.obj as TExpr), this.emitExpr(e.idx as TExpr));
       case "field": {
         const obj = e.obj as TExpr;
         const field = e.field as string;
-        const objStr = this.emitExpr(obj);
-        if (field === "length" && obj.ty?.kind === "array") return `${objStr}.length()`;
-        if (field === "size" && obj.ty?.kind === "set") return `${objStr}.size()`;
-        if (field === "size" && obj.ty?.kind === "map") return `${objStr}.keys().size()`;
+        const objQ = this.emitExpr(obj);
+        if (field === "length" && obj.ty?.kind === "array") return qMethod(objQ, "length", []);
+        if (field === "size" && obj.ty?.kind === "set") return qMethod(objQ, "size", []);
+        if (field === "size" && obj.ty?.kind === "map") return qMethod(qMethod(objQ, "keys", []), "size", []);
         if (obj.ty?.kind === "user") {
           const meta = this.unions.get(obj.ty.name);
           if (meta && meta.fieldOwners.has(field)) {
-            return `${meta.decl.name}_${sanitizeIdent(field)}(${objStr})`;
+            return qCallGlobal(`${meta.decl.name}_${sanitizeIdent(field)}`, [objQ]);
           }
         }
-        return `${objStr}.${field}`;
+        return qField(objQ, field);
       }
       case "call": {
         const bid = (e as { builtinId?: string }).builtinId;
@@ -1091,26 +1172,29 @@ class QuintEmitter {
         const rawArgs = e.args as TExpr[];
         if (fnE.kind === "field") {
           const obj = fnE.obj as TExpr;
-          const objStr = this.emitExpr(obj);
+          const objQ = this.emitExpr(obj);
           const method = fnE.field as string;
           if ((bid === "set.has" || (obj.ty?.kind === "set" && method === "has")) && rawArgs.length === 1) {
-            return `(${this.emitExpr(rawArgs[0])}).in(${objStr})`;
+            return qMethod(qParen(this.emitExpr(rawArgs[0])), "in", [objQ]);
           }
           if ((bid === "map.has" || (obj.ty?.kind === "map" && method === "has")) && rawArgs.length === 1) {
-            return `(${this.emitExpr(rawArgs[0])}).in(${objStr}.keys())`;
+            return qMethod(qParen(this.emitExpr(rawArgs[0])), "in", [qMethod(objQ, "keys", [])]);
           }
           if ((bid === "map.get" || (obj.ty?.kind === "map" && method === "get")) && rawArgs.length === 1) {
-            return `${objStr}.get(${this.emitExpr(rawArgs[0])})`;
+            return qMethod(objQ, "get", [this.emitExpr(rawArgs[0])]);
           }
           if ((bid === "map.keys" || (obj.ty?.kind === "map" && method === "keys")) && rawArgs.length === 0) {
-            return `${objStr}.keys()`;
+            return qMethod(objQ, "keys", []);
           }
           if ((bid === "array.includes" || (obj.ty?.kind === "array" && method === "includes")) && rawArgs.length === 1) {
             const needle = this.emitExpr(rawArgs[0]);
-            return `${objStr}.indices().exists(_idx => (${objStr}[_idx] == ${needle}))`;
+            const idxB = this.binders.create("_idx");
+            return qMethod(qMethod(objQ, "indices", []), "exists", [
+              qLambda([idxB], qBinop("==", qIndex(objQ, qVar(idxB)), needle)),
+            ]);
           }
         }
-        const args = rawArgs.map(a => this.emitExpr(a)).join(", ");
+        const args = rawArgs.map(a => this.emitExpr(a));
         if (fnE.kind === "var") {
           const name = String(fnE.name);
           if (this.foldCalls && this.callableDecls.has(name)) {
@@ -1118,12 +1202,12 @@ class QuintEmitter {
           }
           return this.emitCall(name, args);
         }
-        return `${this.emitExpr(fnE)}(${args})`;
+        return qCallExpr(this.emitExpr(fnE), args);
       }
       case "checkedUnwrap":
         return this.emitExpr(e.expr as TExpr);
       case "arrayLiteral":
-        return `[${(e.elems as TExpr[]).map(x => this.emitExpr(x)).join(", ")}]`;
+        return qList((e.elems as TExpr[]).map(x => this.emitExpr(x)));
       case "record": {
         const fields = e.fields as { name: string; value: TExpr }[];
         if (e.ty?.kind === "user") {
@@ -1134,21 +1218,23 @@ class QuintEmitter {
               const ctor = meta.ctorName.get(discField.value.value as string);
               if (ctor) {
                 const rest = fields.filter(f => f.name !== meta.discriminant);
-                if (rest.length === 0) return ctor;
-                const payload = rest.map(f => `${f.name}: ${this.emitExpr(f.value)}`).join(", ");
-                return `${ctor}({ ${payload} })`;
+                if (rest.length === 0) return qGlobal(ctor);
+                return qCallGlobal(ctor, [
+                  qRecord(rest.map(f => ({ name: f.name, value: this.emitExpr(f.value) }))),
+                ]);
               }
             }
           }
         }
         if (e.spread) {
-          const baseStr = this.emitExpr(e.spread as TExpr);
-          if (fields.length === 0) return baseStr;
-          const fieldStr = fields.map(f => `${f.name}: ${this.emitExpr(f.value)}`).join(", ");
-          return `{ ...${baseStr}, ${fieldStr} }`;
+          const baseQ = this.emitExpr(e.spread as TExpr);
+          if (fields.length === 0) return baseQ;
+          return qRecord(
+            fields.map(f => ({ name: f.name, value: this.emitExpr(f.value) })),
+            baseQ,
+          );
         }
-        const fieldStr = fields.map(f => `${f.name}: ${this.emitExpr(f.value)}`).join(", ");
-        return `{ ${fieldStr} }`;
+        return qRecord(fields.map(f => ({ name: f.name, value: this.emitExpr(f.value) })));
       }
       case "forall":
       case "exists": {
@@ -1180,7 +1266,7 @@ class QuintEmitter {
   private rewriteHeadStrict(e: TExpr, xsName: string, fnName: string): TExpr | null {
     const rewrite = (node: TExpr): TExpr | null => {
       if (node.kind === "index" && this.isVarNamed(node.obj as TExpr, xsName) && this.isNumLit(node.idx as TExpr, 0)) {
-        return { kind: "var", name: "_el", ty: node.ty ?? { kind: "unknown" } };
+        return { kind: "var", name: "\\head", ty: node.ty ?? { kind: "unknown" } };
       }
       if (node.kind === "var") {
         if (node.name === xsName || node.name === fnName) return null;
@@ -1250,7 +1336,7 @@ class QuintEmitter {
     return rewrite(e);
   }
 
-  private tryEmitFirstMatchFold(fn: TypedFnInfo): string | null {
+  private tryEmitFirstMatchFold(fn: TypedFnInfo): QExpr | null {
     const stmts = fn.body;
     if (!stmts || stmts.length < 3) return null;
     if (fn.params.length === 0 || fn.params[0].ty.kind !== "array") return null;
@@ -1304,7 +1390,6 @@ class QuintEmitter {
     const matchCondRaw = branchStmt.cond as TExpr;
     const matchValRaw = ((branchStmt.then as TStmt[])[0] as Extract<TStmt, { kind: "return" }>).value;
 
-    const elemName = headAlias ?? "_h";
     const cond = headAlias
       ? (!this.mentionsVar(matchCondRaw, xsName) && !this.mentionsVar(matchCondRaw, fn.name) ? matchCondRaw : null)
       : this.rewriteHeadStrict(matchCondRaw, xsName, fn.name);
@@ -1313,24 +1398,38 @@ class QuintEmitter {
       : this.rewriteHeadStrict(matchValRaw, xsName, fn.name);
     if (!cond || !val) return null;
 
-    const paramRenames: Record<string, string> = {};
-    for (const p of fn.params) paramRenames[p.name] = safeParamName(p.name);
-    paramRenames[elemName] = safeParamName(elemName);
-
+    const accB = this.binders.create("_acc");
+    const elemB = this.binders.create(headAlias ?? "_h");
     try {
-      return this.withRenames(paramRenames, () => {
-        const baseStr = this.emitExpr(baseExpr);
-        const condStr = this.emitExpr(cond);
-        const valStr = this.emitExpr(val);
-        const elemParam = safeParamName(elemName);
-        return `${safeParamName(xsName)}.foldl({ _found: false, _val: ${baseStr} }, (_acc, ${elemParam}) => if (_acc._found) _acc else if (${condStr}) { _found: true, _val: ${valStr} } else _acc)._val`;
-      });
+      const baseQ = this.emitExpr(baseExpr);
+      const { condQ, valQ } = this.withScope({ [headAlias ?? "\\head"]: elemB }, () => ({
+        condQ: this.emitExpr(cond),
+        valQ: this.emitExpr(val),
+      }));
+      const fold = qMethod(this.emitVar(xsName), "foldl", [
+        qRecord([{ name: "_found", value: qBool(false) }, { name: "_val", value: baseQ }]),
+        qLambda(
+          [accB, elemB],
+          qIf(
+            qField(qVar(accB), "_found"),
+            qVar(accB),
+            qIf(
+              condQ,
+              qRecord([{ name: "_found", value: qBool(true) }, { name: "_val", value: valQ }]),
+              qVar(accB),
+              false,
+            ),
+            false,
+          ),
+        ),
+      ]);
+      return qField(fold, "_val");
     } catch {
       return null;
     }
   }
 
-  private tryEmitStructuralFold(fn: TypedFnInfo): string | null {
+  private tryEmitStructuralFold(fn: TypedFnInfo): QExpr | null {
     const stmts = fn.body;
     if (!stmts || stmts.length < 2) return null;
     if (fn.returnTy.kind !== "int" && fn.returnTy.kind !== "nat") return null;
@@ -1377,19 +1476,22 @@ class QuintEmitter {
     const rewrittenTerm = this.rewriteHeadStrict(term, xsName, fn.name);
     if (!rewrittenTerm) return null;
 
-    const paramRenames: Record<string, string> = {};
-    for (const p of fn.params) paramRenames[p.name] = safeParamName(p.name);
-
+    const accB = this.binders.create("_acc");
+    const elB = this.binders.create("_el");
     try {
-      return this.withRenames(paramRenames, () => {
-        const baseStr = this.emitExpr(baseExpr);
-        const letLines = lets.map(l => `      val ${safeParamName(l.name)} = ${this.emitExpr(l.init)}`);
-        const termStr = this.emitExpr(rewrittenTerm);
-        const xsParam = safeParamName(xsName);
-        if (letLines.length === 0) {
-          return `${xsParam}.foldl(${baseStr}, (_acc, _el) => _acc + (${termStr}))`;
+      const baseQ = this.emitExpr(baseExpr);
+      const bodyScope = new Map<string, Binder>([["\\head", elB]]);
+      return this.withScope(bodyScope, () => {
+        const qLets: QLet[] = [];
+        for (const l of lets) {
+          const valQ = this.emitExpr(l.init);
+          const lb = this.binders.create(l.name);
+          this.envStack[this.envStack.length - 1].set(l.name, lb);
+          qLets.push({ binder: lb, value: valQ });
         }
-        return `${xsParam}.foldl(${baseStr}, (_acc, _el) => {\n${letLines.join("\n")}\n      _acc + (${termStr})\n    })`;
+        const sumQ = qBinop("+", qVar(accB), qParen(this.emitExpr(rewrittenTerm)), false);
+        const bodyQ = qLets.length === 0 ? sumQ : qBlock(qLets, sumQ, 6);
+        return qMethod(this.emitVar(xsName), "foldl", [baseQ, qLambda([accB, elB], bodyQ)]);
       });
     } catch {
       return null;
@@ -1409,7 +1511,7 @@ class QuintEmitter {
     return null;
   }
 
-  private tryEmitRepeatList(fn: TypedFnInfo): string | null {
+  private tryEmitRepeatList(fn: TypedFnInfo): QExpr | null {
     const stmts = fn.body;
     if (!stmts || stmts.length !== 2) return null;
     if (fn.returnTy.kind !== "array" || fn.params.length === 0) return null;
@@ -1438,19 +1540,19 @@ class QuintEmitter {
         this.matchesUnchangedParams(rhs.args as TExpr[], fn.params, 1),
     );
     if (!elem || this.mentionsVar(elem, nName) || this.mentionsVar(elem, fn.name)) return null;
-    const paramRenames: Record<string, string> = {};
-    for (const p of fn.params) paramRenames[p.name] = safeParamName(p.name);
-    const nParam = safeParamName(nName);
+    const accB = this.binders.create("_acc");
+    const iB = this.binders.create("_i");
     try {
-      return this.withRenames(paramRenames, () =>
-        `range(0, ${nParam}).foldl([], (_acc, _i) => _acc.append(${this.emitExpr(elem)}))`,
-      );
+      return qMethod(qCallGlobal("range", [qInt("0"), this.emitVar(nName)]), "foldl", [
+        qList([]),
+        qLambda([accB, iB], qMethod(qVar(accB), "append", [this.emitExpr(elem)])),
+      ]);
     } catch {
       return null;
     }
   }
 
-  private tryEmitStructuralListMap(fn: TypedFnInfo): string | null {
+  private tryEmitStructuralListMap(fn: TypedFnInfo): QExpr | null {
     const stmts = fn.body;
     if (!stmts || stmts.length < 3) return null;
     if (fn.returnTy.kind !== "array" || fn.params.length === 0 || fn.params[0].ty.kind !== "array") return null;
@@ -1519,24 +1621,26 @@ class QuintEmitter {
     const defaultElem = this.matchCons(last.value as TExpr, isRest);
     if (!defaultElem || !isElementPure(defaultElem)) return null;
 
-    const paramRenames: Record<string, string> = {};
-    for (const p of fn.params) paramRenames[p.name] = safeParamName(p.name);
-    paramRenames[headAlias] = safeParamName(headAlias);
-
+    const accB = this.binders.create("_acc");
+    const headB = this.binders.create(headAlias);
     try {
-      return this.withRenames(paramRenames, () => {
-        let exprStr = this.emitExpr(defaultElem);
+      const exprQ = this.withScope({ [headAlias]: headB }, () => {
+        let cur = this.emitExpr(defaultElem);
         for (let b = branches.length - 1; b >= 0; b--) {
-          exprStr = `(if (${this.emitExpr(branches[b].cond)}) ${this.emitExpr(branches[b].elem)} else ${exprStr})`;
+          cur = qIf(this.emitExpr(branches[b].cond), this.emitExpr(branches[b].elem), cur);
         }
-        return `${safeParamName(xsName)}.foldl([], (_acc, ${safeParamName(headAlias!)}) => _acc.append(${exprStr}))`;
+        return cur;
       });
+      return qMethod(this.emitVar(xsName), "foldl", [
+        qList([]),
+        qLambda([accB, headB], qMethod(qVar(accB), "append", [exprQ])),
+      ]);
     } catch {
       return null;
     }
   }
 
-  private tryEmitSliceUpdate(fn: TypedFnInfo): string | null {
+  private tryEmitSliceUpdate(fn: TypedFnInfo): QExpr | null {
     const stmts = fn.body;
     if (!stmts || stmts.length !== 3) return null;
     if (fn.returnTy.kind !== "array" || fn.params.length < 3) return null;
@@ -1612,15 +1716,30 @@ class QuintEmitter {
       !this.isNumLit(keepElem.idx as TExpr, 0)
     ) return null;
 
-    const paramRenames: Record<string, string> = {};
-    for (const p of fn.params) paramRenames[p.name] = safeParamName(p.name);
+    const accB = this.binders.create("_acc");
+    const iB = this.binders.create("_i");
     try {
-      return this.withRenames(paramRenames, () => {
-        const xsP = safeParamName(xsName);
-        const stP = safeParamName(startName);
-        const kP = safeParamName(kName);
-        return `range(0, ${xsP}.length()).foldl([], (_acc, _i) => if (${stP} <= _i and _i < ${stP} + ${kP}) _acc.append(${this.emitExpr(newElem)}) else _acc.append(${xsP}[_i]))`;
-      });
+      const xsQ = this.emitVar(xsName);
+      const stQ = this.emitVar(startName);
+      const kQ = this.emitVar(kName);
+      const condQ = qBinop(
+        "and",
+        qBinop("<=", stQ, qVar(iB), false),
+        qBinop("<", qVar(iB), qBinop("+", stQ, kQ, false), false),
+        false,
+      );
+      return qMethod(qCallGlobal("range", [qInt("0"), qMethod(xsQ, "length", [])]), "foldl", [
+        qList([]),
+        qLambda(
+          [accB, iB],
+          qIf(
+            condQ,
+            qMethod(qVar(accB), "append", [this.emitExpr(newElem)]),
+            qMethod(qVar(accB), "append", [qIndex(xsQ, qVar(iB))]),
+            false,
+          ),
+        ),
+      ]);
     } catch {
       return null;
     }
@@ -1639,7 +1758,7 @@ class QuintEmitter {
     controlDep: boolean,
     fnName: string,
     callerKey: string,
-  ): string | null {
+  ): QExpr | null {
     if (!controlDep && !this.exprMentionsAny(e, tracked)) return null;
 
     switch (e.kind) {
@@ -1666,7 +1785,11 @@ class QuintEmitter {
         const boundsGuard =
           obj.ty?.kind === "array" &&
           (controlDep || this.exprMentionsAny(obj, tracked) || this.exprMentionsAny(idx, tracked))
-            ? `((0 <= ${this.emitExpr(idx)}) and (${this.emitExpr(idx)} < ${this.emitExpr(obj)}.length()))`
+            ? qBinop(
+                "and",
+                qBinop("<=", qInt("0"), this.emitExpr(idx)),
+                qBinop("<", this.emitExpr(idx), qMethod(this.emitExpr(obj), "length", [])),
+              )
             : null;
         return this.combineAnd([wfObj, wfIdx, boundsGuard]);
       }
@@ -1681,11 +1804,14 @@ class QuintEmitter {
           const wfR = this.candidateGuard(right, tracked, rControlDep, fnName, callerKey);
           if (!wfR) return wfL;
           const joiner = op === "||" ? "or" : "implies";
-          return this.combineAnd([wfL, `(${this.emitExpr(left)} ${joiner} ${wfR})`]);
+          return this.combineAnd([wfL, qBinop(joiner, this.emitExpr(left), wfR)]);
         }
         const wfR = this.candidateGuard(right, tracked, controlDep, fnName, callerKey);
         if (op === "/" || op === "%") {
-          const divGuard = controlDep || this.exprMentionsAny(right, tracked) ? `(${this.emitExpr(right)} != 0)` : null;
+          const divGuard =
+            controlDep || this.exprMentionsAny(right, tracked)
+              ? qBinop("!=", this.emitExpr(right), qInt("0"))
+              : null;
           return this.combineAnd([wfL, wfR, divGuard]);
         }
         return this.combineAnd([wfL, wfR]);
@@ -1700,7 +1826,7 @@ class QuintEmitter {
         const wfT = this.candidateGuard(thenE, tracked, branchControlDep, fnName, callerKey);
         const wfE = this.candidateGuard(elseE, tracked, branchControlDep, fnName, callerKey);
         if (!wfT && !wfE) return wfC;
-        return this.combineAnd([wfC, `(if (${this.emitExpr(cond)}) ${wfT ?? "true"} else ${wfE ?? "true"})`]);
+        return this.combineAnd([wfC, qIf(this.emitExpr(cond), wfT ?? qBool(true), wfE ?? qBool(true))]);
       }
 
       case "arrayLiteral":
@@ -1723,13 +1849,13 @@ class QuintEmitter {
           const method = fnE.field as string;
           const wfObj = this.candidateGuard(obj, tracked, controlDep, fnName, callerKey);
           const wfArgs = rawArgs.map(a => this.candidateGuard(a, tracked, controlDep, fnName, callerKey));
-          let keyGuard: string | null = null;
+          let keyGuard: QExpr | null = null;
           if (
             (bid === "map.get" || (obj.ty?.kind === "map" && method === "get")) &&
             rawArgs.length === 1 &&
             (controlDep || this.exprMentionsAny(obj, tracked) || this.exprMentionsAny(rawArgs[0], tracked))
           ) {
-            keyGuard = `(${this.emitExpr(rawArgs[0])}).in(${this.emitExpr(obj)}.keys())`;
+            keyGuard = qMethod(qParen(this.emitExpr(rawArgs[0])), "in", [qMethod(this.emitExpr(obj), "keys", [])]);
           }
           return this.combineAnd([wfObj, ...wfArgs, keyGuard]);
         }
@@ -1750,9 +1876,8 @@ class QuintEmitter {
               targetKind: "requires",
             });
             const reqKey = `${name}_requires`;
-            const argStr = rawArgs.map(a => this.emitExpr(a)).join(", ");
-            const reqArgs = this.withInputs(reqKey, argStr, false);
-            const reqGuard = reqArgs ? `${reqKey}(${reqArgs})` : reqKey;
+            const reqArgs = [...this.modelArgExprs(reqKey), ...rawArgs.map(a => this.emitExpr(a))];
+            const reqGuard = reqArgs.length > 0 ? qCallGlobal(reqKey, reqArgs) : qGlobal(reqKey);
             return this.combineAnd([...wfArgs, reqGuard]);
           }
           return this.combineAnd(wfArgs);
@@ -1768,7 +1893,7 @@ class QuintEmitter {
         const factored = this.factorQuantifierGuard(e);
         if (factored) return this.candidateGuard(factored, tracked, controlDep, fnName, callerKey);
         const v = e.var as string;
-        const qv = safeParamName(v);
+        const qBinder = this.binders.create(v);
         const body = e.body as TExpr;
         let guard: TExpr;
         let concl: TExpr | null = null;
@@ -1783,17 +1908,21 @@ class QuintEmitter {
         if (!dom) return null;
         const domWf = this.combineAnd(dom.domExprs.map(de => this.candidateGuard(de, tracked, controlDep, fnName, callerKey)));
         const domMentionsTracked = dom.domExprs.some(de => this.exprMentionsAny(de, tracked));
-        const innerWf = this.withRenames({ [v]: qv }, () => {
+        const innerWf = this.withScope({ [v]: qBinder }, () => {
           const extraTracked = new Set(tracked);
           if (domMentionsTracked) extraTracked.add(v);
           else extraTracked.delete(v);
           let curControlDep = controlDep || domMentionsTracked;
-          const parts: (string | null)[] = [];
-          const seenExtra: string[] = [];
+          const parts: (QExpr | null)[] = [];
+          const seenExtra: QExpr[] = [];
           for (const ex of dom.extra) {
             const wfEx = this.candidateGuard(ex, extraTracked, curControlDep, fnName, callerKey);
             if (wfEx) {
-              parts.push(seenExtra.length > 0 ? `((${seenExtra.join(" and ")}) implies ${wfEx})` : wfEx);
+              parts.push(
+                seenExtra.length > 0
+                  ? qBinop("implies", qJoin(" and ", seenExtra, true), wfEx)
+                  : wfEx,
+              );
             }
             seenExtra.push(this.emitExpr(ex));
             if (this.exprMentionsAny(ex, extraTracked)) {
@@ -1804,12 +1933,16 @@ class QuintEmitter {
           if (concl) {
             const wfConcl = this.candidateGuard(concl, extraTracked, curControlDep, fnName, callerKey);
             if (wfConcl) {
-              parts.push(seenExtra.length > 0 ? `((${seenExtra.join(" and ")}) implies ${wfConcl})` : wfConcl);
+              parts.push(
+                seenExtra.length > 0
+                  ? qBinop("implies", qJoin(" and ", seenExtra, true), wfConcl)
+                  : wfConcl,
+              );
             }
           }
           return this.combineAnd(parts);
         });
-        const quantWf = innerWf ? `${dom.domain}.forall(${qv} => ${innerWf})` : null;
+        const quantWf = innerWf ? qMethod(dom.domain, "forall", [qLambda([qBinder], innerWf)]) : null;
         return this.combineAnd([domWf, quantWf]);
       }
 
@@ -1818,14 +1951,14 @@ class QuintEmitter {
     }
   }
 
-  private emitEnsuresClause(e: TExpr, guardCandidates: boolean, fnName: string, callerKey: string): string {
-    const body = `(${this.emitExpr(e)})`;
+  private emitEnsuresClause(e: TExpr, guardCandidates: boolean, fnName: string, callerKey: string): QExpr {
+    const body = qParen(this.emitExpr(e));
     if (!guardCandidates) return body;
     const wf = this.candidateGuard(e, new Set(["\\result"]), false, fnName, callerKey);
-    return wf ? `(${wf} and ${body})` : body;
+    return wf ? qBinop("and", wf, body) : body;
   }
 
-  private tryEmitFoldBody(fn: TypedFnInfo): string | null {
+  private tryEmitFoldBody(fn: TypedFnInfo): QExpr | null {
     // Structural folds represent pure mathematical functions; never lower impure bodies (e.g. havoc).
     if (fn.isPure === false) return null;
     return (
@@ -1842,17 +1975,19 @@ class QuintEmitter {
     const prev = this.foldCalls;
     this.foldCalls = calls;
     try {
-      const body = this.tryEmitFoldBody(fn);
+      const body = this.withDefScope(fn.name, fn.params, [], () => this.tryEmitFoldBody(fn));
       return body ? calls : new Set();
+    } catch {
+      return new Set();
     } finally {
       this.foldCalls = prev;
     }
   }
 
-  private extractResultDomain(decl: CallableDecl): string | null {
-    if (decl.returnTy.kind === "bool") return "Set(true, false)";
+  private extractResultDomain(decl: CallableDecl): QExpr | null {
+    if (decl.returnTy.kind === "bool") return qCallGlobal("Set", [qBool(true), qBool(false)]);
     if (decl.returnTy.kind !== "int" && decl.returnTy.kind !== "nat") return null;
-    let fallback: string | null = null;
+    let fallback: QExpr | null = null;
     for (const ens of decl.ensures) {
       const dom = this.extractIntDomain("\\result", ens);
       if (dom) {
@@ -1873,10 +2008,6 @@ class QuintEmitter {
       if (dom) return dom.domain;
     }
     return null;
-  }
-
-  private emitParams(params: TParam[]): string {
-    return params.map(p => `${safeParamName(p.name)}: ${this.emitTy(p.ty)}`).join(", ");
   }
 
   private selectDeclarations(): CallableDecl[] {
@@ -1967,7 +2098,7 @@ class QuintEmitter {
     ]) used.add(b);
     for (const tok of JSON.stringify(this.mod).match(/[A-Za-z_][A-Za-z_0-9]*/g) ?? []) used.add(tok);
     for (const decl of this.callableDecls.values()) {
-      for (const p of decl.params) used.add(safeParamName(p.name));
+      for (const p of decl.params) used.add(sanitizeBinderHint(p.name));
     }
 
     for (const id of [...inputs].sort()) {
@@ -2030,14 +2161,6 @@ class QuintEmitter {
       const merged = [...new Set([...uDeps, ...eDeps])].sort();
       if (merged.length > 0) this.needs.set(`${id}_candidates`, merged);
     }
-  }
-
-  private withInputs(key: string, rest: string, typed = true): string {
-    const extra = (this.needs.get(key) ?? []).map(id => {
-      const { name, ty } = this.params.get(id)!;
-      return typed ? `${name}: ${ty}` : name;
-    });
-    return [...extra, rest].filter(Boolean).join(", ");
   }
 
   private isResultField(e: TExpr): string | null {
@@ -2187,10 +2310,7 @@ class QuintEmitter {
 
   private emitCandidateHelpers(
     fn: TypedFnInfo,
-    paramSig: string,
-    paramCall: string,
     retTy: string,
-    paramRenames: Map<string, string>,
     ensuresEmitted: boolean,
   ): string[] {
     const out: string[] = [];
@@ -2206,15 +2326,7 @@ class QuintEmitter {
     const universeKey = `${fn.name}_universe`;
     const candidatesKey = `${fn.name}_candidates`;
     const ensKey = `${fn.name}_ensures`;
-    const baseUsedNames = this.collectModuleScopeNames();
-    for (const p of fn.params) {
-      baseUsedNames.add(p.name);
-      baseUsedNames.add(safeParamName(p.name));
-    }
-    for (const id of [...(this.needs.get(universeKey) ?? []), ...(this.needs.get(candidatesKey) ?? [])]) {
-      const mp = this.params.get(id);
-      if (mp) baseUsedNames.add(mp.name);
-    }
+    const moduleScope = this.collectModuleScopeNames();
 
     const frozen = this.options.frozenUniverses?.get(fn.name);
     let universeCode: string;
@@ -2256,74 +2368,114 @@ class QuintEmitter {
     } else {
       const fieldExprs = this.extractCandidateFieldExprs(fn, recordDecl);
       const fields = recordDecl.fields!;
-      const usedNames = new Set(baseUsedNames);
-      const exactVar = this.freshLocalName("_exact", usedNames);
-      const startsVar = this.freshLocalName("_starts", usedNames);
-      const baseVar = this.freshLocalName("_b", usedNames);
-      const valVar = this.freshLocalName("_v", usedNames);
 
-      const exactFields = this.withRenames(paramRenames, () =>
-        fields.map(f => `${f.name}: ${this.emitExpr(fieldExprs.get(f.name)!)}`),
-      );
-      const sameTypeParams = fn.params
-        .filter(p => p.ty.kind === "user" && p.ty.name === recordDecl.name)
-        .map(p => safeParamName(p.name));
+      universeCode = this.withDefScope(universeKey, fn.params, [], ({ allBinders, paramBinders }) => {
+        const localOpts = { collisionStyle: "prefix-underscore" as const, avoid: moduleScope };
+        const exactB = this.binders.create("_exact", localOpts);
+        const startsB = this.binders.create("_starts", localOpts);
+        const baseB = this.binders.create("_b", localOpts);
 
-      const startElems = [exactVar, ...sameTypeParams].join(", ");
-      const fieldVariationLines = fields.map((f, idx) => {
-        const inputVals = sameTypeParams.map(p => `${p}.${f.name}`);
-        let trialSet: string;
-        if (f.type!.kind === "bool") {
-          trialSet = "Set(false, true)";
-        } else if (f.type!.kind === "int" || f.type!.kind === "nat") {
-          trialSet = `Set(${[...inputVals, "0", `${baseVar}.${f.name} - 1`, `${baseVar}.${f.name} + 1`].join(", ")})`;
-        } else {
-          trialSet = `Set(${[...inputVals, '""', '"__other__"'].join(", ")})`;
+        const exactFields = fields.map(f => ({
+          name: f.name,
+          value: this.emitExpr(fieldExprs.get(f.name)!),
+        }));
+        const sameTypeBinders = fn.params
+          .map((p, idx) => ({ p, binder: paramBinders[idx] }))
+          .filter(({ p }) => p.ty.kind === "user" && p.ty.name === recordDecl.name)
+          .map(({ binder }) => binder);
+
+        const startElems: QExpr[] = [qVar(exactB), ...sameTypeBinders.map(qVar)];
+        let unionChain: QExpr | null = null;
+        for (let idx = 0; idx < fields.length; idx++) {
+          const f = fields[idx];
+          const inputVals = sameTypeBinders.map(pb => qField(qVar(pb), f.name));
+          let trialSet: QExpr;
+          if (f.type!.kind === "bool") {
+            trialSet = qCallGlobal("Set", [qBool(false), qBool(true)]);
+          } else if (f.type!.kind === "int" || f.type!.kind === "nat") {
+            trialSet = qCallGlobal("Set", [
+              ...inputVals,
+              qInt("0"),
+              qBinop("-", qField(qVar(baseB), f.name), qInt("1"), false),
+              qBinop("+", qField(qVar(baseB), f.name), qInt("1"), false),
+            ]);
+          } else {
+            trialSet = qCallGlobal("Set", [...inputVals, qStr(""), qStr("__other__")]);
+          }
+          const valB = this.binders.create("_v", localOpts);
+          const mapped = qMethod(trialSet, "map", [
+            qLambda([valB], qRecord([{ name: f.name, value: qVar(valB) }], qVar(baseB))),
+          ]);
+          unionChain =
+            idx === 0
+              ? mapped
+              : qMethod(unionChain!, "union", [mapped], { newlineDotIndent: 10 });
         }
-        const mapped = `${trialSet}.map(${valVar} => { ...${baseVar}, ${f.name}: ${valVar} })`;
-        return idx === 0 ? `        ${mapped}` : `          .union(${mapped})`;
-      });
 
-      const universeSig = this.withInputs(universeKey, paramSig);
-      const universeDecl = universeSig
-        ? `  pure def ${fn.name}_universe(${universeSig}): Set[${retTy}] = {`
-        : `  pure val ${fn.name}_universe: Set[${retTy}] = {`;
-      const uLines: string[] = [
-        universeDecl,
-        `    val ${exactVar} = {`,
-        ...exactFields.map((line, i) => `      ${line}${i < exactFields.length - 1 ? "," : ""}`),
-        `    }`,
-        `    val ${startsVar} = Set(${startElems})`,
-        `    ${startsVar}.union(`,
-        `      ${startsVar}.map(${baseVar} =>`,
-        ...fieldVariationLines,
-        `      ).flatten()`,
-        `    )`,
-        `  }`,
-      ];
-      universeCode = uLines.join("\n");
+        const universeBody = qBlock(
+          [
+            { binder: exactB, value: qRecord(exactFields, undefined, 6) },
+            { binder: startsB, value: qCallGlobal("Set", startElems) },
+          ],
+          qMethod(
+            qVar(startsB),
+            "union",
+            [
+              qMethod(
+                qMethod(qVar(startsB), "map", [qLambda([baseB], unionChain!, 8, 6)]),
+                "flatten",
+                [],
+              ),
+            ],
+            { newlineArgsIndent: 6 },
+          ),
+          4,
+        );
+
+        return renderPureDef({
+          kind: "val",
+          name: universeKey,
+          params: allBinders,
+          retTy: `Set[${retTy}]`,
+          clauses: [universeBody],
+          inlineBody: true,
+        }).code;
+      });
 
       const depSet = this.recordLocalCalls(fn.name, "candidates", [...fieldExprs.values()], universeKey);
       localDeps = [...depSet];
     }
 
-    const candUsedNames = new Set(baseUsedNames);
-    const rVar = this.freshLocalName("_r", candUsedNames);
-    const callWithR = paramCall ? `${paramCall}, ${rVar}` : rVar;
-    const candidatesSig = this.withInputs(candidatesKey, paramSig);
-    const candidatesDecl = candidatesSig
-      ? `  pure def ${fn.name}_candidates(${candidatesSig}): Set[${retTy}] =`
-      : `  pure val ${fn.name}_candidates: Set[${retTy}] =`;
-    const universeArgs = this.withInputs(universeKey, paramCall, false);
-    const universeRef = universeArgs ? `${fn.name}_universe(${universeArgs})` : `${fn.name}_universe`;
-    const ensArgs = this.withInputs(ensKey, callWithR, false);
+    const candidatesCode = this.withDefScope(
+      candidatesKey,
+      fn.params,
+      [],
+      ({ allBinders, paramBinders, modelBinders }) => {
+        const rB = this.binders.create("_r", { collisionStyle: "prefix-underscore", avoid: moduleScope });
+        const universeArgs: QExpr[] = [...this.modelArgExprs(universeKey, modelBinders), ...paramBinders.map(qVar)];
+        const universeRef: QExpr =
+          universeArgs.length > 0 ? qCallGlobal(universeKey, universeArgs) : qGlobal(universeKey);
+        const ensArgs: QExpr[] = [
+          ...this.modelArgExprs(ensKey, modelBinders),
+          ...paramBinders.map(qVar),
+          qVar(rB),
+        ];
+        const body = qMethod(universeRef, "filter", [qLambda([rB], qCallGlobal(ensKey, ensArgs))]);
+        return renderPureDef({
+          kind: "val",
+          name: candidatesKey,
+          params: allBinders,
+          retTy: `Set[${retTy}]`,
+          clauses: [body],
+        }).code;
+      },
+    );
 
     out.push(`  // Finite candidate universe derived from ${fn.name}'s LemmaScript contract`);
     out.push(universeCode);
     out.push("");
     out.push(`  // Finite contract-filtered candidates for ${fn.name}`);
-    out.push(candidatesDecl);
-    out.push(`    ${universeRef}.filter(${rVar} => ${ensKey}(${ensArgs}))`);
+    out.push(candidatesCode);
     out.push("");
 
     const modelParams = !this.isScanPass
@@ -2372,13 +2524,10 @@ class QuintEmitter {
     for (const decl of targetDecls) {
       const hasContracts = decl.requires.length > 0 || decl.ensures.length > 0;
       const wantsCandidates = !decl.isExtern && candidateSet.has(decl.name);
-      const paramRenames = new Map<string, string>();
-      for (const p of decl.params) paramRenames.set(p.name, safeParamName(p.name));
 
-      let paramSig: string;
       let retTy: string;
       try {
-        paramSig = this.emitParams(decl.params);
+        for (const p of decl.params) this.emitTy(p.ty);
         retTy = this.emitTy(decl.returnTy);
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
@@ -2389,16 +2538,21 @@ class QuintEmitter {
         }
         continue;
       }
-      const paramCall = decl.params.map(p => safeParamName(p.name)).join(", ");
 
       if (decl.requires.length > 0) {
         try {
-          const reqStr = this.withRenames(paramRenames, () =>
-            decl.requires.map(r => `(${this.emitExpr(r)})`).join(" and "),
-          );
           const reqKey = `${decl.name}_requires`;
-          out.push(this.defHead(reqKey, this.withInputs(reqKey, paramSig), "bool"));
-          out.push(`    ${reqStr}`);
+          const defCode = this.withDefScope(reqKey, decl.params, [], ({ allBinders }) => {
+            const reqClauses = decl.requires.map(r => qParen(this.emitExpr(r)));
+            return renderPureDef({
+              name: reqKey,
+              params: allBinders,
+              retTy: "bool",
+              clauses: reqClauses,
+              clauseJoiner: " and ",
+            }).code;
+          });
+          out.push(defCode);
           out.push("");
           this.emittedRequires.push(decl.name);
           this.emittedSymbols.push({ name: reqKey, kind: "requires predicate" });
@@ -2415,8 +2569,14 @@ class QuintEmitter {
         const defSpec = this.tryExtractDefinitionalSpec(decl.fn);
         if (defSpec) {
           try {
-            const bodyStr = this.withRenames(paramRenames, () => this.emitExpr(defSpec));
-            const defCode = `${this.defHead(decl.name, this.withInputs(decl.name, paramSig), retTy)}\n    ${bodyStr}`;
+            const defCode = this.withDefScope(decl.name, decl.params, [], ({ allBinders }) =>
+              renderPureDef({
+                name: decl.name,
+                params: allBinders,
+                retTy,
+                clauses: [this.emitExpr(defSpec)],
+              }).code,
+            );
             out.push(defCode);
             out.push("");
             this.emittedPureFns.add(decl.name);
@@ -2429,14 +2589,22 @@ class QuintEmitter {
         } else {
           const foldCalls = new Set<string>();
           this.foldCalls = foldCalls;
-          let foldBody: string | null = null;
+          let defCode: string | null = null;
           try {
-            foldBody = this.tryEmitFoldBody(decl.fn);
+            defCode = this.withDefScope(decl.name, decl.params, [], ({ allBinders }) => {
+              const foldBody = this.tryEmitFoldBody(decl.fn!);
+              if (!foldBody) return null;
+              return renderPureDef({
+                name: decl.name,
+                params: allBinders,
+                retTy,
+                clauses: [foldBody],
+              }).code;
+            });
           } finally {
             this.foldCalls = null;
           }
-          if (foldBody) {
-            const defCode = `${this.defHead(decl.name, this.withInputs(decl.name, paramSig), retTy)}\n    ${foldBody}`;
+          if (defCode) {
             out.push(defCode);
             out.push("");
             this.emittedPureFns.add(decl.name);
@@ -2457,28 +2625,35 @@ class QuintEmitter {
 
       let ensuresEmitted = false;
       if (decl.ensures.length > 0) {
-        const resName = this.resultName(decl);
+        const resHint = this.resultName(decl);
         const ensKey = `${decl.name}_ensures`;
         try {
-          const resDomain = this.withRenames(paramRenames, () => this.extractResultDomain(decl));
-          const ensRenames = new Map(paramRenames);
-          ensRenames.set("\\result", resName);
-          const guardCandidates = resDomain !== null || wantsCandidates;
-          const ensStr = this.withRenames(ensRenames, () =>
-            decl.ensures
-              .map(e => this.emitEnsuresClause(e, guardCandidates, decl.name, ensKey))
-              .join(" and\n    "),
+          const { ensCode, hasResultDomain } = this.withDefScope(
+            ensKey,
+            decl.params,
+            [{ sourceName: "\\result", binder: this.binders.create(resHint, { ty: retTy }) }],
+            ({ allBinders }) => {
+              const resDom = this.extractResultDomain(decl);
+              const guardCandidates = resDom !== null || wantsCandidates;
+              const clauses = decl.ensures.map(e => this.emitEnsuresClause(e, guardCandidates, decl.name, ensKey));
+              const { code } = renderPureDef({
+                name: ensKey,
+                params: allBinders,
+                retTy: "bool",
+                clauses,
+                clauseJoiner: " and\n    ",
+              });
+              return { ensCode: code, hasResultDomain: resDom !== null };
+            },
           );
-          const ensParams = paramSig ? `${paramSig}, ${resName}: ${retTy}` : `${resName}: ${retTy}`;
-          out.push(this.defHead(ensKey, this.withInputs(ensKey, ensParams), "bool"));
-          out.push(`    ${ensStr}`);
+          out.push(ensCode);
           out.push("");
           ensuresEmitted = true;
           this.emittedEnsures.push(decl.name);
           this.emittedSymbols.push({ name: ensKey, kind: "ensures predicate" });
           this.recordLocalCalls(decl.name, "ensures", decl.ensures);
 
-          if (resDomain) {
+          if (hasResultDomain) {
             const probe = this.options.explainProbe;
             const validKey = `${decl.name}_valid`;
             if (
@@ -2493,7 +2668,7 @@ class QuintEmitter {
               const probeUsed = this.collectModuleScopeNames();
               for (const p of decl.params) {
                 probeUsed.add(p.name);
-                probeUsed.add(safeParamName(p.name));
+                probeUsed.add(sanitizeBinderHint(p.name));
               }
               for (const id of this.needs.get(validKey) ?? []) {
                 const mp = this.params.get(id);
@@ -2502,68 +2677,153 @@ class QuintEmitter {
               const origEnsName = this.freshLocalName(`__lsq_orig_${decl.name}_ensures`, probeUsed);
               const origValidName = this.freshLocalName(`__lsq_orig_${decl.name}_valid`, probeUsed);
               const mutValidName = this.freshLocalName(`__lsq_mut_${decl.name}_valid`, probeUsed);
-              const origVar = this.freshLocalName("_orig", probeUsed);
-              const mutVar = this.freshLocalName("_mut", probeUsed);
-              const rVar = this.freshLocalName("_r", probeUsed);
+              const probeLocalOpts = { collisionStyle: "prefix-underscore" as const, avoid: probeUsed };
 
               const origDecl: CallableDecl = { ...decl, ensures: probe.originalFn.ensures };
-              const origResName = this.resultName(origDecl, origEnsKey);
-              const origEnsRenames = new Map(paramRenames);
-              origEnsRenames.set("\\result", origResName);
-              const origEnsStr = this.withRenames(origEnsRenames, () =>
-                probe.originalFn.ensures
-                  .map(e => this.emitEnsuresClause(e, true, decl.name, origEnsKey))
-                  .join(" and\n    "),
+              const origResHint = this.resultName(origDecl, origEnsKey);
+              const origEnsCode = this.withDefScope(
+                origEnsKey,
+                decl.params,
+                [{ sourceName: "\\result", binder: this.binders.create(origResHint, { ty: retTy }) }],
+                ({ allBinders }) =>
+                  renderPureDef({
+                    name: origEnsName,
+                    params: allBinders,
+                    retTy: "bool",
+                    clauses: probe.originalFn.ensures.map(e =>
+                      this.emitEnsuresClause(e, true, decl.name, origEnsKey),
+                    ),
+                    clauseJoiner: " and\n    ",
+                  }).code,
               );
               this.recordLocalCalls(decl.name, "ensures", probe.originalFn.ensures, origEnsKey);
 
-              const origEnsParams = paramSig ? `${paramSig}, ${origResName}: ${retTy}` : `${origResName}: ${retTy}`;
-              const callWithProbeR = paramCall ? `${paramCall}, ${rVar}` : rVar;
-              const origValidSig = this.withInputs(origEnsKey, paramSig);
-              const mutValidSig = this.withInputs(ensKey, paramSig);
-              const validSig = this.withInputs(validKey, paramSig);
-              const origValidArgs = this.withInputs(origEnsKey, paramCall, false);
-              const mutValidArgs = this.withInputs(ensKey, paramCall, false);
-              const origValidCall = origValidArgs ? `${origValidName}(${origValidArgs})` : origValidName;
-              const mutValidCall = mutValidArgs ? `${mutValidName}(${mutValidArgs})` : mutValidName;
-              const argsExpr =
-                decl.params.length === 0
-                  ? '"()"'
-                  : decl.params.length === 1
-                    ? safeParamName(decl.params[0].name)
-                    : `(${paramCall})`;
+              const origValidCode = this.withDefScope(
+                origEnsKey,
+                decl.params,
+                [],
+                ({ allBinders, paramBinders, modelBinders }) => {
+                  const resDomQ = this.extractResultDomain(decl)!;
+                  const rB = this.binders.create("_r", probeLocalOpts);
+                  const callArgs = [
+                    ...this.modelArgExprs(origEnsKey, modelBinders),
+                    ...paramBinders.map(qVar),
+                    qVar(rB),
+                  ];
+                  return renderPureDef({
+                    name: origValidName,
+                    params: allBinders,
+                    retTy: "Set[bool]",
+                    clauses: [qMethod(resDomQ, "filter", [qLambda([rB], qCallGlobal(origEnsName, callArgs))])],
+                  }).code;
+                },
+              );
 
-              out.push(this.defHead(origEnsName, this.withInputs(origEnsKey, origEnsParams), "bool"));
-              out.push(`    ${origEnsStr}`);
+              const mutValidCode = this.withDefScope(
+                ensKey,
+                decl.params,
+                [],
+                ({ allBinders, paramBinders, modelBinders }) => {
+                  const resDomQ = this.extractResultDomain(decl)!;
+                  const rB = this.binders.create("_r", probeLocalOpts);
+                  const callArgs = [
+                    ...this.modelArgExprs(ensKey, modelBinders),
+                    ...paramBinders.map(qVar),
+                    qVar(rB),
+                  ];
+                  return renderPureDef({
+                    name: mutValidName,
+                    params: allBinders,
+                    retTy: "Set[bool]",
+                    clauses: [qMethod(resDomQ, "filter", [qLambda([rB], qCallGlobal(ensKey, callArgs))])],
+                  }).code;
+                },
+              );
+
+              const probeValidCode = this.withDefScope(
+                validKey,
+                decl.params,
+                [],
+                ({ allBinders, paramBinders, modelBinders }) => {
+                  const origB = this.binders.create("_orig", probeLocalOpts);
+                  const mutB = this.binders.create("_mut", probeLocalOpts);
+                  const origArgs = [...this.modelArgExprs(origEnsKey, modelBinders), ...paramBinders.map(qVar)];
+                  const mutArgs = [...this.modelArgExprs(ensKey, modelBinders), ...paramBinders.map(qVar)];
+                  const origCall = origArgs.length > 0 ? qCallGlobal(origValidName, origArgs) : qGlobal(origValidName);
+                  const mutCall = mutArgs.length > 0 ? qCallGlobal(mutValidName, mutArgs) : qGlobal(mutValidName);
+                  const argsExpr: QExpr =
+                    paramBinders.length === 0
+                      ? qStr("()")
+                      : paramBinders.length === 1
+                        ? qVar(paramBinders[0])
+                        : qTuple(paramBinders.map(qVar));
+                  const debugTuple = qTuple(
+                    [
+                      qCallGlobal("q::debug", [qStr(`__LSQ_ORIG_${probe.tagToken}__`), qVar(origB)]),
+                      qCallGlobal("q::debug", [qStr(`__LSQ_MUT_${probe.tagToken}__`), qVar(mutB)]),
+                      qCallGlobal("q::debug", [qStr(`__LSQ_ARGS_${probe.tagToken}__`), argsExpr]),
+                      qCallGlobal("q::debug", [qStr(`__LSQ_END_${probe.tagToken}__`), qBool(true)]),
+                    ],
+                    8,
+                  );
+                  const body = qBlock(
+                    [
+                      { binder: origB, value: origCall },
+                      { binder: mutB, value: mutCall },
+                    ],
+                    qIf(
+                      qBinop("!=", qVar(origB), qVar(mutB), false),
+                      qField(debugTuple, "_2"),
+                      qVar(mutB),
+                      false,
+                      6,
+                    ),
+                    4,
+                  );
+                  return renderPureDef({
+                    name: validKey,
+                    params: allBinders,
+                    retTy: "Set[bool]",
+                    clauses: [body],
+                    inlineBody: true,
+                  }).code;
+                },
+              );
+
+              out.push(origEnsCode);
               out.push("");
-              out.push(this.defHead(origValidName, origValidSig, "Set[bool]"));
-              out.push(`    ${resDomain}.filter(${rVar} => ${origEnsName}(${this.withInputs(origEnsKey, callWithProbeR, false)}))`);
+              out.push(origValidCode);
               out.push("");
-              out.push(this.defHead(mutValidName, mutValidSig, "Set[bool]"));
-              out.push(`    ${resDomain}.filter(${rVar} => ${ensKey}(${this.withInputs(ensKey, callWithProbeR, false)}))`);
+              out.push(mutValidCode);
               out.push("");
               out.push(`  // Explain probe: compares original vs mutated ${decl.name}_valid answers`);
-              out.push(`${this.defHead(validKey, validSig, "Set[bool]")} {`);
-              out.push(`    val ${origVar} = ${origValidCall}`);
-              out.push(`    val ${mutVar} = ${mutValidCall}`);
-              out.push(`    if (${origVar} != ${mutVar})`);
-              out.push(`      (`);
-              out.push(`        q::debug("__LSQ_ORIG_${probe.tagToken}__", ${origVar}),`);
-              out.push(`        q::debug("__LSQ_MUT_${probe.tagToken}__", ${mutVar}),`);
-              out.push(`        q::debug("__LSQ_ARGS_${probe.tagToken}__", ${argsExpr}),`);
-              out.push(`        q::debug("__LSQ_END_${probe.tagToken}__", true)`);
-              out.push(`      )._2`);
-              out.push(`    else ${mutVar}`);
-              out.push(`  }`);
+              out.push(probeValidCode);
               out.push("");
               this.emittedOracles.push(decl.name);
               this.emittedSymbols.push({ name: validKey, kind: "oracle" });
             } else {
-              const rBinder = this.validBinderName(decl);
-              const callWithR = paramCall ? `${paramCall}, ${rBinder}` : rBinder;
+              const validCode = this.withDefScope(
+                validKey,
+                decl.params,
+                [],
+                ({ allBinders, paramBinders, modelBinders }) => {
+                  const resDomQ = this.extractResultDomain(decl)!;
+                  const rB = this.binders.create("_r");
+                  const callArgs = [
+                    ...this.modelArgExprs(ensKey, modelBinders),
+                    ...paramBinders.map(qVar),
+                    qVar(rB),
+                  ];
+                  return renderPureDef({
+                    name: validKey,
+                    params: allBinders,
+                    retTy: `Set[${retTy}]`,
+                    clauses: [qMethod(resDomQ, "filter", [qLambda([rB], qCallGlobal(ensKey, callArgs))])],
+                  }).code;
+                },
+              );
               out.push(`  // Nondeterministic oracle: ALL return values permitted by ${decl.name}'s LemmaScript contract`);
-              out.push(this.defHead(validKey, this.withInputs(validKey, paramSig), `Set[${retTy}]`));
-              out.push(`    ${resDomain}.filter(${rBinder} => ${ensKey}(${this.withInputs(ensKey, callWithR, false)}))`);
+              out.push(validCode);
               out.push("");
               this.emittedOracles.push(decl.name);
               this.emittedSymbols.push({ name: validKey, kind: "oracle" });
@@ -2579,7 +2839,7 @@ class QuintEmitter {
 
       if (wantsCandidates && decl.fn) {
         try {
-          out.push(...this.emitCandidateHelpers(decl.fn, paramSig, paramCall, retTy, paramRenames, ensuresEmitted));
+          out.push(...this.emitCandidateHelpers(decl.fn, retTy, ensuresEmitted));
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
           this.diagnostics.push({ severity: "error", fn: decl.name, section: "candidates", message: msg });
