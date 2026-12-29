@@ -31,7 +31,7 @@ If an implementation uses complex recursion or loops (such as a search loop or C
 | TypeScript / LemmaScript | Generated Quint | Notes |
 |---|---|---|
 | `boolean` | `bool` | Exact match. |
-| `number` (integer / `nat`) and `bigint` | `int` | Quint `int` is arbitrary-precision mathematical integer, matching LemmaScript’s `int` and `bigint`. |
+| `number` (integer / `nat`) and `bigint` | `int` | Quint `int` is arbitrary-precision mathematical integer, matching LemmaScript’s `int` and `bigint`. For `nat` binders, return types, and record candidate fields, enumeration filters values to `>= 0` (and a lone upper bound closes `[0, hi]`). |
 | `string` and string literal unions (`"a" \| "b"`) | `str` | String unions erase to `str` in Quint. |
 | `T[]` | `List[T]` | Ordered sequence. |
 | `Set<T>` | `Set[T]` | Finite set. |
@@ -115,10 +115,10 @@ Quint protocol specs often call pure helpers (like `isFreeBlock`, `stampGe`, `co
 - **Path B — Verified Structural List Folds (requires `--bodies`):**
   If there is no definitional contract, the emitter checks whether `fn`’s TypeScript body matches one of five exact, strictly verified structural recursion schemas—and rejects (fails closed) if *any* argument, base case, or variable reference deviates:
   1. **List-sum fold** (`countFree`, `countHeldBy`, `countVotesFor`, `sumActiveVotes`): base `xs.length === 0 => base`, recursive step `term(xs[0]) + fn(xs.slice(1), unchanged...)` → `xs.foldl(base, (_acc, _el) => _acc + term)`.
-  2. **First-match scan** (`firstActiveChoice`): base `xs.length === 0 => base`, `if (cond(h)) return val(h); return fn(xs.slice(1), unchanged...)` → `xs.foldl({ _found: false, _val: base }, (_acc, h) => if (_acc._found) _acc else if (cond) { _found: true, _val: val } else _acc)._val` (unconditionally sound even if `val` can equal `base`).
+  2. **First-match scan** (`firstActiveChoice`): base `xs.length === 0 => base`, `if (cond(h)) return val(h); return fn(xs.slice(1), unchanged...)` → `{ val _hit = xs.foldl([], (_acc, h) => if (_acc.length() > 0) _acc else if (cond) [val] else _acc); if (_hit.length() > 0) _hit[0] else base }` (unconditionally sound even if `val` can equal `base`, and only evaluates `base` on a miss).
   3. **Repeat-list constructor** (`makeFreeSeats`, `repeatVal`): base `n === 0 => []`, recursive step `[elem, ...fn(n - 1, unchanged...)]` (where `elem` doesn’t depend on `n`) → `range(0, n).foldl([], (_acc, _i) => _acc.append(elem))`.
   4. **Structural list map** (`confirmSeats`, `releaseSeats`, `reclaimExpired`): base `xs.length === 0 => []`, `const h = xs[0]; const rest = fn(xs.slice(1), unchanged...)`, pure element branches returning `[expr(h), ...rest]` → `xs.foldl([], (_acc, h) => _acc.append(...))`.
-  5. **Index-range slice update** (`holdBlock`): base `xs.length === 0 => []`, `start === 0` replaces `k` elements with constant `newElem` via `fn(xs.slice(1), 0, k - 1, unchanged...)`, else preserves `xs[0]` via `fn(xs.slice(1), start - 1, k, unchanged...)` → `range(0, xs.length()).foldl([], ...)`.
+  5. **Index-range slice update** (`holdBlock`): base `xs.length === 0 => []`, `start === 0` replaces `k` elements with constant `newElem` via `fn(xs.slice(1), 0, k - 1, unchanged...)`, else preserves `xs[0]` via `fn(xs.slice(1), start - 1, k, unchanged...)` → `range(0, xs.length()).foldl([], (_acc, _i) => if (0 <= start and start <= _i and (k < 0 or _i < start + k)) _acc.append(newElem) else _acc.append(xs[_i]))` (exact for signed `start` and `k`).
 
 If a function matches neither Path A nor Path B (e.g., `mergeCell` or recursive `lookup`/`merge` in Folio, or `findContiguous` in Quintet), no body-based `pure def` is emitted.
 

@@ -361,3 +361,102 @@ export function guardedChoice(xs: number[]): number {
   assert.ok(res.emitted.ensures.includes("guardedChoice"));
   assert.ok(!res.emitted.oracles.includes("guardedChoice"));
 });
+
+test("generated binders preserve the meaning of source parameters", t => {
+  checkOracle(t, String.raw`
+export function arrayHas(xs: number[], _idx: number): boolean {
+  //@ ensures \result === xs.includes(_idx)
+  return xs.includes(_idx);
+}
+export function arrayHasIn(xs: number[], _idx: number): boolean {
+  //@ ensures \result === (_idx in xs)
+  return xs.includes(_idx);
+}
+export function firstOrElse(xs: number[], _el: number): number {
+  //@ decreases xs.length
+  if (xs.length === 0) return _el;
+  if (xs[0] > 0) return xs[0];
+  return firstOrElse(xs.slice(1), _el);
+}
+export function firstOrElseColliding(xs: number[], _acc: number, _h: number, _hit: number): number {
+  //@ decreases xs.length
+  if (xs.length === 0) return _acc + _h + _hit;
+  if (xs[0] > _h) return xs[0] + _acc;
+  return firstOrElseColliding(xs.slice(1), _acc, _h, _hit);
+}
+export function sumWithCollidingParams(xs: number[], _acc: number, _el: number): number {
+  //@ decreases xs.length
+  if (xs.length === 0) return _acc;
+  return (xs[0] + _el) + sumWithCollidingParams(xs.slice(1), _acc, _el);
+}
+export function repeatWithCollidingParams(n: number, _acc: number, _i: number): number[] {
+  //@ requires n >= 0
+  //@ decreases n
+  if (n === 0) return [];
+  return [_acc + _i, ...repeatWithCollidingParams(n - 1, _acc, _i)];
+}
+export function mapWithCollidingParams(xs: number[], _acc: number): number[] {
+  //@ decreases xs.length
+  if (xs.length === 0) return [];
+  const h = xs[0];
+  const rest = mapWithCollidingParams(xs.slice(1), _acc);
+  return [h + _acc, ...rest];
+}
+export function sliceWithCollidingParams(xs: number[], _i: number, _acc: number, v: number): number[] {
+  //@ decreases xs.length
+  if (xs.length === 0) return [];
+  if (_i === 0) {
+    if (_acc === 0) return xs;
+    return [v, ...sliceWithCollidingParams(xs.slice(1), 0, _acc - 1, v)];
+  }
+  return [xs[0], ...sliceWithCollidingParams(xs.slice(1), _i - 1, _acc, v)];
+}
+export function forallReservedShadow(xs: number[], _item: number): boolean {
+  //@ ensures \result === forall(item, 0 <= item && item < xs.length ==> xs[item] === _item)
+  return xs.every(x => x === _item);
+}
+`, `
+  run includesTest = arrayHas_valid([7], 7) == Set(true) and arrayHasIn_valid([7], 7) == Set(true)
+  run headTest = firstOrElse([8], 0) == 8 and firstOrElse([-1], 9) == 9
+  run firstCollideTest = firstOrElseColliding([10], 2, 5, 3) == 12 and firstOrElseColliding([1], 2, 5, 3) == 10
+  run sumCollideTest = sumWithCollidingParams([1, 2], 10, 5) == 23
+  run repeatCollideTest = repeatWithCollidingParams(2, 3, 4) == [7, 7]
+  run mapCollideTest = mapWithCollidingParams([1, 2], 10) == [11, 12]
+  run sliceCollideTest = sliceWithCollidingParams([1, 2, 3], 1, 1, 9) == [1, 9, 3]
+  run reservedQuantTest = forallReservedShadow_valid([4, 4], 4) == Set(true) and forallReservedShadow_valid([4, 5], 4) == Set(false)
+`);
+});
+
+test("slice updates with signed arguments follow the recursive zero tests", t => {
+  checkOracle(t, String.raw`
+export function paint(xs: number[], start: number, k: number): number[] {
+  //@ decreases xs.length
+  if (xs.length === 0) return [];
+  if (start === 0) {
+    if (k === 0) return xs;
+    return [9, ...paint(xs.slice(1), 0, k - 1)];
+  }
+  return [xs[0], ...paint(xs.slice(1), start - 1, k)];
+}
+`, `
+  run negativeStartTest = paint([1, 2], -1, 2) == [1, 2] and paint([1, 2], -1, -1) == [1, 2]
+  run negativeCountTest = paint([1, 2], 0, -1) == [9, 9] and paint([1, 2, 3], 1, -1) == [1, 9, 9]
+  run zeroAndPosTest = paint([1, 2, 3], 1, 0) == [1, 2, 3] and paint([1, 2, 3], 1, 1) == [1, 9, 3]
+`);
+});
+
+test("first-match folds only evaluate the fallback on a miss", t => {
+  checkOracle(t, String.raw`
+export function firstPositive(xs: number[], fallback: number[]): number {
+  //@ requires (xs.length > 0 && xs[0] > 0) || fallback.length > 0
+  //@ decreases xs.length
+  if (xs.length === 0) return fallback[0];
+  const h = xs[0];
+  if (h > 0) return h;
+  return firstPositive(xs.slice(1), fallback);
+}
+`, `
+  run hitTest = firstPositive_requires([5], []) and firstPositive([5], []) == 5
+  run missTest = firstPositive([-2], [3]) == 3 and firstPositive([], [4]) == 4
+`);
+});

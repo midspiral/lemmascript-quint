@@ -1007,6 +1007,69 @@ class QuintEmitter {
     };
   }
 
+  private freshBinder(base: string, used: Set<string>): string {
+    if (!used.has(base) && !QUINT_RESERVED.has(base)) {
+      used.add(base);
+      return base;
+    }
+    for (let i = 0; ; i++) {
+      const cand = `${base}${i}`;
+      if (!used.has(cand) && !QUINT_RESERVED.has(cand)) {
+        used.add(cand);
+        return cand;
+      }
+    }
+  }
+
+  private freshExprBinder(base: string, emittedSubexprs: string[]): string {
+    const used = new Set<string>(QUINT_RESERVED);
+    for (const s of emittedSubexprs) {
+      for (const tok of s.match(/[A-Za-z_][A-Za-z_0-9]*/g) ?? []) used.add(tok);
+    }
+    return this.freshBinder(base, used);
+  }
+
+  private quantifierBinderName(v: string): string {
+    const used = new Set<string>(QUINT_RESERVED);
+    for (const frame of this.renameStack) {
+      for (const [orig, renamed] of frame) {
+        if (orig !== v) used.add(renamed);
+      }
+    }
+    for (const mp of this.params.values()) used.add(mp.name);
+    return this.freshBinder(safeParamName(v), used);
+  }
+
+  private foldUsedNames(fn: TypedFnInfo, exprs: TExpr[], extraNames: string[] = []): Set<string> {
+    const used = new Set<string>(QUINT_RESERVED);
+    for (const p of fn.params) {
+      used.add(p.name);
+      used.add(safeParamName(p.name));
+    }
+    for (const id of this.needs.get(fn.name) ?? []) {
+      const mp = this.params.get(id);
+      if (mp) used.add(mp.name);
+    }
+    for (const name of extraNames) {
+      used.add(name);
+      used.add(safeParamName(name));
+    }
+    for (const expr of exprs) {
+      this.visitExpr(expr, node => {
+        if (node.kind === "var") {
+          const n = node.name as string;
+          used.add(n);
+          used.add(safeParamName(n));
+        } else if (node.kind === "forall" || node.kind === "exists") {
+          const v = node.var as string;
+          used.add(v);
+          used.add(safeParamName(v));
+        }
+      });
+    }
+    return used;
+  }
+
   private quantifierDomain(v: string, guard: TExpr, ty: Ty): ExtractedDomain | null {
     const natural = ty?.kind === "nat";
     const dom = this.extractIntDomain(v, guard, natural) ?? this.extractCollectionDomain(v, guard);
@@ -1018,7 +1081,7 @@ class QuintEmitter {
   }
 
   private emitQuantifier(kind: "forall" | "exists", v: string, body: TExpr, ty: Ty): string {
-    const qv = safeParamName(v);
+    const qv = this.quantifierBinderName(v);
     if (kind === "forall" && body.kind === "binop" && body.op === "==>") {
       const dom = this.quantifierDomain(v, body.left as TExpr, ty);
       if (dom) {
@@ -1079,7 +1142,10 @@ class QuintEmitter {
           const r = this.emitExpr(right);
           if (right.ty?.kind === "set") return `${l}.in(${r})`;
           if (right.ty?.kind === "map") return `${l}.in(${r}.keys())`;
-          if (right.ty?.kind === "array") return `${r}.indices().exists(_idx => (${r}[_idx] == ${l}))`;
+          if (right.ty?.kind === "array") {
+            const idxVar = this.freshExprBinder("_idx", [r, l]);
+            return `${r}.indices().exists(${idxVar} => (${r}[${idxVar}] == ${l}))`;
+          }
           throw new Error(`Unsupported 'in' target type '${right.ty?.kind}' in Quint contract emitter`);
         }
         const op = Object.hasOwn(QUINT_BINOPS, e.op as string) ? QUINT_BINOPS[e.op as string] : undefined;
@@ -1129,7 +1195,8 @@ class QuintEmitter {
           }
           if ((bid === "array.includes" || (obj.ty?.kind === "array" && method === "includes")) && rawArgs.length === 1) {
             const needle = this.emitExpr(rawArgs[0]);
-            return `${objStr}.indices().exists(_idx => (${objStr}[_idx] == ${needle}))`;
+            const idxVar = this.freshExprBinder("_idx", [objStr, needle]);
+            return `${objStr}.indices().exists(${idxVar} => (${objStr}[${idxVar}] == ${needle}))`;
           }
         }
         const args = rawArgs.map(a => this.emitExpr(a)).join(", ");
@@ -1202,7 +1269,7 @@ class QuintEmitter {
   private rewriteHeadStrict(e: TExpr, xsName: string, fnName: string): TExpr | null {
     const rewrite = (node: TExpr): TExpr | null => {
       if (node.kind === "index" && this.isVarNamed(node.obj as TExpr, xsName) && this.isNumLit(node.idx as TExpr, 0)) {
-        return { kind: "var", name: "_el", ty: node.ty ?? { kind: "unknown" } };
+        return { kind: "var", name: "\\head", ty: node.ty ?? { kind: "unknown" } };
       }
       if (node.kind === "var") {
         if (node.name === xsName || node.name === fnName) return null;
@@ -1326,7 +1393,6 @@ class QuintEmitter {
     const matchCondRaw = branchStmt.cond as TExpr;
     const matchValRaw = ((branchStmt.then as TStmt[])[0] as Extract<TStmt, { kind: "return" }>).value;
 
-    const elemName = headAlias ?? "_h";
     const cond = headAlias
       ? (!this.mentionsVar(matchCondRaw, xsName) && !this.mentionsVar(matchCondRaw, fn.name) ? matchCondRaw : null)
       : this.rewriteHeadStrict(matchCondRaw, xsName, fn.name);
@@ -1337,16 +1403,41 @@ class QuintEmitter {
 
     const paramRenames: Record<string, string> = {};
     for (const p of fn.params) paramRenames[p.name] = safeParamName(p.name);
-    paramRenames[elemName] = safeParamName(elemName);
+
+    const used = this.foldUsedNames(fn, [baseExpr, cond, val], headAlias ? [headAlias] : []);
+    const hitVar = this.freshBinder("_hit", used);
+    const accVar = this.freshBinder("_acc", used);
+    let elemParam: string;
+    if (headAlias !== null) {
+      const otherUsed = new Set<string>(QUINT_RESERVED);
+      for (const p of fn.params) {
+        if (p.name !== headAlias || this.mentionsVar(baseExpr, p.name)) {
+          otherUsed.add(safeParamName(p.name));
+        }
+      }
+      for (const id of this.needs.get(fn.name) ?? []) {
+        const mp = this.params.get(id);
+        if (mp) otherUsed.add(mp.name);
+      }
+      otherUsed.add(hitVar);
+      otherUsed.add(accVar);
+      elemParam = this.freshBinder(safeParamName(headAlias), otherUsed);
+    } else {
+      elemParam = this.freshBinder("_h", used);
+    }
 
     try {
-      return this.withRenames(paramRenames, () => {
-        const baseStr = this.emitExpr(baseExpr);
-        const condStr = this.emitExpr(cond);
-        const valStr = this.emitExpr(val);
-        const elemParam = safeParamName(elemName);
-        return `${safeParamName(xsName)}.foldl({ _found: false, _val: ${baseStr} }, (_acc, ${elemParam}) => if (_acc._found) _acc else if (${condStr}) { _found: true, _val: ${valStr} } else _acc)._val`;
-      });
+      const baseStr = this.withRenames(paramRenames, () => this.emitExpr(baseExpr));
+      const bodyRenames: Record<string, string> = {
+        ...paramRenames,
+        [headAlias ?? "\\head"]: elemParam,
+      };
+      const { condStr, valStr } = this.withRenames(bodyRenames, () => ({
+        condStr: this.emitExpr(cond),
+        valStr: this.emitExpr(val),
+      }));
+      const xsParam = safeParamName(xsName);
+      return `{\n      val ${hitVar} = ${xsParam}.foldl([], (${accVar}, ${elemParam}) => if (${accVar}.length() > 0) ${accVar} else if (${condStr}) [${valStr}] else ${accVar})\n      if (${hitVar}.length() > 0) ${hitVar}[0] else ${baseStr}\n    }`;
     } catch {
       return null;
     }
@@ -1401,18 +1492,41 @@ class QuintEmitter {
 
     const paramRenames: Record<string, string> = {};
     for (const p of fn.params) paramRenames[p.name] = safeParamName(p.name);
+    const used = this.foldUsedNames(
+      fn,
+      [baseExpr, ...lets.map(l => l.init), rewrittenTerm],
+      lets.map(l => l.name),
+    );
+    const accVar = this.freshBinder("_acc", used);
+    const elemVar = this.freshBinder("_el", used);
 
     try {
-      return this.withRenames(paramRenames, () => {
-        const baseStr = this.emitExpr(baseExpr);
-        const letLines = lets.map(l => `      val ${safeParamName(l.name)} = ${this.emitExpr(l.init)}`);
-        const termStr = this.emitExpr(rewrittenTerm);
-        const xsParam = safeParamName(xsName);
-        if (letLines.length === 0) {
-          return `${xsParam}.foldl(${baseStr}, (_acc, _el) => _acc + (${termStr}))`;
-        }
-        return `${xsParam}.foldl(${baseStr}, (_acc, _el) => {\n${letLines.join("\n")}\n      _acc + (${termStr})\n    })`;
-      });
+      const baseStr = this.withRenames(paramRenames, () => this.emitExpr(baseExpr));
+      const bodyRenames: Record<string, string> = {
+        ...paramRenames,
+        "\\head": elemVar,
+      };
+      const letUsed = new Set<string>(QUINT_RESERVED);
+      for (const p of fn.params) letUsed.add(safeParamName(p.name));
+      for (const id of this.needs.get(fn.name) ?? []) {
+        const mp = this.params.get(id);
+        if (mp) letUsed.add(mp.name);
+      }
+      letUsed.add(accVar);
+      letUsed.add(elemVar);
+      const letLines: string[] = [];
+      for (const l of lets) {
+        const initStr = this.withRenames(bodyRenames, () => this.emitExpr(l.init));
+        const localName = this.freshBinder(safeParamName(l.name), letUsed);
+        bodyRenames[l.name] = localName;
+        letLines.push(`      val ${localName} = ${initStr}`);
+      }
+      const termStr = this.withRenames(bodyRenames, () => this.emitExpr(rewrittenTerm));
+      const xsParam = safeParamName(xsName);
+      if (letLines.length === 0) {
+        return `${xsParam}.foldl(${baseStr}, (${accVar}, ${elemVar}) => ${accVar} + (${termStr}))`;
+      }
+      return `${xsParam}.foldl(${baseStr}, (${accVar}, ${elemVar}) => {\n${letLines.join("\n")}\n      ${accVar} + (${termStr})\n    })`;
     } catch {
       return null;
     }
@@ -1462,10 +1576,13 @@ class QuintEmitter {
     if (!elem || this.mentionsVar(elem, nName) || this.mentionsVar(elem, fn.name)) return null;
     const paramRenames: Record<string, string> = {};
     for (const p of fn.params) paramRenames[p.name] = safeParamName(p.name);
+    const used = this.foldUsedNames(fn, [elem]);
+    const accVar = this.freshBinder("_acc", used);
+    const idxVar = this.freshBinder("_i", used);
     const nParam = safeParamName(nName);
     try {
       return this.withRenames(paramRenames, () =>
-        `range(0, ${nParam}).foldl([], (_acc, _i) => _acc.append(${this.emitExpr(elem)}))`,
+        `range(0, ${nParam}).foldl([], (${accVar}, ${idxVar}) => ${accVar}.append(${this.emitExpr(elem)}))`,
       );
     } catch {
       return null;
@@ -1543,7 +1660,23 @@ class QuintEmitter {
 
     const paramRenames: Record<string, string> = {};
     for (const p of fn.params) paramRenames[p.name] = safeParamName(p.name);
-    paramRenames[headAlias] = safeParamName(headAlias);
+    const used = this.foldUsedNames(
+      fn,
+      [defaultElem, ...branches.flatMap(b => [b.cond, b.elem])],
+      [headAlias],
+    );
+    const accVar = this.freshBinder("_acc", used);
+    const otherUsed = new Set<string>(QUINT_RESERVED);
+    for (const p of fn.params) {
+      if (p.name !== headAlias) otherUsed.add(safeParamName(p.name));
+    }
+    for (const id of this.needs.get(fn.name) ?? []) {
+      const mp = this.params.get(id);
+      if (mp) otherUsed.add(mp.name);
+    }
+    otherUsed.add(accVar);
+    const elemParam = this.freshBinder(safeParamName(headAlias), otherUsed);
+    paramRenames[headAlias] = elemParam;
 
     try {
       return this.withRenames(paramRenames, () => {
@@ -1551,7 +1684,7 @@ class QuintEmitter {
         for (let b = branches.length - 1; b >= 0; b--) {
           exprStr = `(if (${this.emitExpr(branches[b].cond)}) ${this.emitExpr(branches[b].elem)} else ${exprStr})`;
         }
-        return `${safeParamName(xsName)}.foldl([], (_acc, ${safeParamName(headAlias!)}) => _acc.append(${exprStr}))`;
+        return `${safeParamName(xsName)}.foldl([], (${accVar}, ${elemParam}) => ${accVar}.append(${exprStr}))`;
       });
     } catch {
       return null;
@@ -1636,12 +1769,15 @@ class QuintEmitter {
 
     const paramRenames: Record<string, string> = {};
     for (const p of fn.params) paramRenames[p.name] = safeParamName(p.name);
+    const used = this.foldUsedNames(fn, [newElem]);
+    const accVar = this.freshBinder("_acc", used);
+    const idxVar = this.freshBinder("_i", used);
     try {
       return this.withRenames(paramRenames, () => {
         const xsP = safeParamName(xsName);
         const stP = safeParamName(startName);
         const kP = safeParamName(kName);
-        return `range(0, ${xsP}.length()).foldl([], (_acc, _i) => if (${stP} <= _i and _i < ${stP} + ${kP}) _acc.append(${this.emitExpr(newElem)}) else _acc.append(${xsP}[_i]))`;
+        return `range(0, ${xsP}.length()).foldl([], (${accVar}, ${idxVar}) => if (0 <= ${stP} and ${stP} <= ${idxVar} and (${kP} < 0 or ${idxVar} < ${stP} + ${kP})) ${accVar}.append(${this.emitExpr(newElem)}) else ${accVar}.append(${xsP}[${idxVar}]))`;
       });
     } catch {
       return null;
@@ -1790,7 +1926,7 @@ class QuintEmitter {
         const factored = this.factorQuantifierGuard(e);
         if (factored) return this.candidateGuard(factored, tracked, controlDep, fnName, callerKey);
         const v = e.var as string;
-        const qv = safeParamName(v);
+        const qv = this.quantifierBinderName(v);
         const body = e.body as TExpr;
         let guard: TExpr;
         let concl: TExpr | null = null;
@@ -1985,7 +2121,7 @@ class QuintEmitter {
 
     const used = new Set<string>(QUINT_RESERVED);
     for (const b of [
-      "res", "_res", "_r", "_acc", "_el", "_i", "_h", "_idx", "_s",
+      "res", "_res", "_r", "_acc", "_el", "_i", "_h", "_hit", "_idx", "_s",
       "_exact", "_starts", "_b", "_v", "_orig", "_mut",
     ]) used.add(b);
     for (const tok of JSON.stringify(this.mod).match(/[A-Za-z_][A-Za-z_0-9]*/g) ?? []) used.add(tok);
