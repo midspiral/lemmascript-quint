@@ -1070,10 +1070,22 @@ class QuintEmitter {
     };
   }
 
-  private emitQuantifier(kind: "forall" | "exists", v: string, body: TExpr): QExpr {
+  private quantifierDomain(v: string, guard: TExpr, ty: Ty): ExtractedDomain | null {
+    const dom = this.extractIntDomain(v, guard) ?? this.extractCollectionDomain(v, guard);
+    if (!dom || ty?.kind !== "nat") return dom;
+    // Quint represents `nat` as `int`; restrict discovered domains to `>= 0`
+    // using a hygienic binder shared by both emission and definedness checks.
+    const natB = this.binders.create("_nat");
+    return {
+      ...dom,
+      domain: qMethod(dom.domain, "filter", [qLambda([natB], qBinop(">=", qVar(natB), qInt("0"), false))]),
+    };
+  }
+
+  private emitQuantifier(kind: "forall" | "exists", v: string, body: TExpr, ty: Ty): QExpr {
     const qBinder = this.binders.create(v);
     if (kind === "forall" && body.kind === "binop" && body.op === "==>") {
-      const dom = this.extractIntDomain(v, body.left as TExpr) ?? this.extractCollectionDomain(v, body.left as TExpr);
+      const dom = this.quantifierDomain(v, body.left as TExpr, ty);
       if (dom) {
         const rhs = this.withScope({ [v]: qBinder }, () => {
           const concl = this.emitExpr(body.right as TExpr);
@@ -1085,7 +1097,7 @@ class QuintEmitter {
       }
     }
     if (kind === "exists") {
-      const dom = this.extractIntDomain(v, body) ?? this.extractCollectionDomain(v, body);
+      const dom = this.quantifierDomain(v, body, ty);
       if (dom) {
         const pred = this.withScope({ [v]: qBinder }, () => {
           if (dom.extra.length === 0) return qBool(true);
@@ -1243,7 +1255,7 @@ class QuintEmitter {
       case "exists": {
         const factored = this.factorQuantifierGuard(e);
         if (factored) return this.emitExpr(factored);
-        return this.emitQuantifier(e.kind, e.var as string, e.body as TExpr);
+        return this.emitQuantifier(e.kind, e.var as string, e.body as TExpr, e.varTy as Ty);
       }
       default:
         throw new Error(`Unsupported expression kind in Quint contract emitter: ${e.kind}`);
@@ -1907,7 +1919,7 @@ class QuintEmitter {
         } else {
           guard = body;
         }
-        const dom = this.extractIntDomain(v, guard) ?? this.extractCollectionDomain(v, guard);
+        const dom = this.quantifierDomain(v, guard, e.varTy as Ty);
         if (!dom) return null;
         const domWf = this.combineAnd(dom.domExprs.map(de => this.candidateGuard(de, tracked, controlDep, fnName, callerKey)));
         const domMentionsTracked = dom.domExprs.some(de => this.exprMentionsAny(de, tracked));
@@ -2096,7 +2108,7 @@ class QuintEmitter {
 
     const used = new Set<string>(QUINT_RESERVED);
     for (const b of [
-      "res", "_res", "_r", "_acc", "_el", "_i", "_h", "_idx", "_s",
+      "res", "_res", "_r", "_acc", "_el", "_i", "_h", "_idx", "_s", "_nat",
       "_exact", "_starts", "_b", "_v", "_orig", "_mut",
     ]) used.add(b);
     for (const tok of JSON.stringify(this.mod).match(/[A-Za-z_][A-Za-z_0-9]*/g) ?? []) used.add(tok);
@@ -2402,6 +2414,12 @@ class QuintEmitter {
               qBinop("-", qField(qVar(baseB), f.name), qInt("1"), false),
               qBinop("+", qField(qVar(baseB), f.name), qInt("1"), false),
             ]);
+            if (f.type!.kind === "nat") {
+              const natB = this.binders.create("_nat", localOpts);
+              trialSet = qMethod(trialSet, "filter", [
+                qLambda([natB], qBinop(">=", qVar(natB), qInt("0"), false)),
+              ]);
+            }
           } else {
             trialSet = qCallGlobal("Set", [...inputVals, qStr(""), qStr("__other__")]);
           }
@@ -2817,11 +2835,15 @@ class QuintEmitter {
                     ...paramBinders.map(qVar),
                     qVar(rB),
                   ];
+                  const ensCall = qCallGlobal(ensKey, callArgs);
+                  const filterBody = decl.returnTy.kind === "nat"
+                    ? qBinop("and", qBinop("<=", qInt("0"), qVar(rB)), ensCall, false)
+                    : ensCall;
                   return renderPureDef({
                     name: validKey,
                     params: allBinders,
                     retTy: `Set[${retTy}]`,
-                    clauses: [qMethod(resDomQ, "filter", [qLambda([rB], qCallGlobal(ensKey, callArgs))])],
+                    clauses: [qMethod(resDomQ, "filter", [qLambda([rB], filterBody)])],
                   }).code;
                 },
               );
