@@ -727,10 +727,10 @@ class QuintEmitter {
     return true;
   }
 
-  private extractIntDomain(v: string, guard: TExpr): ExtractedDomain | null {
+  private extractIntDomain(v: string, guard: TExpr, natural = false): ExtractedDomain | null {
     if (guard.kind === "binop" && guard.op === "||") {
-      const d1 = this.extractIntDomain(v, guard.left as TExpr);
-      const d2 = this.extractIntDomain(v, guard.right as TExpr);
+      const d1 = this.extractIntDomain(v, guard.left as TExpr, natural);
+      const d2 = this.extractIntDomain(v, guard.right as TExpr, natural);
       if (d1 && d2) {
         // Never hoist a potentially partial domain expression out of a disjunction
         // branch where the other branch or a local conjunct may guard its preconditions.
@@ -827,6 +827,9 @@ class QuintEmitter {
         }
         // Stop as soon as a complete [lo, hi] range is established so later
         // conjuncts (e.g. `i === lastIndex(xs)`) are never hoisted ahead of it.
+        // For nat, even a lone upper bound closes the range. A later
+        // equality may be partial and the range may already be empty.
+        if (natural && hi !== null && lo === null) lo = "0";
         if (lo !== null && hi !== null) break;
       }
     }
@@ -976,6 +979,15 @@ class QuintEmitter {
       prefixParts = parts.slice(0, firstUse);
       restParts = parts.slice(firstUse);
     } else if (firstUse === 0 && parts.length >= 3 && this.isTotalOneSidedIntBound(parts[0], v)) {
+      // For nat an upper bound may leave no values. Keep any partial
+      // suffix inside the quantifier in that case.
+      if ((e.varTy as Ty)?.kind === "nat") {
+        const bound = parts[0] as Extract<TExpr, { kind: "binop" }>;
+        const upper = this.isVarNamed(bound.left, v)
+          ? bound.op === "<" || bound.op === "<="
+          : bound.op === ">" || bound.op === ">=";
+        if (upper) return null;
+      }
       const nextUse = parts.findIndex((p, idx) => idx > 0 && this.mentionsVar(p, v));
       if (nextUse <= 1) return null;
       prefixParts = parts.slice(1, nextUse);
@@ -995,10 +1007,20 @@ class QuintEmitter {
     };
   }
 
-  private emitQuantifier(kind: "forall" | "exists", v: string, body: TExpr): string {
+  private quantifierDomain(v: string, guard: TExpr, ty: Ty): ExtractedDomain | null {
+    const natural = ty?.kind === "nat";
+    const dom = this.extractIntDomain(v, guard, natural) ?? this.extractCollectionDomain(v, guard);
+    if (!dom || !natural) return dom;
+    // Covers points, explicit negative lower bounds, unions and membership.
+    // Both the actual predicate and its definedness guard use this domain.
+    const i = safeParamName(v);
+    return { ...dom, domain: `${dom.domain}.filter(${i} => ${i} >= 0)` };
+  }
+
+  private emitQuantifier(kind: "forall" | "exists", v: string, body: TExpr, ty: Ty): string {
     const qv = safeParamName(v);
     if (kind === "forall" && body.kind === "binop" && body.op === "==>") {
-      const dom = this.extractIntDomain(v, body.left as TExpr) ?? this.extractCollectionDomain(v, body.left as TExpr);
+      const dom = this.quantifierDomain(v, body.left as TExpr, ty);
       if (dom) {
         const rhs = this.withRenames({ [v]: qv }, () => {
           const concl = this.emitExpr(body.right as TExpr);
@@ -1010,7 +1032,7 @@ class QuintEmitter {
       }
     }
     if (kind === "exists") {
-      const dom = this.extractIntDomain(v, body) ?? this.extractCollectionDomain(v, body);
+      const dom = this.quantifierDomain(v, body, ty);
       if (dom) {
         const pred = this.withRenames({ [v]: qv }, () => {
           if (dom.extra.length === 0) return "true";
@@ -1154,7 +1176,7 @@ class QuintEmitter {
       case "exists": {
         const factored = this.factorQuantifierGuard(e);
         if (factored) return this.emitExpr(factored);
-        return this.emitQuantifier(e.kind, e.var as string, e.body as TExpr);
+        return this.emitQuantifier(e.kind, e.var as string, e.body as TExpr, e.varTy as Ty);
       }
       default:
         throw new Error(`Unsupported expression kind in Quint contract emitter: ${e.kind}`);
@@ -1779,7 +1801,7 @@ class QuintEmitter {
         } else {
           guard = body;
         }
-        const dom = this.extractIntDomain(v, guard) ?? this.extractCollectionDomain(v, guard);
+        const dom = this.quantifierDomain(v, guard, e.varTy as Ty);
         if (!dom) return null;
         const domWf = this.combineAnd(dom.domExprs.map(de => this.candidateGuard(de, tracked, controlDep, fnName, callerKey)));
         const domMentionsTracked = dom.domExprs.some(de => this.exprMentionsAny(de, tracked));
@@ -1852,9 +1874,10 @@ class QuintEmitter {
   private extractResultDomain(decl: CallableDecl): string | null {
     if (decl.returnTy.kind === "bool") return "Set(true, false)";
     if (decl.returnTy.kind !== "int" && decl.returnTy.kind !== "nat") return null;
+    const natural = decl.returnTy.kind === "nat";
     let fallback: string | null = null;
     for (const ens of decl.ensures) {
-      const dom = this.extractIntDomain("\\result", ens);
+      const dom = this.extractIntDomain("\\result", ens, natural);
       if (dom) {
         if (dom.extra.length === 0) return dom.domain;
         if (fallback === null) fallback = dom.domain;
@@ -1869,7 +1892,7 @@ class QuintEmitter {
         right: e,
         ty: { kind: "bool" },
       }));
-      const dom = this.extractIntDomain("\\result", combined);
+      const dom = this.extractIntDomain("\\result", combined, natural);
       if (dom) return dom.domain;
     }
     return null;
@@ -2277,6 +2300,7 @@ class QuintEmitter {
           trialSet = "Set(false, true)";
         } else if (f.type!.kind === "int" || f.type!.kind === "nat") {
           trialSet = `Set(${[...inputVals, "0", `${baseVar}.${f.name} - 1`, `${baseVar}.${f.name} + 1`].join(", ")})`;
+          if (f.type!.kind === "nat") trialSet += `.filter(${valVar} => ${valVar} >= 0)`;
         } else {
           trialSet = `Set(${[...inputVals, '""', '"__other__"'].join(", ")})`;
         }
@@ -2561,9 +2585,10 @@ class QuintEmitter {
             } else {
               const rBinder = this.validBinderName(decl);
               const callWithR = paramCall ? `${paramCall}, ${rBinder}` : rBinder;
+              const guard = decl.returnTy.kind === "nat" ? `(0 <= ${rBinder}) and ` : "";
               out.push(`  // Nondeterministic oracle: ALL return values permitted by ${decl.name}'s LemmaScript contract`);
               out.push(this.defHead(validKey, this.withInputs(validKey, paramSig), `Set[${retTy}]`));
-              out.push(`    ${resDomain}.filter(${rBinder} => ${ensKey}(${this.withInputs(ensKey, callWithR, false)}))`);
+              out.push(`    ${resDomain}.filter(${rBinder} => ${guard}${ensKey}(${this.withInputs(ensKey, callWithR, false)}))`);
               out.push("");
               this.emittedOracles.push(decl.name);
               this.emittedSymbols.push({ name: validKey, kind: "oracle" });
