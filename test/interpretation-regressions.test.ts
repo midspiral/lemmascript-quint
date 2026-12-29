@@ -57,10 +57,30 @@ export function endsPositive(xs: number[]): boolean {
   //@ ensures !\result ==> !exists(i, xs.length > 0 && i === lastIndex(xs) && xs[i] > 0)
   return xs.length > 0 && xs[xs.length - 1] > 0;
 }
+export function endsZeroWithBound(xs: number[]): boolean {
+  //@ verify
+  //@ ensures xs.length === 0 ==> \result
+  //@ ensures \result ==> forall(i, 0 <= i && xs.length > 0 && i === lastIndex(xs) ==> xs[i] === 0)
+  return xs.length === 0 || xs[xs.length - 1] === 0;
+}
+export function endsPositiveWithBound(xs: number[]): boolean {
+  //@ verify
+  //@ ensures !\result ==> !exists(i, 0 <= i && xs.length > 0 && i === lastIndex(xs) && xs[i] > 0)
+  return xs.length > 0 && xs[xs.length - 1] > 0;
+}
 `, `
-  run emptyTest = endsZero_valid([]) == Set(true) and endsPositive_valid([]) == Set(false, true)
-  run nonemptyTest = endsZero_valid([3]) == Set(false) and
-    endsZero_valid([0]) == Set(true, false) and endsPositive_valid([3]) == Set(true)
+  run emptyTest =
+    endsZero_valid([]) == Set(true) and
+    endsPositive_valid([]) == Set(false, true) and
+    endsZeroWithBound_valid([]) == Set(true) and
+    endsPositiveWithBound_valid([]) == Set(false, true)
+  run nonemptyTest =
+    endsZero_valid([3]) == Set(false) and
+    endsZero_valid([0]) == Set(true, false) and
+    endsPositive_valid([3]) == Set(true) and
+    endsZeroWithBound_valid([3]) == Set(false) and
+    endsZeroWithBound_valid([0]) == Set(true, false) and
+    endsPositiveWithBound_valid([3]) == Set(true)
 `);
 });
 

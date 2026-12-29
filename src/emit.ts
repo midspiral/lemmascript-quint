@@ -802,10 +802,46 @@ class QuintEmitter {
     return null;
   }
 
+  private isTotalExpr(e: TExpr): boolean {
+    switch (e.kind) {
+      case "var":
+      case "num":
+      case "bigint":
+      case "bool":
+      case "str":
+        return true;
+      case "unop":
+        return this.isTotalExpr(e.expr as TExpr);
+      case "binop":
+        return e.op !== "/" && e.op !== "%" && this.isTotalExpr(e.left as TExpr) && this.isTotalExpr(e.right as TExpr);
+      case "field":
+        return this.isTotalExpr(e.obj as TExpr);
+      case "conditional":
+        return this.isTotalExpr(e.cond as TExpr) && this.isTotalExpr(e.then as TExpr) && this.isTotalExpr(e.else as TExpr);
+      default:
+        return false;
+    }
+  }
+
+  private isTotalOneSidedIntBound(p: TExpr, v: string): boolean {
+    if (p.kind !== "binop") return false;
+    const op = p.op as string;
+    if (op !== "<" && op !== "<=" && op !== ">" && op !== ">=") return false;
+    const left = p.left as TExpr;
+    const right = p.right as TExpr;
+    return (
+      (this.isVarNamed(left, v) && !this.mentionsVar(right, v) && this.isTotalExpr(right)) ||
+      (this.isVarNamed(right, v) && !this.mentionsVar(left, v) && this.isTotalExpr(left))
+    );
+  }
+
   // A leading condition independent of the binder guards construction of the
-  // domain itself. Share this rewrite between emission and definedness checks.
+  // domain itself. Also allow factoring past a single total one-sided bound
+  // (e.g. `0 <= i && xs.length > 0 && i === lastIndex(xs)`). Share this rewrite
+  // between emission and definedness checks.
   private factorQuantifierGuard(e: TExpr): TExpr | null {
     if (e.kind !== "forall" && e.kind !== "exists") return null;
+    const v = e.var as string;
     const body = e.body as TExpr;
     let guard = body;
     if (e.kind === "forall") {
@@ -813,12 +849,24 @@ class QuintEmitter {
       guard = body.left as TExpr;
     }
     const parts = this.splitAnd(guard);
-    const firstUse = parts.findIndex(p => this.mentionsVar(p, e.var as string));
-    if (firstUse <= 0) return null;
+    const firstUse = parts.findIndex(p => this.mentionsVar(p, v));
     const and = (left: TExpr, right: TExpr): TExpr =>
       ({ kind: "binop", op: "&&", left, right, ty: { kind: "bool" } });
-    const prefix = parts.slice(0, firstUse).reduce(and);
-    const rest = parts.slice(firstUse).reduce(and);
+    let prefixParts: TExpr[];
+    let restParts: TExpr[];
+    if (firstUse > 0) {
+      prefixParts = parts.slice(0, firstUse);
+      restParts = parts.slice(firstUse);
+    } else if (firstUse === 0 && parts.length >= 3 && this.isTotalOneSidedIntBound(parts[0], v)) {
+      const nextUse = parts.findIndex((p, idx) => idx > 0 && this.mentionsVar(p, v));
+      if (nextUse <= 1) return null;
+      prefixParts = parts.slice(1, nextUse);
+      restParts = [parts[0], ...parts.slice(nextUse)];
+    } else {
+      return null;
+    }
+    const prefix = prefixParts.reduce(and);
+    const rest = restParts.reduce(and);
     const inner = e.kind === "forall" ? { ...body, left: rest } : rest;
     return {
       kind: "binop",
