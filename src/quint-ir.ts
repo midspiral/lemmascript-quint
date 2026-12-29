@@ -22,7 +22,7 @@ export const QUINT_RESERVED = new Set([
   // Keywords, literals, primitive types, and wildcard
   "all", "any", "if", "else", "match", "val", "var", "def", "pure", "action",
   "temporal", "run", "type", "const", "module", "import", "export", "from",
-  "as", "nondet", "true", "false", "result", "int", "bool", "str", "_",
+  "as", "assume", "nondet", "true", "false", "result", "int", "bool", "str", "_",
   // Quint built-in operator names (QNT101 if redefined)
   "not", "and", "or", "iff", "implies", "exists", "forall", "in", "union",
   "contains", "fold", "intersect", "exclude", "subseteq", "map", "applyTo",
@@ -63,41 +63,51 @@ export class BinderFactory {
       hint,
       ...(opts?.ty !== undefined ? { ty: opts.ty } : {}),
       ...(opts?.collisionStyle !== undefined ? { collisionStyle: opts.collisionStyle } : {}),
-      ...(opts?.avoid !== undefined ? { avoid: opts.avoid } : {}),
+      ...(opts?.avoid !== undefined ? { avoid: new Set(opts.avoid) } : {}),
     };
   }
 }
 
 export type QCallTarget =
-  | { kind: "global"; name: string }
-  | { kind: "binder"; binder: Binder }
-  | { kind: "expr"; expr: QExpr };
+  | { readonly kind: "global"; readonly name: string }
+  | { readonly kind: "binder"; readonly binder: Binder }
+  | { readonly kind: "expr"; readonly expr: QExpr };
 
 export interface QLet {
-  binder: Binder;
-  value: QExpr;
+  readonly binder: Binder;
+  readonly value: QExpr;
 }
 
+export interface QRecordField {
+  readonly name: string;
+  readonly value: QExpr;
+}
+
+/**
+ * Immutable Quint expression AST. Every constructor snapshots its collection
+ * arguments so later mutations to caller-owned arrays or sets cannot alter
+ * previously constructed expressions.
+ */
 export type QExpr =
-  | { kind: "var"; binder: Binder }
-  | { kind: "global"; name: string }
-  | { kind: "bool"; value: boolean }
-  | { kind: "int"; value: string }
-  | { kind: "str"; value: string }
-  | { kind: "paren"; expr: QExpr }
-  | { kind: "unop"; op: "not" | "-"; expr: QExpr }
-  | { kind: "binop"; op: string; left: QExpr; right: QExpr; parens?: boolean }
-  | { kind: "join"; op: string; parts: QExpr[]; parens?: boolean }
-  | { kind: "if"; cond: QExpr; then: QExpr; else: QExpr; parens?: boolean; multilineIndent?: number }
-  | { kind: "index"; obj: QExpr; idx: QExpr }
-  | { kind: "field"; obj: QExpr; field: string }
-  | { kind: "call"; callee: QCallTarget; args: QExpr[] }
-  | { kind: "method"; receiver: QExpr; method: string; args: QExpr[]; newlineDotIndent?: number; newlineArgsIndent?: number }
-  | { kind: "lambda"; params: Binder[]; body: QExpr; newlineBodyIndent?: number; closeIndent?: number }
-  | { kind: "list"; elems: QExpr[] }
-  | { kind: "tuple"; elems: QExpr[]; multilineIndent?: number }
-  | { kind: "record"; fields: { name: string; value: QExpr }[]; spread?: QExpr; multilineIndent?: number }
-  | { kind: "block"; lets: QLet[]; result: QExpr; indent?: number };
+  | { readonly kind: "var"; readonly binder: Binder }
+  | { readonly kind: "global"; readonly name: string }
+  | { readonly kind: "bool"; readonly value: boolean }
+  | { readonly kind: "int"; readonly value: string }
+  | { readonly kind: "str"; readonly value: string }
+  | { readonly kind: "paren"; readonly expr: QExpr }
+  | { readonly kind: "unop"; readonly op: "not" | "-"; readonly expr: QExpr }
+  | { readonly kind: "binop"; readonly op: string; readonly left: QExpr; readonly right: QExpr; readonly parens?: boolean }
+  | { readonly kind: "join"; readonly op: string; readonly parts: readonly QExpr[]; readonly parens?: boolean }
+  | { readonly kind: "if"; readonly cond: QExpr; readonly then: QExpr; readonly else: QExpr; readonly parens?: boolean; readonly multilineIndent?: number }
+  | { readonly kind: "index"; readonly obj: QExpr; readonly idx: QExpr }
+  | { readonly kind: "field"; readonly obj: QExpr; readonly field: string }
+  | { readonly kind: "call"; readonly callee: QCallTarget; readonly args: readonly QExpr[] }
+  | { readonly kind: "method"; readonly receiver: QExpr; readonly method: string; readonly args: readonly QExpr[]; readonly newlineDotIndent?: number; readonly newlineArgsIndent?: number }
+  | { readonly kind: "lambda"; readonly params: readonly Binder[]; readonly body: QExpr; readonly newlineBodyIndent?: number; readonly closeIndent?: number }
+  | { readonly kind: "list"; readonly elems: readonly QExpr[] }
+  | { readonly kind: "tuple"; readonly elems: readonly QExpr[]; readonly multilineIndent?: number }
+  | { readonly kind: "record"; readonly fields: readonly QRecordField[]; readonly spread?: QExpr; readonly multilineIndent?: number }
+  | { readonly kind: "block"; readonly lets: readonly QLet[]; readonly result: QExpr; readonly indent?: number };
 
 export const qVar = (binder: Binder): QExpr => ({ kind: "var", binder });
 export const qGlobal = (name: string): QExpr => ({ kind: "global", name });
@@ -108,8 +118,8 @@ export const qParen = (expr: QExpr): QExpr => ({ kind: "paren", expr });
 export const qUnop = (op: "not" | "-", expr: QExpr): QExpr => ({ kind: "unop", op, expr });
 export const qBinop = (op: string, left: QExpr, right: QExpr, parens = true): QExpr =>
   ({ kind: "binop", op, left, right, parens });
-export const qJoin = (op: string, parts: QExpr[], parens = false): QExpr =>
-  ({ kind: "join", op, parts, parens });
+export const qJoin = (op: string, parts: readonly QExpr[], parens = false): QExpr =>
+  ({ kind: "join", op, parts: [...parts], parens });
 export const qIf = (
   cond: QExpr,
   thenExpr: QExpr,
@@ -126,55 +136,55 @@ export const qIf = (
 });
 export const qIndex = (obj: QExpr, idx: QExpr): QExpr => ({ kind: "index", obj, idx });
 export const qField = (obj: QExpr, field: string): QExpr => ({ kind: "field", obj, field });
-export const qCallGlobal = (name: string, args: QExpr[]): QExpr =>
-  ({ kind: "call", callee: { kind: "global", name }, args });
-export const qCallBinder = (binder: Binder, args: QExpr[]): QExpr =>
-  ({ kind: "call", callee: { kind: "binder", binder }, args });
-export const qCallExpr = (expr: QExpr, args: QExpr[]): QExpr =>
-  ({ kind: "call", callee: { kind: "expr", expr }, args });
+export const qCallGlobal = (name: string, args: readonly QExpr[]): QExpr =>
+  ({ kind: "call", callee: { kind: "global", name }, args: [...args] });
+export const qCallBinder = (binder: Binder, args: readonly QExpr[]): QExpr =>
+  ({ kind: "call", callee: { kind: "binder", binder }, args: [...args] });
+export const qCallExpr = (expr: QExpr, args: readonly QExpr[]): QExpr =>
+  ({ kind: "call", callee: { kind: "expr", expr }, args: [...args] });
 export const qMethod = (
   receiver: QExpr,
   method: string,
-  args: QExpr[],
+  args: readonly QExpr[],
   opts?: { newlineDotIndent?: number; newlineArgsIndent?: number },
 ): QExpr => ({
   kind: "method",
   receiver,
   method,
-  args,
+  args: [...args],
   ...(opts?.newlineDotIndent !== undefined ? { newlineDotIndent: opts.newlineDotIndent } : {}),
   ...(opts?.newlineArgsIndent !== undefined ? { newlineArgsIndent: opts.newlineArgsIndent } : {}),
 });
 export const qLambda = (
-  params: Binder[],
+  params: readonly Binder[],
   body: QExpr,
   newlineBodyIndent?: number,
   closeIndent?: number,
 ): QExpr => ({
   kind: "lambda",
-  params,
+  params: [...params],
   body,
   ...(newlineBodyIndent !== undefined ? { newlineBodyIndent } : {}),
   ...(closeIndent !== undefined ? { closeIndent } : {}),
 });
-export const qList = (elems: QExpr[]): QExpr => ({ kind: "list", elems });
-export const qTuple = (elems: QExpr[], multilineIndent?: number): QExpr => ({
+export const qList = (elems: readonly QExpr[]): QExpr => ({ kind: "list", elems: [...elems] });
+export const qTuple = (elems: readonly QExpr[], multilineIndent?: number): QExpr => ({
   kind: "tuple",
-  elems,
+  elems: [...elems],
   ...(multilineIndent !== undefined ? { multilineIndent } : {}),
 });
 export const qRecord = (
-  fields: { name: string; value: QExpr }[],
+  fields: readonly QRecordField[],
   spread?: QExpr,
   multilineIndent?: number,
 ): QExpr => ({
   kind: "record",
-  fields,
+  fields: fields.map(f => ({ name: f.name, value: f.value })),
   ...(spread !== undefined ? { spread } : {}),
   ...(multilineIndent !== undefined ? { multilineIndent } : {}),
 });
-export const qBlock = (lets: QLet[], result: QExpr, indent = 6): QExpr =>
-  ({ kind: "block", lets, result, indent });
+export const qBlock = (lets: readonly QLet[], result: QExpr, indent = 6): QExpr =>
+  ({ kind: "block", lets: lets.map(l => ({ binder: l.binder, value: l.value })), result, indent });
 
 /** Convert a source hint into a valid, non-reserved Quint identifier base. */
 export function sanitizeBinderHint(hint: string): string {

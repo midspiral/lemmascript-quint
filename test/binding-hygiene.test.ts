@@ -12,12 +12,18 @@ import {
   qCallGlobal,
   qGlobal,
   qInt,
+  qJoin,
   qLambda,
+  qList,
   qMethod,
+  qRecord,
+  qTuple,
   qVar,
   renderPureDef,
   renderScopedBody,
   sanitizeBinderHint,
+  type QExpr,
+  type QLet,
 } from "../src/quint-ir.js";
 
 function hasQuint(): boolean {
@@ -109,6 +115,42 @@ test("quint-ir enforces fail-closed binder lookup and collision-free scoped rend
   // Wildcard `_` and JS `$` identifiers sanitize to valid Quint identifiers.
   assert.equal(sanitizeBinderHint("_"), "_v");
   assert.equal(sanitizeBinderHint("a$1"), "a_1");
+
+  // Immutability invariant: mutating caller-owned collections after construction
+  // never alters previously constructed QExpr or Binder values.
+  const joinParts: QExpr[] = [qInt(1)];
+  const joined = qJoin(" and ", joinParts, true);
+  joinParts.push(qInt(2));
+  assert.equal(renderScopedBody([], [joined]).body, "(1)");
+
+  const callArgs: QExpr[] = [qInt(1)];
+  const callNode = qCallGlobal("f", callArgs);
+  callArgs.push(qInt(2));
+  assert.equal(renderScopedBody([], [callNode]).body, "f(1)");
+
+  const listElems: QExpr[] = [qInt(1)];
+  const listNode = qList(listElems);
+  const tupleNode = qTuple(listElems);
+  listElems.push(qInt(2));
+  assert.equal(renderScopedBody([], [listNode]).body, "[1]");
+  assert.equal(renderScopedBody([], [tupleNode]).body, "(1)");
+
+  const fields = [{ name: "a", value: qInt(1) }];
+  const recNode = qRecord(fields);
+  fields.push({ name: "b", value: qInt(2) });
+  fields[0].name = "mutated";
+  assert.equal(renderScopedBody([], [recNode]).body, "{ a: 1 }");
+
+  const bLet = bf.create("t");
+  const lets: QLet[] = [{ binder: bLet, value: qInt(1) }];
+  const blockNode = qBlock(lets, qVar(bLet), 4);
+  lets.push({ binder: bf.create("u"), value: qInt(2) });
+  assert.equal(renderScopedBody([], [blockNode]).body, "{\n    val t = 1\n    t\n  }");
+
+  const avoidSet = new Set(["x"]);
+  const bAvoid = bf.create("x", { avoid: avoidSet });
+  avoidSet.delete("x");
+  assert.equal(renderScopedBody([bAvoid], [qVar(bAvoid)]).body, "x0");
 });
 
 test("hygienic binding prevents reserved-word and generated-binder capture against helpers and params", (t) => {
@@ -423,4 +465,30 @@ export function useModelAdversarial(item: number, _r: number, res: number, size:
     useModelAdversarial_valid(idPick, 2, 6, 1, 3) == Set(false)
 `,
   );
+});
+
+test("parameters avoid type aliases and the assume keyword", t => {
+  checkQuint(t, String.raw`
+export interface Box { a: number }
+export interface res { b: number }
+export function make(Box: number): Box {
+  //@ ensures \result === { a: Box }
+  return { a: Box };
+}
+export function project(Box: Box): number {
+  //@ ensures \result === Box.a
+  return Box.a;
+}
+export function makeRes(x: number): res {
+  //@ ensures \result === { b: x }
+  return { b: x };
+}
+export function identity(assume: number): number {
+  //@ ensures \result === assume
+  return assume;
+}
+`, `
+  run aliasTest = project_valid(make(7)) == Set(7) and makeRes(4).b == 4
+  run keywordTest = identity_valid(3) == Set(3)
+`);
 });

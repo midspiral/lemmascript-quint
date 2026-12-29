@@ -62,6 +62,7 @@ Instead of returning raw Quint strings, expression lowering produces a small typ
 - **Single hygienic renderer (`renderDef` / `renderExpr`).** Rendering a definition runs in two steps:
   1. Collect all `freeGlobals` (every global symbol name referenced anywhere in the definition body or clauses).
   2. Walk the AST with an active scope (`inScope: Set<string>`) and assignment table (`Map<number, string>`). Each `Binder` receives a valid Quint identifier derived from its `hint` that is disjoint from `QUINT_RESERVED` (including `_`), `freeGlobals`, any caller-supplied module reservations, and all lexically enclosing names in `inScope`. Sibling scopes release their names on exit so readable names (`i`, `s`, `_acc`) are reused naturally.
+- **Immutability by construction.** Every `QExpr` and `Binder` constructor snapshots its collection arguments (`parts`, `args`, `params`, `elems`, `fields`, `lets`, `avoid`) into fresh readonly structures. Reusing or extending a caller-owned array (such as a growing prefix of guard conjuncts) can never retroactively mutate a previously constructed IR node.
 - **Fail-closed invariant.** Rendering a `QVar` whose `Binder.id` is not bound in an enclosing `QDef`, `QLambda`, or `QBlock` throws immediately. Dangling or mismatched synthetic binders (such as `_el` vs. `_h`) become impossible to emit silently.
 
 ## Verification property: alpha-renaming invariance

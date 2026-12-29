@@ -285,3 +285,24 @@ export function guardedChoice(xs: number[]): number {
   assert.ok(res.emitted.ensures.includes("guardedChoice"));
   assert.ok(!res.emitted.oracles.includes("guardedChoice"));
 });
+
+test("quantifier guards only depend on earlier conjuncts", t => {
+  checkOracle(t, String.raw`
+export function positive(x: number): boolean {
+  //@ requires x > 0
+  //@ ensures \result === (x > 0)
+  return x > 0;
+}
+export function allow(n: number): boolean {
+  //@ ensures \result ==> forall(i, 0 <= i && i < 1 && i === 0 && positive(n) ==> i > 0)
+  return false;
+}
+export function ok(xs: number[]): boolean {
+  //@ ensures \result ==> exists(i, 0 <= i && i < 1 && i === 0 && xs[i] === 1)
+  return false;
+}
+`, `
+  run preconditionTest = allow_valid(0) == Set(false)
+  run boundsTest = ok_valid([]) == Set(false) and ok_valid([1]) == Set(false, true)
+`);
+});
