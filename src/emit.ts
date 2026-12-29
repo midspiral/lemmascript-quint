@@ -645,7 +645,7 @@ class QuintEmitter {
         const right = c.right as TExpr;
         const op = c.op as string;
         if ((op === "===" || op === "==") && this.isVarNamed(left, v) && !this.mentionsVar(right, v)) {
-          if (eqVal === null) {
+          if (eqVal === null && !(lo !== null && hi !== null && this.exprGuard(right) !== null)) {
             eqVal = this.emitExpr(right);
             eqExpr = c;
             eqBoundExpr = right;
@@ -654,7 +654,7 @@ class QuintEmitter {
           continue;
         }
         if ((op === "===" || op === "==") && this.isVarNamed(right, v) && !this.mentionsVar(left, v)) {
-          if (eqVal === null) {
+          if (eqVal === null && !(lo !== null && hi !== null && this.exprGuard(left) !== null)) {
             eqVal = this.emitExpr(left);
             eqExpr = c;
             eqBoundExpr = left;

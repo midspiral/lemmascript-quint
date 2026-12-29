@@ -364,3 +364,29 @@ export function rankNested(res: number, xs: number[]): number {
     run nestedSelectorTest = rankNested(0, [1]) == 1
   `);
 });
+
+test("empty quantifier range does not hoist a partial eqVal precondition", () => {
+  const typed = fixture(String.raw`//@ backend dafny
+export function lastIndex(xs: number[]): number {
+  //@ verify
+  //@ pure
+  //@ requires xs.length > 0
+  //@ ensures xs.length - 1 <= \result && \result <= xs.length - 1
+  return xs.length - 1;
+}
+export function lastOrZero(xs: number[]): number {
+  //@ verify
+  //@ pure
+  //@ requires forall(i, 0 <= i && i < xs.length ==> 0 <= xs[i] && xs[i] <= 1)
+  //@ ensures 0 <= \result && \result <= 1
+  //@ ensures xs.length === 0 ==> \result === 0
+  //@ ensures forall(i, 0 <= i && i < xs.length && i === lastIndex(xs) ==> \result === xs[i])
+  return xs.length === 0 ? 0 : xs[lastIndex(xs)];
+}
+`);
+  const code = emitQuintFile(typed, "sample.ts");
+  check(code, `
+    run emptyTest = lastOrZero_valid([]) == Set(0)
+    run nonemptyTest = lastOrZero_valid([0, 1]) == Set(1)
+  `);
+});
