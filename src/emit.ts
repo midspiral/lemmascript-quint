@@ -299,6 +299,7 @@ class QuintEmitter {
   private helperCalls = new Map<string, Set<string>>();
   private diagnostics: QuintDiagnostic[] = [];
   private binders = new BinderFactory();
+  private readonly typeNames = new Set<string>();
   private envStack: Map<string, Binder>[] = [];
   private activeModelBinders = new Map<string, Binder>();
   private needs = new Map<string, string[]>();
@@ -347,6 +348,7 @@ class QuintEmitter {
       });
     }
     for (const td of mod.typeDecls) {
+      this.typeNames.add(td.name);
       if (td.kind === "discriminated-union" && td.variants) {
         const ctorName = new Map<string, string>();
         const variantByName = new Map<string, VariantInfo>();
@@ -415,7 +417,8 @@ class QuintEmitter {
     const paramBinders: Binder[] = [];
     const scope = new Map<string, Binder>();
     for (const p of params) {
-      const pb = this.binders.create(p.name, { ty: this.emitTy(p.ty) });
+      // Quint resolves parameter type annotations in the parameter scope.
+      const pb = this.binders.create(p.name, { ty: this.emitTy(p.ty), avoid: this.typeNames });
       paramBinders.push(pb);
       allBinders.push(pb);
       scope.set(p.name, pb);
@@ -2631,7 +2634,7 @@ class QuintEmitter {
           const { ensCode, hasResultDomain } = this.withDefScope(
             ensKey,
             decl.params,
-            [{ sourceName: "\\result", binder: this.binders.create(resHint, { ty: retTy }) }],
+            [{ sourceName: "\\result", binder: this.binders.create(resHint, { ty: retTy, avoid: this.typeNames }) }],
             ({ allBinders }) => {
               const resDom = this.extractResultDomain(decl);
               const guardCandidates = resDom !== null || wantsCandidates;
@@ -2684,7 +2687,7 @@ class QuintEmitter {
               const origEnsCode = this.withDefScope(
                 origEnsKey,
                 decl.params,
-                [{ sourceName: "\\result", binder: this.binders.create(origResHint, { ty: retTy }) }],
+                [{ sourceName: "\\result", binder: this.binders.create(origResHint, { ty: retTy, avoid: this.typeNames }) }],
                 ({ allBinders }) =>
                   renderPureDef({
                     name: origEnsName,

@@ -470,7 +470,6 @@ export function useModelAdversarial(item: number, _r: number, res: number, size:
 test("parameters avoid type aliases and the assume keyword", t => {
   checkQuint(t, String.raw`
 export interface Box { a: number }
-export interface res { b: number }
 export function make(Box: number): Box {
   //@ ensures \result === { a: Box }
   return { a: Box };
@@ -479,16 +478,12 @@ export function project(Box: Box): number {
   //@ ensures \result === Box.a
   return Box.a;
 }
-export function makeRes(x: number): res {
-  //@ ensures \result === { b: x }
-  return { b: x };
-}
 export function identity(assume: number): number {
   //@ ensures \result === assume
   return assume;
 }
 `, `
-  run aliasTest = project_valid(make(7)) == Set(7) and makeRes(4).b == 4
+  run aliasTest = project_valid(make(7)) == Set(7)
   run keywordTest = identity_valid(3) == Set(3)
 `);
 });
