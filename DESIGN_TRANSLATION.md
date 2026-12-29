@@ -2,7 +2,7 @@
 
 Design proposal for lemmascript-quint 0.2.0, based on `main` at `2b7509f`.
 
-**Export the contract as a relation. When a caller needs a particular pure function that the contract does not define, give the caller a parameter for it.** The protocol decides how much freedom to explore.
+**Distinguish defined pure functions, abstract pure functions, and contract oracles. When a caller needs a pure function whose definition the translation cannot supply, give the caller a parameter for it.** The protocol decides how much freedom to explore.
 
 ## The smallest example
 
@@ -20,25 +20,25 @@ Folding the set to one arbitrary element loses a legal answer for `mirror`. Draw
 
 ## Translation rule
 
-**Implementation invariance.** Two implementations with identical signatures and contracts produce the same contract-facing Quint definitions, regardless of their bodies. Changing an implementation without changing its contract must leave contract adequacy checking unchanged.
+In LemmaScript, a `//@ pure` function can be part of the mathematical vocabulary of downstream specifications: its definition is meaningful to Dafny independently of its postconditions (for example, replacing Baton's `countDone` body with `return 0` preserves its individual postcondition `0 <= \result <= jobs.length` while breaking the Dafny proof of `jobConservation`). Being underspecified by postconditions is therefore different from being abstract.
 
-Keep `f_requires`, `f_ensures` and, when a complete finite candidate domain is available, `f_valid`. For fixed meanings of all the callees, on inputs satisfying the precondition,
+Accordingly, the translation distinguishes three categories:
+
+1. **Defined pure functions.** Export a scalar definition `f` directly whenever the translation can express its exact meaning faithfully—either from an exact definitional contract (`\result === E`) or from a recognized structural body of a pure function (the structural list folds already supported on `main`).
+2. **Abstract or unlowered pure functions.** When a pure function is opaque (e.g., `//@ extern`) or its body has no faithful Quint lowering (such as a general search loop or recursion), never synthesize an arbitrary fallback like `.fold(-1, ...)`. Instead, every emitted definition that calls it as a value receives a typed parameter (`model_f`). Pass the parameter through callers transitively, and reuse the same parameter at every occurrence—including in quantifiers and in predicates on candidate results.
+3. **Contract oracles.** Keep `f_requires`, `f_ensures` and, when a complete finite candidate domain is available, `f_valid`, so protocols and mutation checks can always explore all contract-permitted results independently of any concrete definition:
 
 ```text
 f_valid(x) = { r in D(x) | f_ensures(x, r) }
 ```
 
-- An exact definitional contract such as `\result === E` supplies a scalar definition `f` directly, because the definition follows from the contract itself.
-- A faithful translation of a recognized body never changes contract-facing definitions or removes a caller's parameter. Export it separately as `f_impl` when available, so a protocol can explicitly supply it when checking that particular implementation.
-- Otherwise, keep the relation. Each emitted definition that calls the missing function as a value receives a typed parameter. Pass it through callers transitively. Reuse the same parameter at every occurrence, including in quantifiers and in predicates on candidate results.
-- Supplying `p` gives `mirror_valid(p, n) = Set(p(n))`. It leaves `pick_valid(n)` unchanged. A contract with no scalar consumers needs no extra machinery.
+| Category | Generated definition | Meaning |
+|---|---|---|
+| Defined pure function | `f(...)` | Faithful translation of an exact contract or recognized pure body |
+| Abstract / unlowered pure function | `mirror(pick, n)` | Client parameterized by an interpretation |
+| Contract oracle | `f_ensures`, `f_valid` | Contract relation and all contract-permitted results |
 
-| Generated definition | Meaning |
-|---|---|
-| `pick_ensures` | Contract relation |
-| `pick_valid` | All permitted results |
-| `pick_impl` | Particular translated implementation, when available |
-| `mirror(pick, n)` | Client parameterized by an interpretation |
+Supplying `p` gives `mirror_valid(p, n) = Set(p(n))`. It leaves `pick_valid(n)` unchanged. A contract with no scalar consumers needs no extra machinery.
 
 This keeps assertions meaningful. With `p(0) = 0`, the assertion `mirror_ensures(p, 0, 1)` must fail. Asking whether *some* admissible function could return 1 would let it pass.
 
@@ -46,7 +46,7 @@ This keeps assertions meaningful. With `p(0) = 0`, the assertion `mirror_ensures
 
 | Question | How the protocol supplies the function or result | Scope of the answer |
 |---|---|---|
-| Does this particular policy work? | Supply a named pure Quint definition (handwritten or an exported `f_impl`). Check its result belongs to the contract at every relevant input. | That policy. Relating a handwritten policy to TypeScript needs separate evidence; `f_impl` comes from a recognized body translation. |
+| Does this particular policy work? | Supply a named pure Quint definition. Check its result belongs to the contract at every relevant input. | That policy. Relating it to TypeScript needs separate evidence. |
 | Does every admissible pure function work? | On a closed finite input domain, choose an admissible table at initialization. Keep it fixed across calls and steps. Explore all such tables. | All covered interpretations in the checked model. Two inputs and two outputs give four tables. In general there can be exponentially many. |
 | Is a step safe for any allowed result? | Choose from `f_valid(args)` once in the action. Reuse that result when checking the same call. | A transition that can choose afresh next time. This can admit extra traces. A safety proof transfers if the model covers the concrete transitions. A counterexample may require replay. |
 
@@ -68,10 +68,10 @@ This constant function is valid here because every lookup in this check uses exa
 
 A well-typed parameter can return 2. Check admissibility for every relevant argument, including nested calls. Check that each required result set is nonempty. An empty choice can disable an action and hide a failure. Check these obligations independently of the transitions they justify.
 
-Admissibility can also be a property of an entire family of functions, because contracts can constrain multiple interpretations jointly. For example, in Baton each status counter only promises `0 <= \result <= jobs.length`, while a conservation contract relates all five counters together; even then, swapping two counters still satisfies both the individual bounds and conservation unless the contracts tie each counter to its status. Separating `f_impl` from contract-facing definitions exposes this kind of joint underspecification instead of hiding it behind body translations.
+Admissibility can also be a property of an entire family of functions, because contracts can constrain multiple interpretations jointly. When a protocol explores abstract or weakened interpretations of related functions (such as a family of status counters constrained jointly by a conservation contract), admissibility must be checked against both the individual contracts and any joint constraints.
 
 Candidate enumeration needs its own definedness argument. For example, a proof that the actual result indexes a list safely does not justify evaluating `readAt(xs, r)` on every candidate `r`. Preserve guards or decline enumeration when that argument is missing. Keep this separate from deciding what a pure call means.
 
 ## Decision
 
-Retire the arbitrary fallback for 0.2.0. Keep contract-facing output invariant under implementation changes, exporting recognized bodies separately as `f_impl` rather than substituting them for contracts. Keep uniqueness as one possible justification for supplying a scalar, and resist adding more machinery until the case studies demand it. Review the hand-written and `f_impl` interpretations and the scope of each check before automating more. For the separate 0.2.0 implementation branch, establish the `--bodies` versus `--no-bodies` invariance regression property first, validate the design end-to-end on Baton before migrating the remaining case studies, and address partial-call enumeration and supplied-function validation alongside it.
+Retire the arbitrary `.fold(-1, ...)` fallback for 0.2.0. Keep faithful translations of defined pure functions (exact definitional contracts and recognized structural folds of pure functions), keep contract oracles (`f_ensures`, `f_valid`), and parameterize callers of abstract or unlowered pure functions by an explicit interpretation. Keep uniqueness as one possible justification for supplying a scalar, and resist adding more machinery until the case studies demand it. Start with the six searches actually called in Quintet, Runoff, and Raft; review the hand-written interpretations and the scope of each check, and address partial-call enumeration, capture-free result naming, and supplied-function validation in the 0.2.0 implementation branch.
