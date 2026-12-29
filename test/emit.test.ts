@@ -225,6 +225,31 @@ export function last(n: number): boolean {
   assert.match(qnt, /last\(n: int\): bool =\s+Set\(n\)\.filter/);
 });
 
+test("tight nat domains survive a partial suffix or a membership constraint", () => {
+  const qnt = compileSource("mixed.ts", String.raw`
+export function bounded(xs: number[]): number {
+  //@ type \result nat
+  //@ requires xs.length > 0
+  //@ ensures \result <= 2147483647
+  //@ ensures \result === 0
+  //@ ensures xs[\result] === xs[0]
+  return 0;
+}
+export function keep(xs: number[]): boolean {
+  //@ requires xs.length > 0
+  //@ ensures \result === exists(i: nat, i <= 2147483647 && i === 0 && xs[i] > 0)
+  return xs[0] > 0;
+}
+export function admissible(s: ReadonlySet<number>): boolean {
+  //@ ensures \result ==> exists(i: nat, s.has(i) && i <= 2147483647)
+  return s.has(0);
+}
+`);
+  assert.match(qnt, /bounded_valid.*=\s+Set\(0\)\.filter/);
+  assert.match(qnt, /keep\(xs: List\[int\]\): bool =\s+Set\(0\)\.filter/);
+  assert.match(qnt, /s\.filter\(.*\)\.exists\(/);
+});
+
 // ── Real case-study integration checks (source of truth) ─────
 
 test("emits Quintet allocator.ts via lsc info --typed --bodies and passes quint typecheck", (t) => {

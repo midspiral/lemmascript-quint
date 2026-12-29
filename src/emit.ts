@@ -727,6 +727,11 @@ class QuintEmitter {
     return true;
   }
 
+  private totalPrefix(parts: TExpr[]): TExpr[] {
+    const end = parts.findIndex(e => !this.isTotalExpr(e));
+    return end < 0 ? parts : parts.slice(0, end);
+  }
+
   private extractIntDomain(v: string, guard: TExpr, natural = false): ExtractedDomain | null {
     if (guard.kind === "binop" && guard.op === "||") {
       const d1 = this.extractIntDomain(v, guard.left as TExpr, natural);
@@ -748,8 +753,8 @@ class QuintEmitter {
     }
 
     const conjuncts = this.splitAnd(guard);
-    // A total guard may provide a tighter explicit lower bound or a singleton.
-    const stopAtUpper = natural && !this.isTotalExpr(guard);
+    // A later partial operation cannot invalidate a tighter bound before it.
+    const totalEnd = natural ? this.totalPrefix(conjuncts).length : 0;
     let lo: string | null = null;
     let loExpr: TExpr | null = null;
     let loDomExprs: TExpr[] = [];
@@ -828,7 +833,7 @@ class QuintEmitter {
           }
         }
         // Never move a partial suffix ahead of a possibly empty range.
-        if (hi !== null && (lo !== null || stopAtUpper)) break;
+        if (hi !== null && (lo !== null || (natural && idx + 1 >= totalEnd))) break;
       }
     }
 
@@ -836,7 +841,14 @@ class QuintEmitter {
       const preserved = conjuncts.filter(x => x !== eqExpr);
       return { domain: `Set(${this.emitExpr(eqRhs)})`, extra: preserved, domExprs: [eqRhs] };
     }
-    if (natural && lo === null) lo = "0";
+    if (natural && lo === null && hi !== null) {
+      // Keep a finite membership domain before falling back to the entire interval.
+      if (v !== "\\result") {
+        const collection = this.extractCollectionDomain(v, guard);
+        if (collection) return collection;
+      }
+      lo = "0";
+    }
     if (lo !== null && hi !== null) {
       const extra = conjuncts.filter(x => x !== loExpr && x !== hiExpr);
       const domExprs = [...loDomExprs, ...hiDomExprs];
@@ -1872,9 +1884,10 @@ class QuintEmitter {
   private extractResultDomain(decl: CallableDecl, natural = decl.returnTy.kind === "nat"): string | null {
     if (decl.returnTy.kind === "bool") return "Set(true, false)";
     if (decl.returnTy.kind !== "int" && decl.returnTy.kind !== "nat") return null;
-    // Prefer an explicit domain across total clauses before using the implicit zero.
-    if (natural && decl.ensures.length > 1 && decl.ensures.every(e => this.isTotalExpr(e))) {
-      const explicit = this.extractResultDomain(decl, false);
+    // Use the same safe prefix across postcondition boundaries.
+    if (natural && decl.ensures.length > 1) {
+      const ensures = this.totalPrefix(decl.ensures.flatMap(e => this.splitAnd(e)));
+      const explicit = this.extractResultDomain({ ...decl, ensures }, false);
       if (explicit) return explicit;
     }
     let fallback: string | null = null;
