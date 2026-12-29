@@ -31,8 +31,19 @@ import type {
 export interface QuintDiagnostic {
   severity: "error" | "warning";
   fn?: string;
-  section: "type" | "requires" | "ensures" | "helper";
+  section: "type" | "requires" | "ensures" | "helper" | "candidates";
   message: string;
+}
+
+export interface FrozenCandidateUniverse {
+  /** Exact emitted `pure def/val <fn>_universe(...): Set[<Record>] = ...` block. */
+  code: string;
+  /** Direct local helper function names referenced by the frozen universe definition. */
+  localDeps: string[];
+  /** Return record type name, for validation/diagnostics. */
+  recordName: string;
+  /** Ordered interpretation parameter dependencies (`id` and rendered `name`) baked into `code`. */
+  modelParams?: { id: string; name: string }[];
 }
 
 export interface QuintEmitOptions {
@@ -41,6 +52,30 @@ export interface QuintEmitOptions {
   strict?: boolean;
   /** Optional allowlist of function names to export (plus their local dependencies). */
   include?: string[];
+  /** Optional list of flat-record function names to generate `<fn>_universe` and `<fn>_candidates` helpers for. */
+  candidates?: string[];
+}
+
+export interface BooleanOracleExplainProbe {
+  /** Target Boolean function name whose `<fn>_valid` oracle should be instrumented. */
+  fnName: string;
+  /** Original (unmutated) function info used to emit the baseline comparison oracle. */
+  originalFn: TypedFnInfo;
+  /** Unique per-probe tag token used in `q::debug` markers. */
+  tagToken: string;
+}
+
+export interface InternalQuintEmitOptions extends QuintEmitOptions {
+  /** Precomputed `<fn>_universe` definitions frozen from the original contract before mutation. */
+  frozenUniverses?: Map<string, FrozenCandidateUniverse>;
+  /** Optional probe instrumentation comparing original vs mutated Boolean `_valid` answers. */
+  explainProbe?: BooleanOracleExplainProbe;
+}
+
+export interface QuintEmitMetadata {
+  candidateUniverses: Map<string, FrozenCandidateUniverse>;
+  helperDefinitions: Map<string, string>;
+  helperCalls: Map<string, string[]>;
 }
 
 export interface QuintEmitResult {
@@ -53,6 +88,7 @@ export interface QuintEmitResult {
     requires: string[];
     ensures: string[];
     oracles: string[];
+    candidates?: string[];
     parameters: Record<string, string[]>;
   };
 }
@@ -88,7 +124,7 @@ interface CallableDecl {
 
 interface EmittedRef {
   fn: string;
-  section: "requires" | "ensures" | "helper";
+  section: "requires" | "ensures" | "helper" | "candidates";
   callerKey: string;
   callee: string;
   targetKind: "fn" | "requires";
@@ -197,6 +233,35 @@ function defaultExprForTy(
   }
 }
 
+function describeTy(ty: Ty | undefined): string {
+  if (!ty) return "unknown";
+  switch (ty.kind) {
+    case "string":
+      return ty.values && ty.values.length > 0 ? `string union (${ty.values.map(v => JSON.stringify(v)).join(" | ")})` : "string";
+    case "user":
+      return ty.name;
+    case "array":
+      return `${describeTy(ty.elem)}[]`;
+    case "set":
+      return `Set<${describeTy(ty.elem)}>`;
+    case "map":
+      return `Map<${describeTy(ty.key)}, ${describeTy(ty.value)}>`;
+    case "tuple":
+      return `[${ty.elems.map(describeTy).join(", ")}]`;
+    default:
+      return ty.kind;
+  }
+}
+
+function isSupportedCandidateFieldTy(
+  ty: Ty | undefined,
+): ty is { kind: "bool" } | { kind: "int"; big?: boolean } | { kind: "nat"; big?: boolean } | { kind: "string" } {
+  if (!ty) return false;
+  if (ty.kind === "bool" || ty.kind === "int" || ty.kind === "nat") return true;
+  if (ty.kind === "string") return !ty.values || ty.values.length === 0;
+  return false;
+}
+
 class QuintEmitter {
   private unions = new Map<string, UnionMeta>();
   private records = new Map<string, TypeDeclInfo>();
@@ -209,6 +274,11 @@ class QuintEmitter {
   private emittedRequires: string[] = [];
   private emittedEnsures: string[] = [];
   private emittedOracles: string[] = [];
+  private emittedCandidates: string[] = [];
+  private emittedSymbols: { name: string; kind: string }[] = [];
+  private candidateUniverses = new Map<string, FrozenCandidateUniverse>();
+  private helperDefinitions = new Map<string, string>();
+  private helperCalls = new Map<string, Set<string>>();
   private diagnostics: QuintDiagnostic[] = [];
   private renameStack: Map<string, string>[] = [];
   private needs = new Map<string, string[]>();
@@ -219,7 +289,7 @@ class QuintEmitter {
 
   constructor(
     private mod: QuintInputModule,
-    private options: QuintEmitOptions = {},
+    private options: InternalQuintEmitOptions = {},
     private isScanPass = false,
   ) {
     for (const fn of mod.functions) {
@@ -295,8 +365,8 @@ class QuintEmitter {
     return safeParamName(name);
   }
 
-  private withRenames<T>(map: Record<string, string>, fn: () => T): T {
-    this.renameStack.push(new Map(Object.entries(map)));
+  private withRenames<T>(map: Map<string, string> | Record<string, string>, fn: () => T): T {
+    this.renameStack.push(map instanceof Map ? new Map(map) : new Map(Object.entries(map)));
     try {
       return fn();
     } finally {
@@ -335,11 +405,13 @@ class QuintEmitter {
           lines.push("");
           out.push(...lines);
           this.emittedTypes.push(td.name);
+          this.emittedSymbols.push({ name: td.name, kind: "type" });
         } else if (td.kind === "discriminated-union" && td.variants) {
           const meta = this.unions.get(td.name)!;
           const lines: string[] = [`  type ${td.name} =`];
           for (const v of td.variants) {
             const ctor = meta.ctorName.get(v.name)!;
+            this.emittedSymbols.push({ name: ctor, kind: "constructor" });
             if (v.fields.length === 0) {
               lines.push(`    | ${ctor}`);
             } else {
@@ -353,8 +425,10 @@ class QuintEmitter {
           for (const v of td.variants) {
             const ctor = meta.ctorName.get(v.name)!;
             const pat = v.fields.length === 0 ? ctor : `${ctor}(_)`;
+            const isHelper = `${td.name}_is_${sanitizeIdent(v.name)}`;
+            this.emittedSymbols.push({ name: isHelper, kind: "union helper" });
             lines.push(
-              `  pure def ${td.name}_is_${sanitizeIdent(v.name)}(x: ${td.name}): bool = match x { | ${pat} => true | _ => false }`,
+              `  pure def ${isHelper}(x: ${td.name}): bool = match x { | ${pat} => true | _ => false }`,
             );
           }
           for (const [fname, owners] of meta.fieldOwners) {
@@ -362,25 +436,31 @@ class QuintEmitter {
             const arms = owners.map(o => `| ${o.ctor}(v) => v.${fname}`).join(" ");
             const needsWild = owners.length < td.variants.length;
             const wild = needsWild ? ` | _ => ${defaultExprForTy(fty, this.unions, this.records)}` : "";
+            const fieldHelper = `${td.name}_${sanitizeIdent(fname)}`;
+            this.emittedSymbols.push({ name: fieldHelper, kind: "union helper" });
             lines.push(
-              `  pure def ${td.name}_${sanitizeIdent(fname)}(x: ${td.name}): ${this.emitTy(fty)} = match x { ${arms}${wild} }`,
+              `  pure def ${fieldHelper}(x: ${td.name}): ${this.emitTy(fty)} = match x { ${arms}${wild} }`,
             );
           }
           lines.push("");
           out.push(...lines);
           this.emittedTypes.push(td.name);
+          this.emittedSymbols.push({ name: td.name, kind: "type" });
         } else if (td.kind === "string-union") {
           out.push(`  type ${td.name} = str`);
           out.push("");
           this.emittedTypes.push(td.name);
+          this.emittedSymbols.push({ name: td.name, kind: "type" });
         } else if (td.kind === "alias" && td.aliasOfTy) {
           out.push(`  type ${td.name} = ${this.emitTy(td.aliasOfTy)}`);
           out.push("");
           this.emittedTypes.push(td.name);
+          this.emittedSymbols.push({ name: td.name, kind: "type" });
         } else if (td.kind === "opaque") {
           out.push(`  type ${td.name} = int`);
           out.push("");
           this.emittedTypes.push(td.name);
+          this.emittedSymbols.push({ name: td.name, kind: "type" });
         }
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
@@ -549,13 +629,13 @@ class QuintEmitter {
     return false;
   }
 
-  private resultName(decl: CallableDecl): string {
+  private resultName(decl: CallableDecl, needsKey = `${decl.name}_ensures`): string {
     const used = new Set<string>([decl.name]);
     for (const p of decl.params) {
       used.add(p.name);
       used.add(safeParamName(p.name));
     }
-    for (const id of this.needs.get(`${decl.name}_ensures`) ?? []) {
+    for (const id of this.needs.get(needsKey) ?? []) {
       const mp = this.params.get(id);
       if (mp) used.add(mp.name);
     }
@@ -578,6 +658,15 @@ class QuintEmitter {
       const cand = `_res${i}`;
       if (!used.has(cand)) return cand;
     }
+  }
+
+  private recordHelperMeta(fnName: string, definition: string, callees: Iterable<string>): void {
+    this.helperDefinitions.set(fnName, definition);
+    const set = this.helperCalls.get(fnName) ?? new Set<string>();
+    for (const c of callees) {
+      if (c !== fnName) set.add(c);
+    }
+    this.helperCalls.set(fnName, set);
   }
 
   private validBinderName(decl: CallableDecl): string {
@@ -617,13 +706,19 @@ class QuintEmitter {
     return `${name}(${allArgs})`;
   }
 
-  private recordLocalCalls(fn: string, section: "requires" | "ensures" | "helper", exprs: TExpr[]): void {
+  private recordLocalCalls(
+    fn: string,
+    section: "requires" | "ensures" | "helper" | "candidates",
+    exprs: TExpr[],
+    callerKeyOverride?: string,
+  ): Set<string> {
     const calls = new Set<string>();
     for (const e of exprs) this.collectLocalCalls(e, calls);
-    const callerKey = section === "helper" ? fn : `${fn}_${section}`;
+    const callerKey = callerKeyOverride ?? (section === "helper" ? fn : `${fn}_${section}`);
     for (const callee of calls) {
       this.emittedRefs.push({ fn, section, callerKey, callee, targetKind: "fn" });
     }
+    return calls;
   }
 
   private precedingMayGuardDomain(conjuncts: TExpr[], targetIdx: number, v: string): boolean {
@@ -965,7 +1060,7 @@ class QuintEmitter {
           if (right.ty?.kind === "array") return `${r}.indices().exists(_idx => (${r}[_idx] == ${l}))`;
           throw new Error(`Unsupported 'in' target type '${right.ty?.kind}' in Quint contract emitter`);
         }
-        const op = QUINT_BINOPS[e.op as string];
+        const op = Object.hasOwn(QUINT_BINOPS, e.op as string) ? QUINT_BINOPS[e.op as string] : undefined;
         if (!op) {
           throw new Error(`Unsupported binary operator '${e.op}' in Quint contract emitter`);
         }
@@ -1816,6 +1911,13 @@ class QuintEmitter {
       const refs = new Set<string>();
       for (const r of cur.requires) this.collectLocalCalls(r, refs);
       for (const e of cur.ensures) this.collectLocalCalls(e, refs);
+      const frozen = this.options.frozenUniverses?.get(cur.name);
+      if (frozen) {
+        for (const dep of frozen.localDeps) refs.add(dep);
+      }
+      if (this.options.explainProbe && this.options.explainProbe.fnName === cur.name) {
+        for (const e of this.options.explainProbe.originalFn.ensures) this.collectLocalCalls(e, refs);
+      }
       if (!cur.isExtern && cur.fn && !this.tryExtractDefinitionalSpec(cur.fn)) {
         for (const c of this.collectFoldBodyCalls(cur.fn)) refs.add(c);
       }
@@ -1859,7 +1961,10 @@ class QuintEmitter {
     }
 
     const used = new Set<string>(QUINT_RESERVED);
-    for (const b of ["res", "_res", "_r", "_acc", "_el", "_i", "_h", "_idx", "_s"]) used.add(b);
+    for (const b of [
+      "res", "_res", "_r", "_acc", "_el", "_i", "_h", "_idx", "_s",
+      "_exact", "_starts", "_b", "_v", "_orig", "_mut",
+    ]) used.add(b);
     for (const tok of JSON.stringify(this.mod).match(/[A-Za-z_][A-Za-z_0-9]*/g) ?? []) used.add(tok);
     for (const decl of this.callableDecls.values()) {
       for (const p of decl.params) used.add(safeParamName(p.name));
@@ -1912,8 +2017,18 @@ class QuintEmitter {
       if (ids.size > 0) this.needs.set(key, [...ids].sort());
     }
     for (const id of scan.emittedOracles) {
-      const deps = this.needs.get(`${id}_ensures`);
-      if (deps) this.needs.set(`${id}_valid`, deps);
+      const ensDeps = this.needs.get(`${id}_ensures`) ?? [];
+      const origDeps = this.options.explainProbe?.fnName === id
+        ? (this.needs.get(`__lsq_orig_ensures:${id}`) ?? [])
+        : [];
+      const merged = [...new Set([...ensDeps, ...origDeps])].sort();
+      if (merged.length > 0) this.needs.set(`${id}_valid`, merged);
+    }
+    for (const id of scan.emittedCandidates) {
+      const uDeps = this.needs.get(`${id}_universe`) ?? [];
+      const eDeps = this.needs.get(`${id}_ensures`) ?? [];
+      const merged = [...new Set([...uDeps, ...eDeps])].sort();
+      if (merged.length > 0) this.needs.set(`${id}_candidates`, merged);
     }
   }
 
@@ -1925,14 +2040,340 @@ class QuintEmitter {
     return [...extra, rest].filter(Boolean).join(", ");
   }
 
+  private isResultField(e: TExpr): string | null {
+    if (e.kind === "field" && this.isVarNamed(e.obj as TExpr, "\\result")) {
+      return e.field as string;
+    }
+    return null;
+  }
+
+  private freshLocalName(base: string, used: Set<string>): string {
+    let name = base;
+    while (used.has(name) || QUINT_RESERVED.has(name)) {
+      name = `_${name}`;
+    }
+    used.add(name);
+    return name;
+  }
+
+  private validateCandidateRecord(fn: TypedFnInfo): TypeDeclInfo {
+    if (fn.returnTy.kind !== "user") {
+      throw new Error(
+        `Candidate generation requires '${fn.name}' to return a flat record type; found '${describeTy(fn.returnTy)}'`,
+      );
+    }
+    const recordDecl = this.records.get(fn.returnTy.name);
+    if (!recordDecl || !recordDecl.fields || recordDecl.fields.length === 0) {
+      throw new Error(
+        `Candidate generation requires '${fn.name}' to return a declared non-empty flat record type; found '${fn.returnTy.name}'`,
+      );
+    }
+    for (const f of recordDecl.fields) {
+      if (f.optional) {
+        throw new Error(
+          `Candidate generation for '${fn.name}' does not support optional field '${recordDecl.name}.${f.name}'`,
+        );
+      }
+      if (!isSupportedCandidateFieldTy(f.type)) {
+        throw new Error(
+          `Candidate generation for '${fn.name}' only supports flat records of bool, int, and plain string fields; field '${recordDecl.name}.${f.name}' has unsupported type '${describeTy(f.type)}'`,
+        );
+      }
+    }
+    return recordDecl;
+  }
+
+  private extractCandidateFieldExprs(fn: TypedFnInfo, recordDecl: TypeDeclInfo): Map<string, TExpr> {
+    const validFieldNames = new Set((recordDecl.fields ?? []).map(f => f.name));
+    const fieldExprs = new Map<string, TExpr>();
+    let hasWholeRecordEq = false;
+
+    for (const ens of fn.ensures) {
+      for (const conjunct of this.splitAnd(ens)) {
+        if (conjunct.kind !== "binop" || (conjunct.op !== "===" && conjunct.op !== "==")) continue;
+        const left = conjunct.left as TExpr;
+        const right = conjunct.right as TExpr;
+
+        if (this.isVarNamed(left, "\\result") || this.isVarNamed(right, "\\result")) {
+          hasWholeRecordEq = true;
+          continue;
+        }
+
+        const leftField = this.isResultField(left);
+        const rightField = this.isResultField(right);
+        if (leftField && rightField) {
+          throw new Error(
+            `Candidate defining equality for '${fn.name}' field '${leftField}' must not depend on '\\result'`,
+          );
+        }
+        const fieldName = leftField ?? rightField;
+        if (!fieldName) continue;
+        if (!validFieldNames.has(fieldName)) {
+          throw new Error(
+            `Candidate defining equality for '${fn.name}' references unknown field '${recordDecl.name}.${fieldName}'`,
+          );
+        }
+        const rhs = leftField ? right : left;
+        if (this.mentionsVar(rhs, "\\result")) {
+          throw new Error(
+            `Candidate defining equality for '${fn.name}' field '${fieldName}' must not reference '\\result' on the right-hand side`,
+          );
+        }
+        if (fieldExprs.has(fieldName)) {
+          throw new Error(
+            `Candidate generation for '${fn.name}' found duplicate defining equalities for field '${fieldName}'`,
+          );
+        }
+        fieldExprs.set(fieldName, rhs);
+      }
+    }
+
+    if (hasWholeRecordEq) {
+      throw new Error(
+        `Whole-record equality '\\result === ...' is not supported by --candidates for '${fn.name}'; provide one unconditional '\\result.<field> === <expr>' clause per field`,
+      );
+    }
+
+    const missing = (recordDecl.fields ?? [])
+      .map(f => f.name)
+      .filter(name => !fieldExprs.has(name));
+    if (missing.length > 0) {
+      throw new Error(
+        `Candidate generation for '${fn.name}' requires one unconditional '\\result.<field> === <expr>' clause per field of '${recordDecl.name}'; missing: ${missing.join(", ")}`,
+      );
+    }
+
+    return fieldExprs;
+  }
+
+  private collectModuleScopeNames(): Set<string> {
+    const names = new Set<string>();
+    for (const fn of this.mod.functions) {
+      names.add(fn.name);
+      names.add(`${fn.name}_requires`);
+      names.add(`${fn.name}_ensures`);
+      names.add(`${fn.name}_valid`);
+      names.add(`${fn.name}_universe`);
+      names.add(`${fn.name}_candidates`);
+    }
+    for (const ext of this.pureExterns.values()) {
+      names.add(ext.flat);
+      names.add(`${ext.flat}_requires`);
+      names.add(`${ext.flat}_ensures`);
+      names.add(`${ext.flat}_valid`);
+    }
+    for (const mp of this.params.values()) {
+      names.add(mp.name);
+    }
+    for (const td of this.mod.typeDecls) {
+      names.add(td.name);
+      const u = this.unions.get(td.name);
+      if (u && td.variants) {
+        for (const v of td.variants) {
+          const ctor = u.ctorName.get(v.name);
+          if (ctor) names.add(ctor);
+          names.add(`${td.name}_is_${sanitizeIdent(v.name)}`);
+        }
+        for (const fname of u.fieldOwners.keys()) {
+          names.add(`${td.name}_${sanitizeIdent(fname)}`);
+        }
+      }
+    }
+    for (const sym of this.emittedSymbols) {
+      names.add(sym.name);
+    }
+    return names;
+  }
+
+  private emitCandidateHelpers(
+    fn: TypedFnInfo,
+    paramSig: string,
+    paramCall: string,
+    retTy: string,
+    paramRenames: Map<string, string>,
+    ensuresEmitted: boolean,
+  ): string[] {
+    const out: string[] = [];
+    const recordDecl = this.validateCandidateRecord(fn);
+
+    if (fn.ensures.length === 0) {
+      throw new Error(`Candidate generation requires '${fn.name}' to have at least one ensures postcondition`);
+    }
+    if (!ensuresEmitted) {
+      throw new Error(`Candidate generation requires '${fn.name}_ensures' to emit cleanly`);
+    }
+
+    const universeKey = `${fn.name}_universe`;
+    const candidatesKey = `${fn.name}_candidates`;
+    const ensKey = `${fn.name}_ensures`;
+    const baseUsedNames = this.collectModuleScopeNames();
+    for (const p of fn.params) {
+      baseUsedNames.add(p.name);
+      baseUsedNames.add(safeParamName(p.name));
+    }
+    for (const id of [...(this.needs.get(universeKey) ?? []), ...(this.needs.get(candidatesKey) ?? [])]) {
+      const mp = this.params.get(id);
+      if (mp) baseUsedNames.add(mp.name);
+    }
+
+    const frozen = this.options.frozenUniverses?.get(fn.name);
+    let universeCode: string;
+    let localDeps: string[];
+
+    if (frozen) {
+      if (frozen.recordName !== recordDecl.name) {
+        throw new Error(
+          `Frozen candidate universe for '${fn.name}' expected record '${frozen.recordName}', found '${recordDecl.name}'`,
+        );
+      }
+      universeCode = frozen.code;
+      localDeps = [...frozen.localDeps];
+      for (const callee of localDeps) {
+        this.emittedRefs.push({
+          fn: fn.name,
+          section: "candidates",
+          callerKey: universeKey,
+          callee,
+          targetKind: "fn",
+        });
+      }
+      if (!this.isScanPass && frozen.modelParams !== undefined) {
+        const curModelParams = (this.needs.get(universeKey) ?? []).map(id => ({
+          id,
+          name: this.params.get(id)!.name,
+        }));
+        const same =
+          curModelParams.length === frozen.modelParams.length &&
+          curModelParams.every(
+            (mp, i) => mp.id === frozen.modelParams![i].id && mp.name === frozen.modelParams![i].name,
+          );
+        if (!same) {
+          throw new Error(
+            `Frozen candidate universe '${fn.name}_universe' interpretation parameters changed under this mutation`,
+          );
+        }
+      }
+    } else {
+      const fieldExprs = this.extractCandidateFieldExprs(fn, recordDecl);
+      const fields = recordDecl.fields!;
+      const usedNames = new Set(baseUsedNames);
+      const exactVar = this.freshLocalName("_exact", usedNames);
+      const startsVar = this.freshLocalName("_starts", usedNames);
+      const baseVar = this.freshLocalName("_b", usedNames);
+      const valVar = this.freshLocalName("_v", usedNames);
+
+      const exactFields = this.withRenames(paramRenames, () =>
+        fields.map(f => `${f.name}: ${this.emitExpr(fieldExprs.get(f.name)!)}`),
+      );
+      const sameTypeParams = fn.params
+        .filter(p => p.ty.kind === "user" && p.ty.name === recordDecl.name)
+        .map(p => safeParamName(p.name));
+
+      const startElems = [exactVar, ...sameTypeParams].join(", ");
+      const fieldVariationLines = fields.map((f, idx) => {
+        const inputVals = sameTypeParams.map(p => `${p}.${f.name}`);
+        let trialSet: string;
+        if (f.type!.kind === "bool") {
+          trialSet = "Set(false, true)";
+        } else if (f.type!.kind === "int" || f.type!.kind === "nat") {
+          trialSet = `Set(${[...inputVals, "0", `${baseVar}.${f.name} - 1`, `${baseVar}.${f.name} + 1`].join(", ")})`;
+        } else {
+          trialSet = `Set(${[...inputVals, '""', '"__other__"'].join(", ")})`;
+        }
+        const mapped = `${trialSet}.map(${valVar} => { ...${baseVar}, ${f.name}: ${valVar} })`;
+        return idx === 0 ? `        ${mapped}` : `          .union(${mapped})`;
+      });
+
+      const universeSig = this.withInputs(universeKey, paramSig);
+      const universeDecl = universeSig
+        ? `  pure def ${fn.name}_universe(${universeSig}): Set[${retTy}] = {`
+        : `  pure val ${fn.name}_universe: Set[${retTy}] = {`;
+      const uLines: string[] = [
+        universeDecl,
+        `    val ${exactVar} = {`,
+        ...exactFields.map((line, i) => `      ${line}${i < exactFields.length - 1 ? "," : ""}`),
+        `    }`,
+        `    val ${startsVar} = Set(${startElems})`,
+        `    ${startsVar}.union(`,
+        `      ${startsVar}.map(${baseVar} =>`,
+        ...fieldVariationLines,
+        `      ).flatten()`,
+        `    )`,
+        `  }`,
+      ];
+      universeCode = uLines.join("\n");
+
+      const depSet = this.recordLocalCalls(fn.name, "candidates", [...fieldExprs.values()], universeKey);
+      localDeps = [...depSet];
+    }
+
+    const candUsedNames = new Set(baseUsedNames);
+    const rVar = this.freshLocalName("_r", candUsedNames);
+    const callWithR = paramCall ? `${paramCall}, ${rVar}` : rVar;
+    const candidatesSig = this.withInputs(candidatesKey, paramSig);
+    const candidatesDecl = candidatesSig
+      ? `  pure def ${fn.name}_candidates(${candidatesSig}): Set[${retTy}] =`
+      : `  pure val ${fn.name}_candidates: Set[${retTy}] =`;
+    const universeArgs = this.withInputs(universeKey, paramCall, false);
+    const universeRef = universeArgs ? `${fn.name}_universe(${universeArgs})` : `${fn.name}_universe`;
+    const ensArgs = this.withInputs(ensKey, callWithR, false);
+
+    out.push(`  // Finite candidate universe derived from ${fn.name}'s LemmaScript contract`);
+    out.push(universeCode);
+    out.push("");
+    out.push(`  // Finite contract-filtered candidates for ${fn.name}`);
+    out.push(candidatesDecl);
+    out.push(`    ${universeRef}.filter(${rVar} => ${ensKey}(${ensArgs}))`);
+    out.push("");
+
+    const modelParams = !this.isScanPass
+      ? (this.needs.get(universeKey) ?? []).map(id => ({ id, name: this.params.get(id)!.name }))
+      : undefined;
+    this.candidateUniverses.set(fn.name, {
+      code: universeCode,
+      localDeps,
+      recordName: recordDecl.name,
+      ...(modelParams !== undefined ? { modelParams } : {}),
+    });
+    this.emittedCandidates.push(fn.name);
+    this.emittedSymbols.push({ name: `${fn.name}_universe`, kind: "candidate helper" });
+    this.emittedSymbols.push({ name: `${fn.name}_candidates`, kind: "candidate helper" });
+
+    return out;
+  }
+
   private emitFunctions(): string[] {
     const out: string[] = [];
     const targetDecls = this.selectDeclarations();
+    const targetNames = new Set(targetDecls.map(d => d.name));
+
+    const candidateSet = new Set<string>();
+    for (const rawName of this.options.candidates ?? []) {
+      const name = rawName.trim();
+      if (!name || candidateSet.has(name)) continue;
+      candidateSet.add(name);
+      if (!this.localFns.has(name)) {
+        this.diagnostics.push({
+          severity: "error",
+          fn: name,
+          section: "candidates",
+          message: `Candidate function '${name}' does not exist in module`,
+        });
+      } else if (!targetNames.has(name)) {
+        this.diagnostics.push({
+          severity: "error",
+          fn: name,
+          section: "candidates",
+          message: `Candidate function '${name}' is excluded by --include`,
+        });
+      }
+    }
 
     for (const decl of targetDecls) {
       const hasContracts = decl.requires.length > 0 || decl.ensures.length > 0;
-      const paramRenames: Record<string, string> = {};
-      for (const p of decl.params) paramRenames[p.name] = safeParamName(p.name);
+      const wantsCandidates = !decl.isExtern && candidateSet.has(decl.name);
+      const paramRenames = new Map<string, string>();
+      for (const p of decl.params) paramRenames.set(p.name, safeParamName(p.name));
 
       let paramSig: string;
       let retTy: string;
@@ -1941,7 +2382,7 @@ class QuintEmitter {
         retTy = this.emitTy(decl.returnTy);
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
-        if (hasContracts || decl.isExtern || this.options.include?.includes(decl.name)) {
+        if (hasContracts || decl.isExtern || wantsCandidates || this.options.include?.includes(decl.name)) {
           this.diagnostics.push({ severity: "error", fn: decl.name, section: "type", message: msg });
           out.push(`  // Note: ${decl.name} omitted (${msg})`);
           out.push("");
@@ -1960,6 +2401,7 @@ class QuintEmitter {
           out.push(`    ${reqStr}`);
           out.push("");
           this.emittedRequires.push(decl.name);
+          this.emittedSymbols.push({ name: reqKey, kind: "requires predicate" });
           this.recordLocalCalls(decl.name, "requires", decl.requires);
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
@@ -1974,11 +2416,13 @@ class QuintEmitter {
         if (defSpec) {
           try {
             const bodyStr = this.withRenames(paramRenames, () => this.emitExpr(defSpec));
-            out.push(this.defHead(decl.name, this.withInputs(decl.name, paramSig), retTy));
-            out.push(`    ${bodyStr}`);
+            const defCode = `${this.defHead(decl.name, this.withInputs(decl.name, paramSig), retTy)}\n    ${bodyStr}`;
+            out.push(defCode);
             out.push("");
             this.emittedPureFns.add(decl.name);
-            this.recordLocalCalls(decl.name, "helper", [defSpec]);
+            this.emittedSymbols.push({ name: decl.name, kind: "pure helper" });
+            const callees = this.recordLocalCalls(decl.name, "helper", [defSpec]);
+            this.recordHelperMeta(decl.name, defCode, callees);
           } catch {
             // Diagnosed cleanly when emitting `<fn>_ensures` below
           }
@@ -1992,10 +2436,11 @@ class QuintEmitter {
             this.foldCalls = null;
           }
           if (foldBody) {
-            out.push(this.defHead(decl.name, this.withInputs(decl.name, paramSig), retTy));
-            out.push(`    ${foldBody}`);
+            const defCode = `${this.defHead(decl.name, this.withInputs(decl.name, paramSig), retTy)}\n    ${foldBody}`;
+            out.push(defCode);
             out.push("");
             this.emittedPureFns.add(decl.name);
+            this.emittedSymbols.push({ name: decl.name, kind: "pure helper" });
             for (const callee of foldCalls) {
               this.emittedRefs.push({
                 fn: decl.name,
@@ -2005,42 +2450,165 @@ class QuintEmitter {
                 targetKind: "fn",
               });
             }
+            this.recordHelperMeta(decl.name, defCode, foldCalls);
           }
         }
       }
 
+      let ensuresEmitted = false;
       if (decl.ensures.length > 0) {
         const resName = this.resultName(decl);
         const ensKey = `${decl.name}_ensures`;
         try {
           const resDomain = this.withRenames(paramRenames, () => this.extractResultDomain(decl));
-          const ensStr = this.withRenames({ ...paramRenames, "\\result": resName }, () =>
+          const ensRenames = new Map(paramRenames);
+          ensRenames.set("\\result", resName);
+          const guardCandidates = resDomain !== null || wantsCandidates;
+          const ensStr = this.withRenames(ensRenames, () =>
             decl.ensures
-              .map(e => this.emitEnsuresClause(e, resDomain !== null, decl.name, ensKey))
+              .map(e => this.emitEnsuresClause(e, guardCandidates, decl.name, ensKey))
               .join(" and\n    "),
           );
           const ensParams = paramSig ? `${paramSig}, ${resName}: ${retTy}` : `${resName}: ${retTy}`;
           out.push(this.defHead(ensKey, this.withInputs(ensKey, ensParams), "bool"));
           out.push(`    ${ensStr}`);
           out.push("");
+          ensuresEmitted = true;
           this.emittedEnsures.push(decl.name);
+          this.emittedSymbols.push({ name: ensKey, kind: "ensures predicate" });
           this.recordLocalCalls(decl.name, "ensures", decl.ensures);
 
           if (resDomain) {
-            const rBinder = this.validBinderName(decl);
-            const callWithR = paramCall ? `${paramCall}, ${rBinder}` : rBinder;
+            const probe = this.options.explainProbe;
             const validKey = `${decl.name}_valid`;
-            out.push(`  // Nondeterministic oracle: ALL return values permitted by ${decl.name}'s LemmaScript contract`);
-            out.push(this.defHead(validKey, this.withInputs(validKey, paramSig), `Set[${retTy}]`));
-            out.push(`    ${resDomain}.filter(${rBinder} => ${ensKey}(${this.withInputs(ensKey, callWithR, false)}))`);
-            out.push("");
-            this.emittedOracles.push(decl.name);
+            if (
+              probe &&
+              probe.fnName === decl.name &&
+              !decl.isExtern &&
+              decl.returnTy.kind === "bool" &&
+              probe.originalFn.returnTy.kind === "bool" &&
+              probe.originalFn.ensures.length > 0
+            ) {
+              const origEnsKey = `__lsq_orig_ensures:${decl.name}`;
+              const probeUsed = this.collectModuleScopeNames();
+              for (const p of decl.params) {
+                probeUsed.add(p.name);
+                probeUsed.add(safeParamName(p.name));
+              }
+              for (const id of this.needs.get(validKey) ?? []) {
+                const mp = this.params.get(id);
+                if (mp) probeUsed.add(mp.name);
+              }
+              const origEnsName = this.freshLocalName(`__lsq_orig_${decl.name}_ensures`, probeUsed);
+              const origValidName = this.freshLocalName(`__lsq_orig_${decl.name}_valid`, probeUsed);
+              const mutValidName = this.freshLocalName(`__lsq_mut_${decl.name}_valid`, probeUsed);
+              const origVar = this.freshLocalName("_orig", probeUsed);
+              const mutVar = this.freshLocalName("_mut", probeUsed);
+              const rVar = this.freshLocalName("_r", probeUsed);
+
+              const origDecl: CallableDecl = { ...decl, ensures: probe.originalFn.ensures };
+              const origResName = this.resultName(origDecl, origEnsKey);
+              const origEnsRenames = new Map(paramRenames);
+              origEnsRenames.set("\\result", origResName);
+              const origEnsStr = this.withRenames(origEnsRenames, () =>
+                probe.originalFn.ensures
+                  .map(e => this.emitEnsuresClause(e, true, decl.name, origEnsKey))
+                  .join(" and\n    "),
+              );
+              this.recordLocalCalls(decl.name, "ensures", probe.originalFn.ensures, origEnsKey);
+
+              const origEnsParams = paramSig ? `${paramSig}, ${origResName}: ${retTy}` : `${origResName}: ${retTy}`;
+              const callWithProbeR = paramCall ? `${paramCall}, ${rVar}` : rVar;
+              const origValidSig = this.withInputs(origEnsKey, paramSig);
+              const mutValidSig = this.withInputs(ensKey, paramSig);
+              const validSig = this.withInputs(validKey, paramSig);
+              const origValidArgs = this.withInputs(origEnsKey, paramCall, false);
+              const mutValidArgs = this.withInputs(ensKey, paramCall, false);
+              const origValidCall = origValidArgs ? `${origValidName}(${origValidArgs})` : origValidName;
+              const mutValidCall = mutValidArgs ? `${mutValidName}(${mutValidArgs})` : mutValidName;
+              const argsExpr =
+                decl.params.length === 0
+                  ? '"()"'
+                  : decl.params.length === 1
+                    ? safeParamName(decl.params[0].name)
+                    : `(${paramCall})`;
+
+              out.push(this.defHead(origEnsName, this.withInputs(origEnsKey, origEnsParams), "bool"));
+              out.push(`    ${origEnsStr}`);
+              out.push("");
+              out.push(this.defHead(origValidName, origValidSig, "Set[bool]"));
+              out.push(`    ${resDomain}.filter(${rVar} => ${origEnsName}(${this.withInputs(origEnsKey, callWithProbeR, false)}))`);
+              out.push("");
+              out.push(this.defHead(mutValidName, mutValidSig, "Set[bool]"));
+              out.push(`    ${resDomain}.filter(${rVar} => ${ensKey}(${this.withInputs(ensKey, callWithProbeR, false)}))`);
+              out.push("");
+              out.push(`  // Explain probe: compares original vs mutated ${decl.name}_valid answers`);
+              out.push(`${this.defHead(validKey, validSig, "Set[bool]")} {`);
+              out.push(`    val ${origVar} = ${origValidCall}`);
+              out.push(`    val ${mutVar} = ${mutValidCall}`);
+              out.push(`    if (${origVar} != ${mutVar})`);
+              out.push(`      (`);
+              out.push(`        q::debug("__LSQ_ORIG_${probe.tagToken}__", ${origVar}),`);
+              out.push(`        q::debug("__LSQ_MUT_${probe.tagToken}__", ${mutVar}),`);
+              out.push(`        q::debug("__LSQ_ARGS_${probe.tagToken}__", ${argsExpr}),`);
+              out.push(`        q::debug("__LSQ_END_${probe.tagToken}__", true)`);
+              out.push(`      )._2`);
+              out.push(`    else ${mutVar}`);
+              out.push(`  }`);
+              out.push("");
+              this.emittedOracles.push(decl.name);
+              this.emittedSymbols.push({ name: validKey, kind: "oracle" });
+            } else {
+              const rBinder = this.validBinderName(decl);
+              const callWithR = paramCall ? `${paramCall}, ${rBinder}` : rBinder;
+              out.push(`  // Nondeterministic oracle: ALL return values permitted by ${decl.name}'s LemmaScript contract`);
+              out.push(this.defHead(validKey, this.withInputs(validKey, paramSig), `Set[${retTy}]`));
+              out.push(`    ${resDomain}.filter(${rBinder} => ${ensKey}(${this.withInputs(ensKey, callWithR, false)}))`);
+              out.push("");
+              this.emittedOracles.push(decl.name);
+              this.emittedSymbols.push({ name: validKey, kind: "oracle" });
+            }
           }
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
           this.diagnostics.push({ severity: "error", fn: decl.name, section: "ensures", message: msg });
           out.push(`  // Note: ${decl.name}_ensures omitted (${msg})`);
           out.push("");
+        }
+      }
+
+      if (wantsCandidates && decl.fn) {
+        try {
+          out.push(...this.emitCandidateHelpers(decl.fn, paramSig, paramCall, retTy, paramRenames, ensuresEmitted));
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          this.diagnostics.push({ severity: "error", fn: decl.name, section: "candidates", message: msg });
+          out.push(`  // Note: ${decl.name}_candidates omitted (${msg})`);
+          out.push("");
+        }
+      }
+    }
+
+    if (this.emittedCandidates.length > 0) {
+      const byName = new Map<string, { name: string; kind: string }[]>();
+      for (const sym of this.emittedSymbols) {
+        const list = byName.get(sym.name) ?? [];
+        list.push(sym);
+        byName.set(sym.name, list);
+      }
+      for (const fnName of this.emittedCandidates) {
+        for (const generatedName of [`${fnName}_universe`, `${fnName}_candidates`]) {
+          const entries = byName.get(generatedName) ?? [];
+          if (entries.length > 1) {
+            const others = entries.filter(e => e.kind !== "candidate helper");
+            const otherDesc = others.length > 0 ? others.map(o => o.kind).join(", ") : "another emitted declaration";
+            this.diagnostics.push({
+              severity: "error",
+              fn: fnName,
+              section: "candidates",
+              message: `Generated helper '${generatedName}' collides with existing ${otherDesc} in module`,
+            });
+          }
         }
       }
     }
@@ -2069,7 +2637,7 @@ class QuintEmitter {
     return out;
   }
 
-  emit(sourceName: string): QuintEmitResult {
+  emit(sourceName: string): QuintEmitResult & { meta: QuintEmitMetadata } {
     const base = path.basename(sourceName, ".ts");
     const modName = this.options.moduleName ?? `${sanitizeIdent(base)}_contracts`;
     this.planParameters();
@@ -2083,20 +2651,47 @@ class QuintEmitter {
       "}",
       "",
     ];
+    const publicParameters: Record<string, string[]> = {};
+    for (const [key, ids] of this.needs) {
+      if (!key.startsWith("__lsq_orig_ensures:")) {
+        publicParameters[key] = ids;
+      }
+    }
+    const emitted: QuintEmitResult["emitted"] = {
+      types: [...this.emittedTypes],
+      helpers: [...this.emittedPureFns],
+      requires: [...this.emittedRequires],
+      ensures: [...this.emittedEnsures],
+      oracles: [...this.emittedOracles],
+      parameters: publicParameters,
+    };
+    if (this.emittedCandidates.length > 0) {
+      emitted.candidates = [...this.emittedCandidates];
+    }
+    const helperCalls = new Map<string, string[]>();
+    for (const [fnName, callees] of this.helperCalls.entries()) {
+      helperCalls.set(fnName, [...callees]);
+    }
     return {
       code: lines.join("\n"),
       moduleName: modName,
       diagnostics: [...this.diagnostics],
-      emitted: {
-        types: [...this.emittedTypes],
-        helpers: [...this.emittedPureFns],
-        requires: [...this.emittedRequires],
-        ensures: [...this.emittedEnsures],
-        oracles: [...this.emittedOracles],
-        parameters: Object.fromEntries(this.needs),
+      emitted,
+      meta: {
+        candidateUniverses: new Map(this.candidateUniverses),
+        helperDefinitions: new Map(this.helperDefinitions),
+        helperCalls,
       },
     };
   }
+}
+
+export function emitQuintWithMetadata(
+  mod: QuintInputModule,
+  sourceName: string,
+  options: InternalQuintEmitOptions = {},
+): QuintEmitResult & { meta: QuintEmitMetadata } {
+  return new QuintEmitter(mod, options).emit(sourceName);
 }
 
 export function emitQuint(
@@ -2104,7 +2699,8 @@ export function emitQuint(
   sourceName: string,
   options: QuintEmitOptions = {},
 ): QuintEmitResult {
-  return new QuintEmitter(mod, options).emit(sourceName);
+  const { meta: _meta, ...result } = emitQuintWithMetadata(mod, sourceName, options);
+  return result;
 }
 
 export function emitQuintFile(

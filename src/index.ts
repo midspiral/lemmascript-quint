@@ -43,6 +43,9 @@ export {
   mutateContracts,
   type ClauseMutationResult,
   type MutateContractsOptions,
+  type MutationExplainBounds,
+  type MutationExplanation,
+  type MutationExplainWitness,
   type MutationReport,
   type MutationStatus,
 } from "./mutate.js";

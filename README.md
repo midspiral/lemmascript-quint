@@ -10,9 +10,9 @@ Satellite package connecting [**LemmaScript**](https://lemmascript.org/) (unboun
 ## Features
 
 1. **Strict Quint Contract Emitter (`emit` / `check`):**
-   Compiles LemmaScript types (records, string unions, discriminated-union ADTs, `Set`, `Map`), `//@ requires`, `//@ ensures`, integer & `Set`/`Map`-domain quantifiers, definitional helpers, verified structural list folds (sum/count, first-match, repeat, list-map, slice-update), bounded nondeterministic `<fn>_valid` oracles, and explicit `model_<fn>` interpretation parameters for abstract or unlowered pure calls into `<file>.contracts.qnt`. Fails closed on unsupported constructs and removes stale artifacts on error.
+   Compiles LemmaScript types (records, string unions, discriminated-union ADTs, `Set`, `Map`), `//@ requires`, `//@ ensures`, integer & `Set`/`Map`-domain quantifiers, definitional helpers, verified structural list folds (sum/count, first-match, repeat, list-map, slice-update), bounded nondeterministic `<fn>_valid` oracles, explicit `model_<fn>` interpretation parameters for abstract or unlowered pure calls, and opt-in flat-record candidate generators (`--candidates=<fn1,fn2>` → `<fn>_universe` / `<fn>_candidates`) into `<file>.contracts.qnt`. Fails closed on unsupported constructs and removes stale artifacts on error.
 2. **Clause-by-Clause & Sub-Conjunct Contract Adequacy / Mutation Runner (`mutate`) + Symbolic Verification (`verify`):**
-   Drops each `//@ ensures` clause one by one (and automatically splits definitional boolean conjunctions like `\result === (A && B && C)` into individual sub-conjunct mutations at the Typed IR level, without touching your source files), regenerates `.contracts.qnt` into an isolated temp workspace, and runs Quint (`--mode=simulate` via `quint run`, or `--mode=verify` via Apalache/TLC `quint verify`) to report which clauses are *killed* by a system invariant vs. *survived*.
+   Drops each `//@ ensures` clause one by one (and automatically splits definitional boolean conjunctions like `\result === (A && B && C)` into individual sub-conjunct mutations at the Typed IR level, without touching your source files), regenerates `.contracts.qnt` into an isolated temp workspace (freezing `--candidates` trial universes from the original contract), and runs Quint (`--mode=simulate` via `quint run`, or `--mode=verify` via Apalache/TLC `quint verify`) to report which clauses are *killed* by a system invariant vs. *survived*. Pass `--explain` to re-run surviving Boolean `_valid` mutations in a separate sandbox and report concrete inputs where the mutated contract allows different answers than the original (or report when no differing call was seen, or when probing is unavailable for that helper).
 3. **Lossless `quint-connect` MBT Harness (`lemmascript-quint/connect`):**
    Shared TypeScript runner for `quint run --mbt --out-itf=...` with exact `bigint` ITF decoding (no `Number` truncation), distinct `Set`/`Map`/`List` handling, canonical state comparison (`canonicalStringify`), and required action-coverage checks.
 
@@ -32,27 +32,59 @@ npm install -g lemmascript lemmascript-quint
 
 ## CLI Usage
 
+Examples are drawn from the [case studies](#case-studies) (Folio and Runoff):
+
 ```sh
 # Emit <file>.contracts.qnt strictly from a LemmaScript-annotated TypeScript file
 lemmascript-quint emit src/core.ts
 
 # Emit and run `quint typecheck` (deletes stale output on failure)
-lemmascript-quint check src/core.ts --manifest=artifacts/contracts.manifest.json
+mkdir -p artifacts && lemmascript-quint check src/core.ts --manifest=artifacts/contracts.manifest.json
 
-# Challenge every //@ ensures clause against a Quint system invariant
+# Folio: opt-in flat-record candidate generation (emits mergeCell_universe and mergeCell_candidates)
+lemmascript-quint check src/core.ts --candidates=mergeCell
+
+# Folio: challenge every //@ ensures clause against Safety
+# (pass the same --candidates list used when generating .contracts.qnt)
 lemmascript-quint mutate src/core.ts \
+  --candidates=mergeCell \
   --spec=specs/folio.qnt \
   --invariant=Safety \
   --fn=mergeCell \
-  --max-samples=200 \
+  --max-samples=80 \
+  --max-steps=25 \
   --seed=0xf0110
 
-# Exhaustively verify a finite Quint module with TLC or Apalache
+# Runoff: explain surviving Boolean _valid mutations with concrete differing inputs
+lemmascript-quint mutate src/tally.ts \
+  --spec=specs/runoff.qnt \
+  --main=runoff \
+  --invariant=RunoffSafety \
+  --fn=canAcceptBallot \
+  --max-samples=200 \
+  --max-steps=25 \
+  --seed=0x42 \
+  --explain
+
+# Runoff: exhaustively verify a finite Quint module with TLC or Apalache
 lemmascript-quint verify specs/runoff.qnt \
   --main=runoff_exhaustive \
   --invariant=RunoffSafety \
   --verifier=tlc
 ```
+
+When a Boolean `_valid` mutation survives (for example, `canAcceptBallot[0.3]` in Runoff with widened inputs before adding `NonemptyRankingsInv`), `--explain` prints the first differing call observed within the simulation budget:
+
+```text
+  [survived       ] canAcceptBallot[0.3]  drop conjunct (ranking.length > 0)
+    Probed helper        canAcceptBallot_valid
+    Evaluated arguments  ("open", "open", "v1", "", [], Set("A", "B", "C"))
+    Original answers     Set(false)
+    Mutated answers      Set(true)
+    RunoffSafety         no violation found within the simulation budget
+```
+
+With `NonemptyRankingsInv` conjoined into `RunoffSafety`, all five `canAcceptBallot` mutations are killed.
 
 ## Library Usage (`quint-connect` MBT)
 

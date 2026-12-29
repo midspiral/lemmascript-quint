@@ -20,6 +20,7 @@ Therefore, the emitter does **not** try to compile arbitrary TypeScript function
 3. **Nondeterministic contract oracles** (`<fn>_valid`) whenever a function’s postcondition pins its return value into a finite scalar set—so Quint explores *every* return value the LemmaScript contract permits, catching contracts that are too weak even when the implementation is correct.
 4. **Defined pure helpers** (`<fn>`) *only* when the function is either defined directly by its contract (`//@ ensures \result === E`) or matches one of five strictly-checked structural list-fold patterns.
 5. **Parameterized calls to abstract or unlowered pure functions** (`model_<fn>`): when an emitted definition calls a pure `//@ extern` function or an unlowered local function that has an emitted contract (`<fn>_ensures`), the emitter never invents an arbitrary fallback choice (such as `.fold(-1, ...)`). Instead, every caller receives an explicit typed interpretation parameter (`model_<fn>`) threaded transitively through its own callers.
+6. **Opt-in flat-record candidate generators** (`<fn>_universe` and `<fn>_candidates`) when selected via `--candidates=<fn1,fn2>`.
 
 If an implementation uses complex recursion or loops (such as a search loop or CRDT collection merge), its body is not lowered—its contract predicates and (when bounded) its oracle are exported, and any emitted definition calling it as a value is parameterized by an interpretation. See [DESIGN_TRANSLATION.md](DESIGN_TRANSLATION.md) for the full 0.2.0 semantics rationale.
 
@@ -100,13 +101,13 @@ Quint requires every quantifier to iterate over an explicit finite `Set`. The em
 
 ## 4. What Gets Emitted for Each Function
 
-For every function `fn(p1, ..., pn): R` in the module (or in the `--include` allowlist plus its transitive local dependencies), the emitter produces up to four definitions:
+For every function `fn(p1, ..., pn): R` in the module (or in the `--include` allowlist plus its transitive local dependencies), the emitter produces up to four definitions (plus opt-in `fn_universe` and `fn_candidates` when listed in `--candidates`):
 
-### 1. Precondition Predicate: `fn_requires(p1, ..., pn): bool`
-Emitted whenever `fn` has one or more `//@ requires` clauses, conjoined with `and`. Protocol actions can assert `fn_requires(...)` at call sites to verify that the system actually satisfies the function’s assumptions.
+### 1. Precondition Predicate: `fn_requires(model_..., p1, ..., pn): bool`
+Emitted whenever `fn` has one or more `//@ requires` clauses, conjoined with `and` (with leading `model_<callee>` parameters if any clause calls an abstract or unlowered pure function). Protocol actions can assert `fn_requires(...)` at call sites to verify that the system actually satisfies the function’s assumptions.
 
-### 2. Pure Non-Recursive Helper: `fn(p1, ..., pn): R`
-Quint protocol specs often call pure helpers (like `isFreeBlock`, `stampGe`, `countFree`, or `holdBlock`). Because Quint forbids general recursion, the emitter lowers `fn` to a `pure def` in **only two sound ways**:
+### 2. Pure Non-Recursive Helper: `fn(model_..., p1, ..., pn): R`
+Quint protocol specs often call pure helpers (like `isFreeBlock`, `stampGe`, `countFree`, or `holdBlock`). Because Quint forbids general recursion, the emitter lowers `fn` to a `pure def` in **only two sound ways** (and never lowers impure `//@ havoc` functions):
 
 - **Path A — Definitional Contract (`//@ ensures \result === E`):**
   For local functions, if any postcondition directly equates `\result` to a non-recursive expression `E` (that does not mention `\result` or `fn`), `fn` is emitted straight from `E`. Pure `//@ extern` and imported declarations are conservatively kept parameterized as `model_<fn>` even when their contract has the form `\result === E`.
@@ -124,7 +125,7 @@ If a function matches neither Path A nor Path B (e.g., `mergeCell` or recursive 
 ### 3. Postcondition Relation: `fn_ensures(model_..., p1, ..., pn, res): bool`
 Emitted whenever `fn` has one or more `//@ ensures` clauses, binding `\result` to a capture-free result name (`res`, or `_res` / `_res0` / … if `res` collides with any parameter or quantifier binder) and conjoining all clauses with `and`.
 
-When `fn` also has a finite candidate domain (`fn_valid`), any clause where `\result` (or a quantifier variable depending on `\result`) either flows into or controls execution of a partial operation—a callee with `//@ requires`, array indexing, `Map.get`, or integer division/modulo—is preceded by its short-circuit well-formedness guard (e.g., `callee_requires(...)` or `0 <= i and i < xs.length()`). Unconditional input-only subexpressions are left untouched.
+When `fn` also has a finite candidate domain (`fn_valid`) or opt-in candidate generation (`--candidates`), any clause where `\result` (or a quantifier variable depending on `\result`) either flows into or controls execution of a partial operation—a callee with `//@ requires`, array indexing, `Map.get`, or integer division/modulo—is preceded by its short-circuit well-formedness guard (e.g., `callee_requires(...)` or `0 <= i and i < xs.length()`). Unconditional input-only subexpressions are left untouched.
 
 ### 4. Bounded Nondeterministic Oracle: `fn_valid(model_..., p1, ..., pn): Set[R]`
 When `R` is `bool` (domain `Set(true, false)`) or `int`/`nat` and `fn`’s `//@ ensures` clauses bound `\result` into a finite integer set `D` (either in a single clause like `\result === -1 || (0 <= \result && \result + k <= seats.length)` or across separate `//@ ensures` lines like `0 <= \result` and `\result <= n`):
@@ -144,36 +145,67 @@ If a pure `//@ extern` function or an unlowered pure local function with an emit
 - All occurrences of `callee` within a caller share the same `model_<callee>` parameter, preserving purity and congruence (e.g., `pick(n) - pick(n)` always equals `0` for every pure interpretation).
 - The `emitted.parameters` map on `QuintEmitResult` (and in `--manifest` JSON) records the sorted list of parameterized dependencies for every emitted definition that requires them.
 - The Quint protocol decides how to instantiate `model_<callee>`: supply a concrete policy and check it against `callee_valid`/`callee_ensures`, reuse an action's nondeterministic pick, or explore all admissible finite function tables at initialization.
-- Unlowered local functions with **no** contract still fail strict emission with a diagnostic naming the missing helper.
+- Unlowered local functions with **no** contract, and impure local functions (`isPure === false`, e.g., `//@ havoc`), still fail strict emission with a diagnostic naming the callee.
+- During `mutate`, if dropping a clause silently rebinds a definition's interpretation parameters to different callees of the same arity, `mutate` classifies the mutant as `typecheck-error` rather than letting the protocol pass the wrong interpretation.
 
 ---
 
-## 5. Structured Outputs and the Candidate-Domain Boundary
+## 5. Structured Outputs and Candidate Generation (`--candidates`)
 
 For **scalar** returns (`bool` or bounded `int`), `fn_valid` is synthesized automatically from the `//@ ensures` bounds.
 
-For **structured record or list** returns (such as Folio’s `mergeCell(a: Cell, b: Cell): Cell`), the emitter cannot blindly enumerate all infinite `Cell` values. Instead:
-- The emitter exports the exact relation `mergeCell_ensures(a, b, res): bool`.
-- The handwritten Quint protocol model supplies a small finite **candidate domain** `U(a, b)` and filters it through `mergeCell_ensures`:
-  ```quint
-  pure def candidates(a: Cell, b: Cell): Set[Cell] =
-    universe(a, b).filter(res => mergeCell_ensures(a, b, res))
-  ```
-- **Important caveat:** Any invariant hardcoded into `universe(a, b)` (for instance, fixing `id: a.id` before filtering) will mask mutations to the corresponding `//@ ensures` clause. Keep `universe` broad enough to offer the bad values you expect the contract to forbid, and verify `candidates(a, b).size() > 0` so an inconsistent contract never silently disables transitions.
+For **structured record or list** returns (such as Folio’s `mergeCell(a: Cell, b: Cell): Cell`), the emitter cannot blindly enumerate all infinite values of the type. By default, it exports only `mergeCell_ensures(a, b, res): bool`, and a protocol spec can supply its own finite candidate domain `U(a, b)` filtered through `mergeCell_ensures`.
+
+### Opt-In Record Candidates (`--candidates`)
+
+Pass `--candidates=<fn1,fn2>` to `emit`, `check`, or `mutate` (or `candidates: [...]` in `QuintEmitOptions` / `MutateContractsOptions`) to generate finite candidate helpers for selected record-returning functions. For example, running with `--candidates=mergeCell` adds these two helpers to `core.contracts.qnt` (leaving unflagged output unchanged):
+
+```quint
+pure def mergeCell_universe(a: Cell, b: Cell): Set[Cell] = { ... }
+
+pure def mergeCell_candidates(a: Cell, b: Cell): Set[Cell] =
+  mergeCell_universe(a, b).filter(_r => mergeCell_ensures(a, b, _r))
+```
+
+- **Requirements (v1):** flat, non-empty record of `bool`, `int`/`nat` (including `bigint`), and plain `string` (no string unions, optional fields, nested records, or collections); local function (not `//@ extern`) inside `--include` closure; exactly one unconditional `\result.field === expr` (or `==`, either side) per field with no `\result` on the RHS. Whole-record equalities (`\result === { ... }`) are rejected; extra relational clauses remain in `<fn>_ensures`. Zero-arg functions emit `pure val` when they take no `model_<callee>` parameters (and `pure def` otherwise).
+- **Trial universe & parameterized calls:** starts from the exact per-field record plus same-type input record parameters, then varies one field at a time across input fields and `false`/`true`, `0` and `current ± 1`, or `""` and `"__other__"`. If defining field equalities or extra `ensures` clauses call an abstract or unlowered pure function, `<fn>_universe` and `<fn>_candidates` receive the corresponding `model_<callee>` interpretation parameters (recorded in `emitted.parameters`). No default selector `<fn>` is emitted, and callers keep `<fn>_requires` explicit.
+- **Mutation freezing:** `mutate` freezes `<fn>_universe` from the original contract and filters with the mutated `<fn>_ensures`. A frozen `<fn>_universe` retains its baseline `model_<callee>` parameters even when a mutated `<fn>_ensures` drops its reference to `callee`. If a mutation removes or changes any direct or transitive helper dependency of `<fn>_universe`—or changes `<fn>_universe`’s interpretation parameter list (for example, downgrading a lowered helper into an unlowered parameterized function)—`mutate` reports `emit-error`.
+- **Manifest and strictness:** `--manifest` includes `emitted.candidates` only when used. Unsupported requests, missing helper dependencies, and name collisions fail closed.
+- **Finite-sample caveat:** `_candidates` is a finite sample, not an exhaustive oracle like `_valid`; keep an invariant like `candidates(...).size() > 0` so an empty set cannot silently disable `oneOf()`.
+
+For structured outputs outside this subset (such as discriminated unions or records with list fields), supply a handwritten candidate domain `U(...)` filtered by `<fn>_ensures`, keeping `U` broad enough not to mask contract mutations.
 
 ---
 
-## 6. Strictness and Failure Semantics
+## 6. Explaining Surviving Mutations (`mutate --explain`)
+
+A `survived` mutation has two very different explanations:
+1. The simulator **never tried an input** where removing the clause changed the contract’s answer.
+2. The simulator **did** hit an input where the mutated contract allowed a different answer (for example, `Set(true)` instead of `Set(false)`), yet the system invariant still passed.
+
+Pass `--explain` (or `explain: true` in `MutateContractsOptions`) to distinguish these cases for surviving Boolean `_valid` helpers after the normal mutation run completes:
+
+- **Scope (v1):** TypeScript simulator (`--mode=simulate`, `backend: "typescript"`) and Boolean `_valid` helpers (`<fn>_valid`), including parameterized Boolean helpers that take `model_<callee>` interpretations.
+- **Mechanism:** each supported survivor is re-run in a separate temporary sandbox with the exact same seed and bounds (`maxSamples`, `maxSteps`). The probe wraps `<fn>_valid` to compare the original and mutated `Set[bool]` answer sets on every evaluation (applying the same candidate well-formedness guards to both, and threading any `model_<callee>` parameters through the probe helpers), logging the first differing value-argument tuple (omitting function-typed `model_*` parameters) and both answer sets via `q::debug` while returning the mutated answer set unchanged. Diagnostic probing never alters mutation verdicts or exit codes; probe failures (including I/O errors) degrade cleanly to `unavailable`.
+- **Output (`explanation` in JSON and CLI):** omitted when `--explain` is not enabled; present on each `survived` result when enabled, with run `bounds` and one of three kinds:
+  - `difference` — captures `helper` (`<fn>_valid`) and the first `witness` (`args`, `originalAnswers`, `mutatedAnswers`, `originalSet`, `mutatedSet`).
+  - `none-observed` — no differing call to `<fn>_valid` was seen within the simulation budget.
+  - `unavailable` — unsupported helper/mode (for example, non-Boolean or record helpers), failed probe, or unreadable output.
+- **Interpretation caveats:** a disabled Quint action can still evaluate a helper, so `difference` establishes only what `<fn>_valid` returned on those arguments (not that the transition was taken). Likewise, `none-observed` covers only calls to `<fn>_valid`—silence can mean a missing generator input, an unused `<fn>_valid` oracle (e.g., if the spec calls the pure helper `<fn>` directly instead of `<fn>_valid`), or a genuinely redundant clause.
+
+---
+
+## 7. Strictness and Failure Semantics
 
 Emission is **strict by default**:
 - Any `//@ requires` or `//@ ensures` clause containing an unsupported construct (unbounded quantifier, `real` arithmetic, unsupported type, unsupported operator) produces a structured `QuintDiagnostic` and fails with `QuintEmitError` instead of silently emitting a comment.
-- Any emitted contract that calls another local function in the same TypeScript file which has neither a non-recursive Quint lowering nor an emitted contract fails immediately with a diagnostic naming the missing helper.
+- Any emitted contract that calls another local function in the same TypeScript file which is impure (`//@ havoc`) or has neither a non-recursive Quint lowering nor an emitted contract fails immediately with a diagnostic naming the callee.
 - On CLI emission or `quint typecheck` failure, any pre-existing stale `.contracts.qnt` file is removed so downstream `quint run` commands can never silently validate against stale contracts.
 - Pass `--allow-omitted` only when you explicitly want a best-effort preview while debugging.
 
 ---
 
-## 7. End-to-End Examples
+## 8. End-to-End Examples
 
 ### Scalar Search Oracle (Quintet’s `findContiguous`)
 
@@ -200,6 +232,20 @@ pure def findContiguous_ensures(seats: List[Seat], k: int, res: int): bool =
 
 pure def findContiguous_valid(seats: List[Seat], k: int): Set[int] =
   Set((-1)).union(0.to((seats.length() - k))).filter(_r => findContiguous_ensures(seats, k, _r))
+```
+
+### Parameterized Call to an Unlowered Search (Quintet’s `pickNextWaitlisted`)
+
+Because `findContiguous` is unlowered, `pickNextWaitlisted` receives an explicit `model_findContiguous` parameter alongside short-circuit bounds guards on candidate indexing:
+
+```quint
+pure def pickNextWaitlisted_ensures(model_findContiguous: (List[Seat], int) => int, seats: List[Seat], waitlist: List[WaitEntry], res: int): bool =
+  (((res == (-1)) or ((0 <= res) and (res < waitlist.length())))) and
+  (((res >= 0) implies ((0 <= res) and (res < waitlist.length()))) and (((res >= 0) implies (model_findContiguous(seats, waitlist[res].partySize) >= 0)))) and
+  ...
+
+pure def pickNextWaitlisted_valid(model_findContiguous: (List[Seat], int) => int, seats: List[Seat], waitlist: List[WaitEntry]): Set[int] =
+  Set((-1)).union(waitlist.indices()).filter(_r => pickNextWaitlisted_ensures(model_findContiguous, seats, waitlist, _r))
 ```
 
 ### Structured Record Relation + Definitional Spread (Folio’s `mergeCell` & `changeText`)
@@ -238,7 +284,7 @@ pure def changeText_ensures(c: Cell, text: str, clock: int, actor: int, res: Cel
 
 ---
 
-## 8. Simulation vs. Exhaustive Verification (`quint verify`)
+## 9. Simulation vs. Exhaustive Verification (`quint verify`)
 
 Generated `.contracts.qnt` modules work with Quint's simulator (`quint run`), its unit-test runner (`quint test`), and its exhaustive model-checking front-end (`lemmascript-quint verify` / `quint verify`):
 

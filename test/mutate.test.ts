@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { mutateContracts } from "../src/mutate.js";
@@ -51,10 +51,12 @@ test("mutateContracts kills missing deletion clause in Folio mergeCell", (t) => 
     return;
   }
 
+  const usesGeneratedCandidates = readFileSync(specPath, "utf8").includes("mergeCell_candidates");
   const report = mutateContracts({
     sourcePath,
     specPath,
     invariant: "Safety",
+    ...(usesGeneratedCandidates ? { candidates: ["mergeCell"] } : {}),
     functions: ["mergeCell"],
     maxSamples: 80,
     maxSteps: 20,
