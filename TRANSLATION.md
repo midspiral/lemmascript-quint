@@ -93,7 +93,7 @@ Quint requires every quantifier to iterate over an explicit finite `Set`. The em
 - **Point equality:** `v === val` → `Set(val)`.
 - **Disjunctions of bounded ranges (frame conditions):**
   `(0 <= i && i < start) || (start + k <= i && i < seats.length)` → `0.to(start - 1).union((start + k).to(seats.length() - 1))`.
-- **Preserving extra conjuncts (soundness rule):** If a guard contains additional conditions—such as a *second* lower/upper bound (`0 <= i && lo2 <= i && i < n`), a bound alongside `i === 0`, or an extra filter (`xs[i] > 0`)—nothing is ever dropped. The extracted finite set serves as a sound superset domain, and all remaining conjuncts are preserved in order inside `implies` (for `forall`) or `and` (for `exists`). When a quantifier already establishes both a lower and upper bound (e.g., `0 <= i && i < xs.length && i === lastIndex(xs)`), later point equalities stay inside the quantifier guard rather than being hoisted outside a potentially empty range.
+- **Preserving extra conjuncts (soundness rule):** If a guard contains additional conditions—such as a *second* lower/upper bound (`0 <= i && lo2 <= i && i < n`), a bound alongside `i === 0`, or an extra filter (`xs[i] > 0`)—nothing is ever dropped. The extracted finite set serves as a sound superset domain, and all remaining conjuncts are preserved in order inside `implies` (for `forall`) or `and` (for `exists`). Domain extraction scans conjuncts left-to-right and stops as soon as either a point equality (`v === E`) or a complete `[lo, hi]` range is established, so later partial bounds are never hoisted ahead of an earlier point equality and later point equalities are never hoisted outside an earlier potentially empty range.
 - **Unbounded quantifiers** (e.g., `forall(x, x >= 0 ==> x + 1 > x)` with no finite upper bound) **fail closed** with an error diagnostic.
 
 ---
@@ -124,7 +124,7 @@ If a function matches neither Path A nor Path B (e.g., `mergeCell` or recursive 
 ### 3. Postcondition Relation: `fn_ensures(model_..., p1, ..., pn, res): bool`
 Emitted whenever `fn` has one or more `//@ ensures` clauses, binding `\result` to a capture-free result name (`res`, or `_res` / `_res0` / … if `res` collides with any parameter or quantifier binder) and conjoining all clauses with `and`.
 
-When `fn` also has a finite candidate domain (`fn_valid`), any clause that passes `\result` (or a quantifier variable depending on `\result`) into a partial operation—a callee with `//@ requires`, array indexing, `Map.get`, or integer division/modulo—is preceded by its short-circuit well-formedness guard (e.g., `callee_requires(...)` or `0 <= i and i < xs.length()`). Input-only subexpressions that do not depend on `\result` are left untouched.
+When `fn` also has a finite candidate domain (`fn_valid`), any clause where `\result` (or a quantifier variable depending on `\result`) either flows into or controls execution of a partial operation—a callee with `//@ requires`, array indexing, `Map.get`, or integer division/modulo—is preceded by its short-circuit well-formedness guard (e.g., `callee_requires(...)` or `0 <= i and i < xs.length()`). Unconditional input-only subexpressions are left untouched.
 
 ### 4. Bounded Nondeterministic Oracle: `fn_valid(model_..., p1, ..., pn): Set[R]`
 When `R` is `bool` (domain `Set(true, false)`) or `int`/`nat` and `fn`’s `//@ ensures` clauses bound `\result` into a finite integer set `D` (either in a single clause like `\result === -1 || (0 <= \result && \result + k <= seats.length)` or across separate `//@ ensures` lines like `0 <= \result` and `\result <= n`):
@@ -138,7 +138,7 @@ For fixed interpretations of all referenced functions, `fn_valid` enumerates **e
 - In a Quint action, `nondet start = findContiguous_valid(seats, k).oneOf()` lets the model checker choose *any* contract-admitted return value. If you delete a critical `//@ ensures` clause (such as completeness), `findContiguous_valid` widens to include bad answers (like `-1` when seats are free), and Quint immediately violates the system invariant.
 
 ### 5. Parameterized Calls to Abstract or Unlowered Pure Functions (`model_<fn>`)
-If a pure `//@ extern` function or an unlowered local function with an emitted contract (`fn_ensures`) is referenced as a value by another emitted definition (for example, `pickNextWaitlisted_ensures` calling `findContiguous`, or `delta` calling an underspecified `pick`), the emitter does **not** synthesize an arbitrary selector via `.fold(-1, ...)`. Instead:
+If a pure `//@ extern` function or an unlowered pure local function with an emitted contract (`fn_ensures`, `isPure !== false`) is referenced as a value by another emitted definition (for example, `pickNextWaitlisted_ensures` calling `findContiguous`, or `delta` calling an underspecified `pick`), the emitter does **not** synthesize an arbitrary selector via `.fold(-1, ...)`. Instead:
 
 - Every emitted definition that calls `callee` directly or transitively receives a typed interpretation parameter `model_<callee>` (a value `R` for 0-ary callees, or `(T1, ..., Tk) => R` otherwise).
 - All occurrences of `callee` within a caller share the same `model_<callee>` parameter, preserving purity and congruence (e.g., `pick(n) - pick(n)` always equals `0` for every pure interpretation).

@@ -665,77 +665,61 @@ class QuintEmitter {
         const right = c.right as TExpr;
         const op = c.op as string;
         if ((op === "===" || op === "==") && this.isVarNamed(left, v) && !this.mentionsVar(right, v)) {
-          if (eqRhs === null) { eqRhs = right; eqExpr = c; }
-          continue;
+          eqRhs = right;
+          eqExpr = c;
+          break;
         }
         if ((op === "===" || op === "==") && this.isVarNamed(right, v) && !this.mentionsVar(left, v)) {
-          if (eqRhs === null) { eqRhs = left; eqExpr = c; }
-          continue;
+          eqRhs = left;
+          eqExpr = c;
+          break;
         }
         if (op === "<=" && this.isVarNamed(right, v) && !this.mentionsVar(left, v)) {
           if (lo === null) { lo = this.emitExpr(left); loExpr = c; loDomExprs = [left]; }
-          continue;
-        }
-        if (op === "<" && this.isVarNamed(right, v) && !this.mentionsVar(left, v)) {
+        } else if (op === "<" && this.isVarNamed(right, v) && !this.mentionsVar(left, v)) {
           if (lo === null) { lo = `(${this.emitExpr(left)} + 1)`; loExpr = c; loDomExprs = [left]; }
-          continue;
-        }
-        if (op === ">=" && this.isVarNamed(left, v) && !this.mentionsVar(right, v)) {
+        } else if (op === ">=" && this.isVarNamed(left, v) && !this.mentionsVar(right, v)) {
           if (lo === null) { lo = this.emitExpr(right); loExpr = c; loDomExprs = [right]; }
-          continue;
-        }
-        if (op === ">" && this.isVarNamed(left, v) && !this.mentionsVar(right, v)) {
+        } else if (op === ">" && this.isVarNamed(left, v) && !this.mentionsVar(right, v)) {
           if (lo === null) { lo = `(${this.emitExpr(right)} + 1)`; loExpr = c; loDomExprs = [right]; }
-          continue;
-        }
-        if (op === "<" && this.isVarNamed(left, v) && !this.mentionsVar(right, v)) {
+        } else if (op === "<" && this.isVarNamed(left, v) && !this.mentionsVar(right, v)) {
           if (hi === null) {
             hi = `(${this.emitExpr(right)} - 1)`;
             hiExpr = c;
             hiDomExprs = [right];
             hiLenObj = arrayLengthOwner(right);
           }
-          continue;
-        }
-        if (op === "<=" && this.isVarNamed(left, v) && !this.mentionsVar(right, v)) {
+        } else if (op === "<=" && this.isVarNamed(left, v) && !this.mentionsVar(right, v)) {
           if (hi === null) { hi = this.emitExpr(right); hiExpr = c; hiDomExprs = [right]; }
-          continue;
-        }
-        if (op === ">" && this.isVarNamed(right, v) && !this.mentionsVar(left, v)) {
+        } else if (op === ">" && this.isVarNamed(right, v) && !this.mentionsVar(left, v)) {
           if (hi === null) {
             hi = `(${this.emitExpr(left)} - 1)`;
             hiExpr = c;
             hiDomExprs = [left];
             hiLenObj = arrayLengthOwner(left);
           }
-          continue;
-        }
-        if (op === ">=" && this.isVarNamed(right, v) && !this.mentionsVar(left, v)) {
+        } else if (op === ">=" && this.isVarNamed(right, v) && !this.mentionsVar(left, v)) {
           if (hi === null) { hi = this.emitExpr(left); hiExpr = c; hiDomExprs = [left]; }
-          continue;
-        }
-        if ((op === "<=" || op === "<") && left.kind === "binop" && left.op === "+" && !this.mentionsVar(right, v)) {
+        } else if ((op === "<=" || op === "<") && left.kind === "binop" && left.op === "+" && !this.mentionsVar(right, v)) {
           const ll = left.left as TExpr;
           const lr = left.right as TExpr;
           let offset: TExpr | null = null;
           if (this.isVarNamed(ll, v) && !this.mentionsVar(lr, v)) offset = lr;
           else if (this.isVarNamed(lr, v) && !this.mentionsVar(ll, v)) offset = ll;
-          if (offset) {
-            if (hi === null) {
-              const base = `(${this.emitExpr(right)} - ${this.emitExpr(offset)})`;
-              hi = op === "<=" ? base : `(${base} - 1)`;
-              hiExpr = c;
-              hiDomExprs = [right, offset];
-            }
-            continue;
+          if (offset && hi === null) {
+            const base = `(${this.emitExpr(right)} - ${this.emitExpr(offset)})`;
+            hi = op === "<=" ? base : `(${base} - 1)`;
+            hiExpr = c;
+            hiDomExprs = [right, offset];
           }
         }
+        // Stop as soon as a complete [lo, hi] range is established so later
+        // conjuncts (e.g. `i === lastIndex(xs)`) are never hoisted ahead of it.
+        if (lo !== null && hi !== null) break;
       }
     }
 
-    // For quantifier variables, prefer an established [lo, hi] range over hoisting `v === E`
-    // so empty ranges stay vacuously guarded (e.g. `0 <= i && i < xs.length && i === lastIndex(xs)`).
-    if (eqRhs !== null && (v === "\\result" || lo === null || hi === null)) {
+    if (eqRhs !== null) {
       const preserved = conjuncts.filter(x => x !== eqExpr);
       return { domain: `Set(${this.emitExpr(eqRhs)})`, extra: preserved, domExprs: [eqRhs] };
     }
@@ -1450,12 +1434,18 @@ class QuintEmitter {
   /**
    * Short-circuit well-formedness guard for candidate-dependent partial operations
    * inside an enumerated `ensures` clause (partial callees, array indexing, map lookup,
-   * integer division/modulo). Subexpressions that do not depend on `\result` (or a
-   * quantifier variable depending on `\result`) return `null`, leaving input-only
-   * contracts unchanged.
+   * integer division/modulo). Tracks both data dependence (`tracked`) and control
+   * dependence (`controlDep`) on `\result`, leaving unconditional input-only
+   * subexpressions untouched.
    */
-  private candidateGuard(e: TExpr, tracked: Set<string>, fnName: string, callerKey: string): string | null {
-    if (!this.exprMentionsAny(e, tracked)) return null;
+  private candidateGuard(
+    e: TExpr,
+    tracked: Set<string>,
+    controlDep: boolean,
+    fnName: string,
+    callerKey: string,
+  ): string | null {
+    if (!controlDep && !this.exprMentionsAny(e, tracked)) return null;
 
     switch (e.kind) {
       case "var":
@@ -1468,18 +1458,19 @@ class QuintEmitter {
 
       case "unop":
       case "checkedUnwrap":
-        return this.candidateGuard(e.expr as TExpr, tracked, fnName, callerKey);
+        return this.candidateGuard(e.expr as TExpr, tracked, controlDep, fnName, callerKey);
 
       case "field":
-        return this.candidateGuard(e.obj as TExpr, tracked, fnName, callerKey);
+        return this.candidateGuard(e.obj as TExpr, tracked, controlDep, fnName, callerKey);
 
       case "index": {
         const obj = e.obj as TExpr;
         const idx = e.idx as TExpr;
-        const wfObj = this.candidateGuard(obj, tracked, fnName, callerKey);
-        const wfIdx = this.candidateGuard(idx, tracked, fnName, callerKey);
+        const wfObj = this.candidateGuard(obj, tracked, controlDep, fnName, callerKey);
+        const wfIdx = this.candidateGuard(idx, tracked, controlDep, fnName, callerKey);
         const boundsGuard =
-          obj.ty?.kind === "array" && (this.exprMentionsAny(obj, tracked) || this.exprMentionsAny(idx, tracked))
+          obj.ty?.kind === "array" &&
+          (controlDep || this.exprMentionsAny(obj, tracked) || this.exprMentionsAny(idx, tracked))
             ? `((0 <= ${this.emitExpr(idx)}) and (${this.emitExpr(idx)} < ${this.emitExpr(obj)}.length()))`
             : null;
         return this.combineAnd([wfObj, wfIdx, boundsGuard]);
@@ -1489,18 +1480,17 @@ class QuintEmitter {
         const left = e.left as TExpr;
         const right = e.right as TExpr;
         const op = e.op as string;
-        const wfL = this.candidateGuard(left, tracked, fnName, callerKey);
-        const wfR = this.candidateGuard(right, tracked, fnName, callerKey);
-        if (op === "&&" || op === "==>") {
+        const wfL = this.candidateGuard(left, tracked, controlDep, fnName, callerKey);
+        if (op === "&&" || op === "==>" || op === "||") {
+          const rControlDep = controlDep || this.exprMentionsAny(left, tracked);
+          const wfR = this.candidateGuard(right, tracked, rControlDep, fnName, callerKey);
           if (!wfR) return wfL;
-          return this.combineAnd([wfL, `(${this.emitExpr(left)} implies ${wfR})`]);
+          const joiner = op === "||" ? "or" : "implies";
+          return this.combineAnd([wfL, `(${this.emitExpr(left)} ${joiner} ${wfR})`]);
         }
-        if (op === "||") {
-          if (!wfR) return wfL;
-          return this.combineAnd([wfL, `(${this.emitExpr(left)} or ${wfR})`]);
-        }
+        const wfR = this.candidateGuard(right, tracked, controlDep, fnName, callerKey);
         if (op === "/" || op === "%") {
-          const divGuard = this.exprMentionsAny(right, tracked) ? `(${this.emitExpr(right)} != 0)` : null;
+          const divGuard = controlDep || this.exprMentionsAny(right, tracked) ? `(${this.emitExpr(right)} != 0)` : null;
           return this.combineAnd([wfL, wfR, divGuard]);
         }
         return this.combineAnd([wfL, wfR]);
@@ -1510,21 +1500,22 @@ class QuintEmitter {
         const cond = e.cond as TExpr;
         const thenE = e.then as TExpr;
         const elseE = e.else as TExpr;
-        const wfC = this.candidateGuard(cond, tracked, fnName, callerKey);
-        const wfT = this.candidateGuard(thenE, tracked, fnName, callerKey);
-        const wfE = this.candidateGuard(elseE, tracked, fnName, callerKey);
+        const wfC = this.candidateGuard(cond, tracked, controlDep, fnName, callerKey);
+        const branchControlDep = controlDep || this.exprMentionsAny(cond, tracked);
+        const wfT = this.candidateGuard(thenE, tracked, branchControlDep, fnName, callerKey);
+        const wfE = this.candidateGuard(elseE, tracked, branchControlDep, fnName, callerKey);
         if (!wfT && !wfE) return wfC;
         return this.combineAnd([wfC, `(if (${this.emitExpr(cond)}) ${wfT ?? "true"} else ${wfE ?? "true"})`]);
       }
 
       case "arrayLiteral":
-        return this.combineAnd((e.elems as TExpr[]).map(x => this.candidateGuard(x, tracked, fnName, callerKey)));
+        return this.combineAnd((e.elems as TExpr[]).map(x => this.candidateGuard(x, tracked, controlDep, fnName, callerKey)));
 
       case "record":
         return this.combineAnd([
-          e.spread ? this.candidateGuard(e.spread as TExpr, tracked, fnName, callerKey) : null,
+          e.spread ? this.candidateGuard(e.spread as TExpr, tracked, controlDep, fnName, callerKey) : null,
           ...(e.fields as { name: string; value: TExpr }[]).map(f =>
-            this.candidateGuard(f.value, tracked, fnName, callerKey),
+            this.candidateGuard(f.value, tracked, controlDep, fnName, callerKey),
           ),
         ]);
 
@@ -1535,13 +1526,13 @@ class QuintEmitter {
         if (fnE.kind === "field") {
           const obj = fnE.obj as TExpr;
           const method = fnE.field as string;
-          const wfObj = this.candidateGuard(obj, tracked, fnName, callerKey);
-          const wfArgs = rawArgs.map(a => this.candidateGuard(a, tracked, fnName, callerKey));
+          const wfObj = this.candidateGuard(obj, tracked, controlDep, fnName, callerKey);
+          const wfArgs = rawArgs.map(a => this.candidateGuard(a, tracked, controlDep, fnName, callerKey));
           let keyGuard: string | null = null;
           if (
             (bid === "map.get" || (obj.ty?.kind === "map" && method === "get")) &&
             rawArgs.length === 1 &&
-            (this.exprMentionsAny(obj, tracked) || this.exprMentionsAny(rawArgs[0], tracked))
+            (controlDep || this.exprMentionsAny(obj, tracked) || this.exprMentionsAny(rawArgs[0], tracked))
           ) {
             keyGuard = `(${this.emitExpr(rawArgs[0])}).in(${this.emitExpr(obj)}.keys())`;
           }
@@ -1549,13 +1540,13 @@ class QuintEmitter {
         }
         if (fnE.kind === "var") {
           const name = String(fnE.name);
-          const wfArgs = rawArgs.map(a => this.candidateGuard(a, tracked, fnName, callerKey));
+          const wfArgs = rawArgs.map(a => this.candidateGuard(a, tracked, controlDep, fnName, callerKey));
           const callee = this.callableDecls.get(name);
           const hasRequires =
             callee &&
             callee.requires.length > 0 &&
             (this.isScanPass || this.availableRequires.has(name));
-          if (hasRequires && rawArgs.some(a => this.exprMentionsAny(a, tracked))) {
+          if (hasRequires && (controlDep || rawArgs.some(a => this.exprMentionsAny(a, tracked)))) {
             this.emittedRefs.push({
               fn: fnName,
               section: "ensures",
@@ -1572,8 +1563,8 @@ class QuintEmitter {
           return this.combineAnd(wfArgs);
         }
         return this.combineAnd([
-          this.candidateGuard(fnE, tracked, fnName, callerKey),
-          ...rawArgs.map(a => this.candidateGuard(a, tracked, fnName, callerKey)),
+          this.candidateGuard(fnE, tracked, controlDep, fnName, callerKey),
+          ...rawArgs.map(a => this.candidateGuard(a, tracked, controlDep, fnName, callerKey)),
         ]);
       }
 
@@ -1593,24 +1584,28 @@ class QuintEmitter {
         }
         const dom = this.extractIntDomain(v, guard) ?? this.extractCollectionDomain(v, guard);
         if (!dom) return null;
-        const domWf = this.combineAnd(dom.domExprs.map(de => this.candidateGuard(de, tracked, fnName, callerKey)));
+        const domWf = this.combineAnd(dom.domExprs.map(de => this.candidateGuard(de, tracked, controlDep, fnName, callerKey)));
         const domMentionsTracked = dom.domExprs.some(de => this.exprMentionsAny(de, tracked));
         const innerWf = this.withRenames({ [v]: qv }, () => {
           const extraTracked = new Set(tracked);
           if (domMentionsTracked) extraTracked.add(v);
           else extraTracked.delete(v);
+          let curControlDep = controlDep || domMentionsTracked;
           const parts: (string | null)[] = [];
           const seenExtra: string[] = [];
           for (const ex of dom.extra) {
-            const wfEx = this.candidateGuard(ex, extraTracked, fnName, callerKey);
+            const wfEx = this.candidateGuard(ex, extraTracked, curControlDep, fnName, callerKey);
             if (wfEx) {
               parts.push(seenExtra.length > 0 ? `((${seenExtra.join(" and ")}) implies ${wfEx})` : wfEx);
             }
             seenExtra.push(this.emitExpr(ex));
-            if (this.exprMentionsAny(ex, extraTracked)) extraTracked.add(v);
+            if (this.exprMentionsAny(ex, extraTracked)) {
+              extraTracked.add(v);
+              curControlDep = true;
+            }
           }
           if (concl) {
-            const wfConcl = this.candidateGuard(concl, extraTracked, fnName, callerKey);
+            const wfConcl = this.candidateGuard(concl, extraTracked, curControlDep, fnName, callerKey);
             if (wfConcl) {
               parts.push(seenExtra.length > 0 ? `((${seenExtra.join(" and ")}) implies ${wfConcl})` : wfConcl);
             }
@@ -1629,11 +1624,13 @@ class QuintEmitter {
   private emitEnsuresClause(e: TExpr, guardCandidates: boolean, fnName: string, callerKey: string): string {
     const body = `(${this.emitExpr(e)})`;
     if (!guardCandidates) return body;
-    const wf = this.candidateGuard(e, new Set(["\\result"]), fnName, callerKey);
+    const wf = this.candidateGuard(e, new Set(["\\result"]), false, fnName, callerKey);
     return wf ? `(${wf} and ${body})` : body;
   }
 
   private tryEmitFoldBody(fn: TypedFnInfo): string | null {
+    // Structural folds represent pure mathematical functions; never lower impure bodies (e.g. havoc).
+    if (fn.isPure === false) return null;
     return (
       this.tryEmitStructuralFold(fn) ??
       this.tryEmitFirstMatchFold(fn) ??
@@ -1755,7 +1752,7 @@ class QuintEmitter {
       if (scan.emittedPureFns.has(callee)) continue;
       const decl = this.callableDecls.get(callee);
       if (!decl || decl.returnTy.kind === "void") continue;
-      if (!decl.isExtern && !emittedEnsuresSet.has(callee)) continue;
+      if (!decl.isExtern && (decl.fn?.isPure === false || !emittedEnsuresSet.has(callee))) continue;
       inputs.add(callee);
     }
 
@@ -1953,11 +1950,16 @@ class QuintEmitter {
         const key = `${ref.fn}:${ref.section}:${ref.callee}`;
         if (reportedMissing.has(key)) continue;
         reportedMissing.add(key);
+        const decl = this.callableDecls.get(ref.callee);
+        const msg =
+          decl && !decl.isExtern && decl.fn?.isPure === false
+            ? `Contract references impure local function '${ref.callee}', which cannot be modeled as a pure Quint interpretation`
+            : `Contract references local function '${ref.callee}', which has no non-recursive Quint lowering`;
         this.diagnostics.push({
           severity: "error",
           fn: ref.fn,
           section: ref.section,
-          message: `Contract references local function '${ref.callee}', which has no non-recursive Quint lowering`,
+          message: msg,
         });
       }
     }

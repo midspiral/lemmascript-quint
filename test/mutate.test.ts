@@ -375,6 +375,7 @@ test("mutateContracts extracts clause previews and kills missing clauses on para
     writeFileSync(
       sourcePath,
       [
+        "//@ pure",
         "export function findZero(xs: number[]): number {",
         "  //@ ensures \\result === -1 || (0 <= \\result && \\result < xs.length)",
         "  //@ ensures \\result >= 0 ==> xs[\\result] === 0",
