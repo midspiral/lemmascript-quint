@@ -20,6 +20,14 @@ jobs:
     steps:
       - uses: actions/checkout@v6
 
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '8.0.x'
+      - uses: dafny-lang/setup-dafny-action@v1
+        with:
+          dafny-version: '4.11.0'
+
+      # setup-dafny-action@v1 selects Node 16 internally. Set Node 24 last.
       - uses: actions/setup-node@v6
         with:
           node-version: '24'
@@ -35,12 +43,6 @@ jobs:
         working-directory: .tooling/LemmaScript
 
       - run: npm ci
-      - uses: actions/setup-dotnet@v5
-        with:
-          dotnet-version: '8.0.x'
-      - uses: dafny-lang/setup-dafny-action@v1
-        with:
-          dafny-version: '4.11.0'
       - run: npm install --global @informalsystems/quint@${{ env.QUINT_VERSION }}
 
       - name: Typecheck, build, unit tests, and package smoke test
@@ -112,6 +114,14 @@ jobs:
           ref: ${{ matrix.branch }}
           path: ${{ matrix.name }}
 
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '8.0.x'
+      - uses: dafny-lang/setup-dafny-action@v1
+        with:
+          dafny-version: '4.11.0'
+
+      # setup-dafny-action@v1 selects Node 16 internally. Set Node 24 last.
       - uses: actions/setup-node@v6
         with:
           node-version: '24'
@@ -125,12 +135,6 @@ jobs:
       - run: npm ci
         working-directory: ${{ matrix.name }}
 
-      - uses: actions/setup-dotnet@v5
-        with:
-          dotnet-version: '8.0.x'
-      - uses: dafny-lang/setup-dafny-action@v1
-        with:
-          dafny-version: '4.11.0'
       - run: npm install --global @informalsystems/quint@${{ env.QUINT_VERSION }}
 
       - name: Emit and typecheck Quint contracts
