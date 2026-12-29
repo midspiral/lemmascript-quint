@@ -721,17 +721,6 @@ class QuintEmitter {
     return calls;
   }
 
-  private precedingMayGuardDomain(conjuncts: TExpr[], targetIdx: number, v: string): boolean {
-    if (targetIdx === 0) return false;
-    if (targetIdx === 1 && this.isTotalOneSidedIntBound(conjuncts[0], v)) return false;
-    return true;
-  }
-
-  private totalPrefix(parts: TExpr[]): TExpr[] {
-    const end = parts.findIndex(e => !this.isTotalExpr(e));
-    return end < 0 ? parts : parts.slice(0, end);
-  }
-
   private intLiteralValue(e: TExpr): bigint | null {
     if (e.kind === "num" && Number.isInteger(e.value)) return BigInt(e.value as number);
     if (e.kind === "bigint") return BigInt(e.value as string);
@@ -743,25 +732,49 @@ class QuintEmitter {
     return null;
   }
 
-  /**
-   * True when `c` is a literal upper bound on `v: nat` satisfied by `v = 0`
-   * (e.g. `v <= 0`, `v <= 2147483647`, `v < 1`), guaranteeing the constrained
-   * natural-number range is non-empty.
-   */
-  private isGuaranteedNonEmptyNatUpperBound(c: TExpr, v: string): boolean {
-    if (c.kind !== "binop") return false;
+  private parseIntBound(c: TExpr, v: string): {
+    side: "lo" | "hi";
+    exprs: TExpr[];
+    lit: bigint | null;
+    emit: () => string;
+    lenObj: TExpr | null;
+  } | null {
+    if (c.kind !== "binop") return null;
     const left = c.left as TExpr;
     const right = c.right as TExpr;
     const op = c.op as string;
-    if ((op === "<=" || op === "<") && this.isVarNamed(left, v) && !this.mentionsVar(right, v)) {
-      const lit = this.intLiteralValue(right);
-      if (lit === null) return false;
-      return op === "<=" ? lit >= 0n : lit > 0n;
+    const arrayLengthObj = (expr: TExpr): TExpr | null =>
+      expr.kind === "field" && expr.field === "length" && (expr.obj as TExpr).ty?.kind === "array"
+        ? (expr.obj as TExpr)
+        : null;
+
+    if (op === "<=" && this.isVarNamed(right, v) && !this.mentionsVar(left, v)) {
+      return { side: "lo", exprs: [left], lit: this.intLiteralValue(left), emit: () => this.emitExpr(left), lenObj: null };
     }
-    if ((op === ">=" || op === ">") && this.isVarNamed(right, v) && !this.mentionsVar(left, v)) {
+    if (op === "<" && this.isVarNamed(right, v) && !this.mentionsVar(left, v)) {
       const lit = this.intLiteralValue(left);
-      if (lit === null) return false;
-      return op === ">=" ? lit >= 0n : lit > 0n;
+      return { side: "lo", exprs: [left], lit: lit !== null ? lit + 1n : null, emit: () => `(${this.emitExpr(left)} + 1)`, lenObj: null };
+    }
+    if (op === ">=" && this.isVarNamed(left, v) && !this.mentionsVar(right, v)) {
+      return { side: "lo", exprs: [right], lit: this.intLiteralValue(right), emit: () => this.emitExpr(right), lenObj: null };
+    }
+    if (op === ">" && this.isVarNamed(left, v) && !this.mentionsVar(right, v)) {
+      const lit = this.intLiteralValue(right);
+      return { side: "lo", exprs: [right], lit: lit !== null ? lit + 1n : null, emit: () => `(${this.emitExpr(right)} + 1)`, lenObj: null };
+    }
+    if (op === "<" && this.isVarNamed(left, v) && !this.mentionsVar(right, v)) {
+      const lit = this.intLiteralValue(right);
+      return { side: "hi", exprs: [right], lit: lit !== null ? lit - 1n : null, emit: () => `(${this.emitExpr(right)} - 1)`, lenObj: arrayLengthObj(right) };
+    }
+    if (op === "<=" && this.isVarNamed(left, v) && !this.mentionsVar(right, v)) {
+      return { side: "hi", exprs: [right], lit: this.intLiteralValue(right), emit: () => this.emitExpr(right), lenObj: null };
+    }
+    if (op === ">" && this.isVarNamed(right, v) && !this.mentionsVar(left, v)) {
+      const lit = this.intLiteralValue(left);
+      return { side: "hi", exprs: [left], lit: lit !== null ? lit - 1n : null, emit: () => `(${this.emitExpr(left)} - 1)`, lenObj: arrayLengthObj(left) };
+    }
+    if (op === ">=" && this.isVarNamed(right, v) && !this.mentionsVar(left, v)) {
+      return { side: "hi", exprs: [left], lit: this.intLiteralValue(left), emit: () => this.emitExpr(left), lenObj: null };
     }
     if ((op === "<=" || op === "<") && left.kind === "binop" && left.op === "+" && !this.mentionsVar(right, v)) {
       const ll = left.left as TExpr;
@@ -770,28 +783,101 @@ class QuintEmitter {
       if (this.isVarNamed(ll, v) && !this.mentionsVar(lr, v)) offset = lr;
       else if (this.isVarNamed(lr, v) && !this.mentionsVar(ll, v)) offset = ll;
       if (offset) {
-        const offLit = this.intLiteralValue(offset);
         const rLit = this.intLiteralValue(right);
-        if (offLit === null || rLit === null) return false;
-        return op === "<=" ? offLit <= rLit : offLit < rLit;
+        const offLit = this.intLiteralValue(offset);
+        const lit = rLit !== null && offLit !== null ? (op === "<=" ? rLit - offLit : rLit - offLit - 1n) : null;
+        const off = offset;
+        return {
+          side: "hi",
+          exprs: [right, off],
+          lit,
+          emit: () => {
+            const base = `(${this.emitExpr(right)} - ${this.emitExpr(off)})`;
+            return op === "<=" ? base : `(${base} - 1)`;
+          },
+          lenObj: null,
+        };
       }
     }
-    return false;
+    return null;
   }
 
-  private isNonEmptyNatOneSidedBound(p: TExpr, v: string): boolean {
-    if (!this.isTotalOneSidedIntBound(p, v)) return false;
-    const bound = p as Extract<TExpr, { kind: "binop" }>;
-    const upper = this.isVarNamed(bound.left, v)
-      ? bound.op === "<" || bound.op === "<="
-      : bound.op === ">" || bound.op === ">=";
-    return !upper || this.isGuaranteedNonEmptyNatUpperBound(bound, v);
+  private parseCollectionMembership(c: TExpr, v: string): {
+    obj: TExpr;
+    kind: "set" | "map" | "array";
+  } | null {
+    if (c.kind === "binop" && c.op === "in") {
+      const left = c.left as TExpr;
+      const right = c.right as TExpr;
+      if (this.isVarNamed(left, v) && !this.mentionsVar(right, v)) {
+        if (right.ty?.kind === "set" || right.ty?.kind === "map" || right.ty?.kind === "array") {
+          return { obj: right, kind: right.ty.kind };
+        }
+      }
+    }
+    if (c.kind === "call") {
+      const bid = (c as { builtinId?: string }).builtinId;
+      const fnE = c.fn as TExpr;
+      const args = c.args as TExpr[];
+      if (
+        (bid === "set.has" || bid === "map.has" || bid === "array.includes") &&
+        fnE.kind === "field" &&
+        args.length === 1 &&
+        this.isVarNamed(args[0], v) &&
+        !this.mentionsVar(fnE.obj as TExpr, v)
+      ) {
+        const kind = bid === "set.has" ? "set" : bid === "map.has" ? "map" : "array";
+        return { obj: fnE.obj as TExpr, kind };
+      }
+    }
+    return null;
   }
 
-  private extractIntDomain(v: string, guard: TExpr, natural = false): ExtractedDomain | null {
+  /**
+   * True when every conjunct in `prefix` is a total one-sided integer bound on
+   * `v` and their intersection (with `v >= 0` when `natural`) is provably
+   * non-empty for all values of free variables.
+   */
+  private isProvablyNonEmptyRange(prefix: TExpr[], v: string, natural: boolean): boolean {
+    let minLo: bigint | null = natural ? 0n : null;
+    let maxHi: bigint | null = null;
+    let hasSymLo = false;
+    let hasSymHi = false;
+    for (const c of prefix) {
+      const b = this.parseIntBound(c, v);
+      if (!b || !b.exprs.every(e => this.isTotalExpr(e))) return false;
+      if (b.side === "lo") {
+        if (b.lit !== null) minLo = minLo === null || b.lit > minLo ? b.lit : minLo;
+        else hasSymLo = true;
+      } else {
+        if (b.lit !== null) maxHi = maxHi === null || b.lit < maxHi ? b.lit : maxHi;
+        else hasSymHi = true;
+      }
+    }
+    const hasLo = hasSymLo || minLo !== null;
+    const hasHi = hasSymHi || maxHi !== null;
+    if (hasLo && hasHi) return !hasSymLo && !hasSymHi && minLo! <= maxHi!;
+    return true;
+  }
+
+  /**
+   * Domain extraction may inspect all leading total conjuncts, plus at most
+   * the single immediately following partial conjunct when the preceding range
+   * is provably non-empty. It never searches past a partial conjunct.
+   */
+  private accessibleConjuncts(conjuncts: TExpr[], v: string, natural: boolean): TExpr[] {
+    const firstPartial = conjuncts.findIndex(c => !this.isTotalExpr(c));
+    if (firstPartial < 0) return conjuncts;
+    const prefix = conjuncts.slice(0, firstPartial);
+    return this.isProvablyNonEmptyRange(prefix, v, natural)
+      ? conjuncts.slice(0, firstPartial + 1)
+      : prefix;
+  }
+
+  private extractDomain(v: string, guard: TExpr, natural = false): ExtractedDomain | null {
     if (guard.kind === "binop" && guard.op === "||") {
-      const d1 = this.extractIntDomain(v, guard.left as TExpr, natural);
-      const d2 = this.extractIntDomain(v, guard.right as TExpr, natural);
+      const d1 = this.extractDomain(v, guard.left as TExpr, natural);
+      const d2 = this.extractDomain(v, guard.right as TExpr, natural);
       if (d1 && d2) {
         // Never hoist a potentially partial domain expression out of a disjunction
         // branch where the other branch or a local conjunct may guard its preconditions.
@@ -809,197 +895,129 @@ class QuintEmitter {
     }
 
     const conjuncts = this.splitAnd(guard);
-    // A later partial operation cannot invalidate a tighter bound before it.
-    const totalEnd = natural ? this.totalPrefix(conjuncts).length : 0;
+    const scan = this.accessibleConjuncts(conjuncts, v, natural);
+    return this.extractDomainFromScan(v, conjuncts, scan, natural);
+  }
+
+  private extractDomainFromScan(
+    v: string,
+    conjuncts: TExpr[],
+    scan: TExpr[],
+    natural: boolean,
+  ): ExtractedDomain | null {
     let lo: string | null = null;
     let loExpr: TExpr | null = null;
     let loDomExprs: TExpr[] = [];
+    let loLit: bigint | null = null;
     let hi: string | null = null;
     let hiExpr: TExpr | null = null;
     let hiDomExprs: TExpr[] = [];
-    let hiLenObj: string | null = null;
-    let hiGuaranteedNonEmpty = false;
+    let hiLenObj: TExpr | null = null;
+    let hiLit: bigint | null = null;
+    let hiBeforeLo = false;
     let eqRhs: TExpr | null = null;
     let eqExpr: TExpr | null = null;
+    let coll: { obj: TExpr; kind: "set" | "map" | "array"; expr: TExpr } | null = null;
+    let disj: { dom: ExtractedDomain; expr: TExpr } | null = null;
 
-    const arrayLengthOwner = (expr: TExpr): string | null => {
-      if (expr.kind === "field" && expr.field === "length" && (expr.obj as TExpr).ty?.kind === "array") {
-        return this.emitExpr(expr.obj as TExpr);
-      }
-      return null;
-    };
-
-    const canHoistAt = (idx: number, exprs: TExpr[]): boolean =>
-      exprs.every(e => this.isTotalExpr(e)) || !this.precedingMayGuardDomain(conjuncts, idx, v);
-
-    for (let idx = 0; idx < conjuncts.length; idx++) {
-      const c = conjuncts[idx];
-      if (c.kind === "binop") {
+    for (const c of scan) {
+      if (c.kind === "binop" && (c.op === "===" || c.op === "==")) {
         const left = c.left as TExpr;
         const right = c.right as TExpr;
-        const op = c.op as string;
-        if ((op === "===" || op === "==") && this.isVarNamed(left, v) && !this.mentionsVar(right, v)) {
-          if (canHoistAt(idx, [right])) {
-            eqRhs = right;
-            eqExpr = c;
-            break;
-          }
-        } else if ((op === "===" || op === "==") && this.isVarNamed(right, v) && !this.mentionsVar(left, v)) {
-          if (canHoistAt(idx, [left])) {
-            eqRhs = left;
-            eqExpr = c;
-            break;
-          }
-        } else if (op === "<=" && this.isVarNamed(right, v) && !this.mentionsVar(left, v)) {
-          if (lo === null && canHoistAt(idx, [left])) { lo = this.emitExpr(left); loExpr = c; loDomExprs = [left]; }
-        } else if (op === "<" && this.isVarNamed(right, v) && !this.mentionsVar(left, v)) {
-          if (lo === null && canHoistAt(idx, [left])) { lo = `(${this.emitExpr(left)} + 1)`; loExpr = c; loDomExprs = [left]; }
-        } else if (op === ">=" && this.isVarNamed(left, v) && !this.mentionsVar(right, v)) {
-          if (lo === null && canHoistAt(idx, [right])) { lo = this.emitExpr(right); loExpr = c; loDomExprs = [right]; }
-        } else if (op === ">" && this.isVarNamed(left, v) && !this.mentionsVar(right, v)) {
-          if (lo === null && canHoistAt(idx, [right])) { lo = `(${this.emitExpr(right)} + 1)`; loExpr = c; loDomExprs = [right]; }
-        } else if (op === "<" && this.isVarNamed(left, v) && !this.mentionsVar(right, v)) {
-          if (hi === null && canHoistAt(idx, [right])) {
-            hi = `(${this.emitExpr(right)} - 1)`;
-            hiExpr = c;
-            hiDomExprs = [right];
-            hiLenObj = arrayLengthOwner(right);
-            hiGuaranteedNonEmpty = this.isGuaranteedNonEmptyNatUpperBound(c, v);
-          }
-        } else if (op === "<=" && this.isVarNamed(left, v) && !this.mentionsVar(right, v)) {
-          if (hi === null && canHoistAt(idx, [right])) {
-            hi = this.emitExpr(right);
-            hiExpr = c;
-            hiDomExprs = [right];
-            hiGuaranteedNonEmpty = this.isGuaranteedNonEmptyNatUpperBound(c, v);
-          }
-        } else if (op === ">" && this.isVarNamed(right, v) && !this.mentionsVar(left, v)) {
-          if (hi === null && canHoistAt(idx, [left])) {
-            hi = `(${this.emitExpr(left)} - 1)`;
-            hiExpr = c;
-            hiDomExprs = [left];
-            hiLenObj = arrayLengthOwner(left);
-            hiGuaranteedNonEmpty = this.isGuaranteedNonEmptyNatUpperBound(c, v);
-          }
-        } else if (op === ">=" && this.isVarNamed(right, v) && !this.mentionsVar(left, v)) {
-          if (hi === null && canHoistAt(idx, [left])) {
-            hi = this.emitExpr(left);
-            hiExpr = c;
-            hiDomExprs = [left];
-            hiGuaranteedNonEmpty = this.isGuaranteedNonEmptyNatUpperBound(c, v);
-          }
-        } else if ((op === "<=" || op === "<") && left.kind === "binop" && left.op === "+" && !this.mentionsVar(right, v)) {
-          const ll = left.left as TExpr;
-          const lr = left.right as TExpr;
-          let offset: TExpr | null = null;
-          if (this.isVarNamed(ll, v) && !this.mentionsVar(lr, v)) offset = lr;
-          else if (this.isVarNamed(lr, v) && !this.mentionsVar(ll, v)) offset = ll;
-          if (offset && hi === null && canHoistAt(idx, [right, offset])) {
-            const base = `(${this.emitExpr(right)} - ${this.emitExpr(offset)})`;
-            hi = op === "<=" ? base : `(${base} - 1)`;
-            hiExpr = c;
-            hiDomExprs = [right, offset];
-            hiGuaranteedNonEmpty = this.isGuaranteedNonEmptyNatUpperBound(c, v);
-          }
+        if (this.isVarNamed(left, v) && !this.mentionsVar(right, v)) {
+          eqRhs = right;
+          eqExpr = c;
+          break;
         }
-        // Never move a partial suffix ahead of a possibly empty range.
-        if (hi !== null && (lo !== null || (natural && !hiGuaranteedNonEmpty && idx + 1 >= totalEnd))) break;
+        if (this.isVarNamed(right, v) && !this.mentionsVar(left, v)) {
+          eqRhs = left;
+          eqExpr = c;
+          break;
+        }
+      }
+
+      const bound = this.parseIntBound(c, v);
+      if (bound) {
+        if (bound.side === "lo") {
+          if (lo === null || (loLit !== null && bound.lit !== null && bound.lit > loLit)) {
+            lo = bound.emit();
+            loExpr = c;
+            loDomExprs = bound.exprs;
+            loLit = bound.lit;
+          }
+        } else if (
+          hi === null ||
+          (bound.exprs.every(e => this.isTotalExpr(e)) && (
+            (hiLit !== null && bound.lit !== null && bound.lit < hiLit) ||
+            (hiBeforeLo && lo !== null && (hiLit === null || loLit === null || loLit <= hiLit) && (hiLit === null || bound.lit === null || bound.lit < hiLit)) ||
+            (natural && hiLenObj === null && bound.lenObj !== null && (lo === null || lo === "0") && (hiLit === null || hiLit >= 0n))
+          ))
+        ) {
+          hiBeforeLo = hi === null && lo === null;
+          hi = bound.emit();
+          hiExpr = c;
+          hiDomExprs = bound.exprs;
+          hiLenObj = bound.lenObj;
+          hiLit = bound.lit;
+        }
+        continue;
+      }
+
+      if (coll === null) {
+        const mem = this.parseCollectionMembership(c, v);
+        if (mem) {
+          coll = { ...mem, expr: c };
+          continue;
+        }
+      }
+
+      if (disj === null && c.kind === "binop" && c.op === "||") {
+        const d = this.extractDomain(v, c, natural);
+        if (d) disj = { dom: d, expr: c };
       }
     }
 
     if (eqRhs !== null) {
-      const preserved = conjuncts.filter(x => x !== eqExpr);
-      return { domain: `Set(${this.emitExpr(eqRhs)})`, extra: preserved, domExprs: [eqRhs] };
-    }
-    if (natural && lo === null && hi !== null) {
-      // Keep a finite membership domain before falling back to the entire interval.
-      if (v !== "\\result") {
-        const collection = this.extractCollectionDomain(v, guard);
-        if (collection) return collection;
-      }
-      lo = "0";
+      return {
+        domain: `Set(${this.emitExpr(eqRhs)})`,
+        extra: conjuncts.filter(x => x !== eqExpr),
+        domExprs: [eqRhs],
+      };
     }
     if (lo !== null && hi !== null) {
       const extra = conjuncts.filter(x => x !== loExpr && x !== hiExpr);
       const domExprs = [...loDomExprs, ...hiDomExprs];
-      if (lo === "0" && hiLenObj !== null) {
-        return { domain: `${hiLenObj}.indices()`, extra, domExprs };
-      }
-      return { domain: `${lo}.to(${hi})`, extra, domExprs };
+      const domain = lo === "0" && hiLenObj !== null
+        ? `${this.emitExpr(hiLenObj)}.indices()`
+        : `${lo}.to(${hi})`;
+      return { domain, extra, domExprs };
     }
-    return null;
-  }
-
-  private extractCollectionDomain(v: string, guard: TExpr): ExtractedDomain | null {
-    const conjuncts = this.splitAnd(guard);
-    let domain: string | null = null;
-    let domExpr: TExpr | null = null;
-    const extra: TExpr[] = [];
-
-    for (let idx = 0; idx < conjuncts.length; idx++) {
-      const c = conjuncts[idx];
-      if (domain === null && c.kind === "binop" && c.op === "in") {
-        const left = c.left as TExpr;
-        const right = c.right as TExpr;
-        if (
-          this.isVarNamed(left, v) &&
-          !this.mentionsVar(right, v) &&
-          (idx === 0 || this.isTotalExpr(right))
-        ) {
-          const rStr = this.emitExpr(right);
-          if (right.ty?.kind === "set") {
-            domain = rStr;
-            domExpr = right;
-            continue;
-          }
-          if (right.ty?.kind === "map") {
-            domain = `${rStr}.keys()`;
-            domExpr = right;
-            continue;
-          }
-          if (right.ty?.kind === "array") {
-            domain = `${rStr}.foldl(Set(), (_s, _el) => _s.union(Set(_el)))`;
-            domExpr = right;
-            continue;
-          }
-        }
-      }
-      if (domain === null && c.kind === "call") {
-        const bid = (c as { builtinId?: string }).builtinId;
-        const fnE = c.fn as TExpr;
-        const args = c.args as TExpr[];
-        if (
-          (bid === "set.has" || bid === "map.has" || bid === "array.includes") &&
-          fnE.kind === "field" &&
-          args.length === 1 &&
-          this.isVarNamed(args[0], v) &&
-          !this.mentionsVar(fnE.obj as TExpr, v) &&
-          (idx === 0 || this.isTotalExpr(fnE.obj as TExpr))
-        ) {
-          const obj = fnE.obj as TExpr;
-          const objStr = this.emitExpr(obj);
-          if (bid === "set.has") {
-            domain = objStr;
-            domExpr = obj;
-            continue;
-          }
-          if (bid === "map.has") {
-            domain = `${objStr}.keys()`;
-            domExpr = obj;
-            continue;
-          }
-          if (bid === "array.includes") {
-            domain = `${objStr}.foldl(Set(), (_s, _el) => _s.union(Set(_el)))`;
-            domExpr = obj;
-            continue;
-          }
-        }
-      }
-      extra.push(c);
+    if (coll !== null) {
+      const objStr = this.emitExpr(coll.obj);
+      const domain = coll.kind === "set"
+        ? objStr
+        : coll.kind === "map"
+          ? `${objStr}.keys()`
+          : `${objStr}.foldl(Set(), (_s, _el) => _s.union(Set(_el)))`;
+      return {
+        domain,
+        extra: conjuncts.filter(x => x !== coll.expr),
+        domExprs: [coll.obj],
+      };
     }
-
-    if (domain !== null) {
-      return { domain, extra, domExprs: domExpr ? [domExpr] : [] };
+    if (disj !== null) {
+      return {
+        domain: disj.dom.domain,
+        extra: disj.dom.extra.length === 0 ? conjuncts.filter(x => x !== disj.expr) : conjuncts,
+        domExprs: disj.dom.domExprs,
+      };
+    }
+    if (natural && lo === null && hi !== null) {
+      const extra = conjuncts.filter(x => x !== hiExpr);
+      const domain = hiLenObj !== null
+        ? `${this.emitExpr(hiLenObj)}.indices()`
+        : `0.to(${hi})`;
+      return { domain, extra, domExprs: hiDomExprs };
     }
     return null;
   }
@@ -1020,27 +1038,29 @@ class QuintEmitter {
         return this.isTotalExpr(e.obj as TExpr);
       case "conditional":
         return this.isTotalExpr(e.cond as TExpr) && this.isTotalExpr(e.then as TExpr) && this.isTotalExpr(e.else as TExpr);
+      case "call": {
+        const bid = (e as { builtinId?: string }).builtinId;
+        const fnE = e.fn as TExpr;
+        const args = e.args as TExpr[];
+        if (
+          (bid === "set.has" || bid === "map.has" || bid === "array.includes") &&
+          fnE.kind === "field" &&
+          args.length === 1
+        ) {
+          return this.isTotalExpr(fnE.obj as TExpr) && this.isTotalExpr(args[0]);
+        }
+        return false;
+      }
       default:
         return false;
     }
   }
 
-  private isTotalOneSidedIntBound(p: TExpr, v: string): boolean {
-    if (p.kind !== "binop") return false;
-    const op = p.op as string;
-    if (op !== "<" && op !== "<=" && op !== ">" && op !== ">=") return false;
-    const left = p.left as TExpr;
-    const right = p.right as TExpr;
-    return (
-      (this.isVarNamed(left, v) && !this.mentionsVar(right, v) && this.isTotalExpr(right)) ||
-      (this.isVarNamed(right, v) && !this.mentionsVar(left, v) && this.isTotalExpr(left))
-    );
-  }
-
   // A leading condition independent of the binder guards construction of the
-  // domain itself. Also allow factoring past a single total one-sided bound
-  // (e.g. `0 <= i && xs.length > 0 && i === lastIndex(xs)`). Share this rewrite
-  // between emission and definedness checks.
+  // domain itself. Also allow factoring past a prefix of total integer bounds
+  // whose range is provably non-empty (e.g. `0 <= i && xs.length > 0 && ...`
+  // or `i <= 2147483647 && i <= 3 && xs.length > 0 && ...`). Share this
+  // rewrite between emission and definedness checks.
   private factorQuantifierGuard(e: TExpr): TExpr | null {
     if (e.kind !== "forall" && e.kind !== "exists") return null;
     const v = e.var as string;
@@ -1051,30 +1071,20 @@ class QuintEmitter {
       guard = body.left as TExpr;
     }
     const parts = this.splitAnd(guard);
-    const firstUse = parts.findIndex(p => this.mentionsVar(p, v));
-    const and = (left: TExpr, right: TExpr): TExpr =>
-      ({ kind: "binop", op: "&&", left, right, ty: { kind: "bool" } });
-    let prefixParts: TExpr[];
-    let restParts: TExpr[];
-    if (firstUse > 0) {
-      prefixParts = parts.slice(0, firstUse);
-      restParts = parts.slice(firstUse);
-    } else if (
-      firstUse === 0 &&
-      parts.length >= 3 &&
-      ((e.varTy as Ty)?.kind === "nat"
-        ? this.isNonEmptyNatOneSidedBound(parts[0], v)
-        : this.isTotalOneSidedIntBound(parts[0], v))
+    const guardStart = parts.findIndex(p => !this.mentionsVar(p, v));
+    if (guardStart < 0) return null;
+    const nextUse = parts.findIndex((p, idx) => idx > guardStart && this.mentionsVar(p, v));
+    if (nextUse < 0) return null;
+    if (
+      guardStart > 0 &&
+      !this.isProvablyNonEmptyRange(parts.slice(0, guardStart), v, (e.varTy as Ty)?.kind === "nat")
     ) {
-      const nextUse = parts.findIndex((p, idx) => idx > 0 && this.mentionsVar(p, v));
-      if (nextUse <= 1) return null;
-      prefixParts = parts.slice(1, nextUse);
-      restParts = [parts[0], ...parts.slice(nextUse)];
-    } else {
       return null;
     }
-    const prefix = prefixParts.reduce(and);
-    const rest = restParts.reduce(and);
+    const and = (left: TExpr, right: TExpr): TExpr =>
+      ({ kind: "binop", op: "&&", left, right, ty: { kind: "bool" } });
+    const prefix = parts.slice(guardStart, nextUse).reduce(and);
+    const rest = [...parts.slice(0, guardStart), ...parts.slice(nextUse)].reduce(and);
     const inner = e.kind === "forall" ? { ...body, left: rest } : rest;
     return {
       kind: "binop",
@@ -1087,7 +1097,7 @@ class QuintEmitter {
 
   private quantifierDomain(v: string, guard: TExpr, ty: Ty): ExtractedDomain | null {
     const natural = ty?.kind === "nat";
-    const dom = this.extractIntDomain(v, guard, natural) ?? this.extractCollectionDomain(v, guard);
+    const dom = this.extractDomain(v, guard, natural);
     if (!dom || !natural) return dom;
     // Covers points, explicit negative lower bounds, unions and membership.
     // Both the actual predicate and its definedness guard use this domain.
@@ -1948,57 +1958,14 @@ class QuintEmitter {
     }
   }
 
-  private extractResultDomain(decl: CallableDecl, natural = decl.returnTy.kind === "nat"): string | null {
+  private extractResultDomain(decl: CallableDecl): string | null {
     if (decl.returnTy.kind === "bool") return "Set(true, false)";
     if (decl.returnTy.kind !== "int" && decl.returnTy.kind !== "nat") return null;
-    // Prefer explicit domains across postcondition boundaries before falling
-    // back to an implicit [0, hi] interval: scan the total prefix of clauses,
-    // plus the immediately following clause when preceded only by a single
-    // guaranteed-nonempty nat bound (e.g. `\result <= 2147483647` before
-    // `\result === weight(xs)`), or the total conjunct prefix of the first
-    // non-total clause.
-    if (natural && decl.ensures.length > 1) {
-      const safeClauses: TExpr[] = [];
-      let stopIdx = decl.ensures.length;
-      for (let i = 0; i < decl.ensures.length; i++) {
-        if (this.isTotalExpr(decl.ensures[i])) {
-          safeClauses.push(decl.ensures[i]);
-        } else {
-          stopIdx = i;
-          break;
-        }
-      }
-      if (stopIdx < decl.ensures.length) {
-        if (stopIdx === 1 && this.isNonEmptyNatOneSidedBound(decl.ensures[0], "\\result")) {
-          safeClauses.push(decl.ensures[1]);
-        } else {
-          safeClauses.push(...this.totalPrefix(this.splitAnd(decl.ensures[stopIdx])));
-        }
-      }
-      const explicit = this.extractResultDomain({ ...decl, ensures: safeClauses }, false);
-      if (explicit) return explicit;
-    }
-    let fallback: string | null = null;
-    for (const ens of decl.ensures) {
-      const dom = this.extractIntDomain("\\result", ens, natural);
-      if (dom) {
-        if (dom.extra.length === 0) return dom.domain;
-        if (fallback === null) fallback = dom.domain;
-      }
-    }
-    if (fallback !== null) return fallback;
-    if (decl.ensures.length > 1) {
-      const combined = decl.ensures.reduce((acc, e): TExpr => ({
-        kind: "binop",
-        op: "&&",
-        left: acc,
-        right: e,
-        ty: { kind: "bool" },
-      }));
-      const dom = this.extractIntDomain("\\result", combined, natural);
-      if (dom) return dom.domain;
-    }
-    return null;
+    if (decl.ensures.length === 0) return null;
+    const allConjuncts = decl.ensures.flatMap(e => this.splitAnd(e));
+    const natural = decl.returnTy.kind === "nat";
+    const scan = this.accessibleConjuncts(allConjuncts, "\\result", natural);
+    return this.extractDomainFromScan("\\result", allConjuncts, scan, natural)?.domain ?? null;
   }
 
   private emitParams(params: TParam[]): string {

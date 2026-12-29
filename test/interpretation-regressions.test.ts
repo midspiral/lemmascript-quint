@@ -100,6 +100,80 @@ export function zeroSeparateUpper(xs: number[]): number {
   //@ ensures \result === weight(xs)
   return 0;
 }
+export function extHead(xs: number[]): number {
+  //@ extern
+  //@ pure
+  //@ requires xs.length > 0
+  //@ ensures \result === xs[0]
+  return xs[0];
+}
+export function multiUpperWeight(xs: number[]): number {
+  //@ type \result nat
+  //@ ensures \result <= 2147483647
+  //@ ensures \result <= 3
+  //@ ensures \result === weight(xs)
+  return weight(xs);
+}
+export function multiUpperGuardedHead(xs: number[]): boolean {
+  //@ ensures \result === exists(i: nat, i <= 2147483647 && i <= 3 && xs.length > 0 && i === xs[0])
+  return xs.length > 0 && xs[0] >= 0 && xs[0] <= 3;
+}
+export function multiUpperEmpty(xs: number[]): number {
+  //@ type \result nat
+  //@ ensures \result <= 2147483647
+  //@ ensures \result < 0
+  //@ ensures \result === xs[0]
+  return 0;
+}
+export function partialBeforeEq(xs: number[]): boolean {
+  //@ ensures \result ==> forall(i: nat, i <= 1 && xs[i] > 0 && i === 0 ==> i >= 0)
+  return false;
+}
+export function partialBeforeMembership(xs: number[], s: ReadonlySet<number>): boolean {
+  //@ ensures \result ==> forall(i: nat, i <= 1 && xs[i] > 0 && s.has(i) ==> i >= 0)
+  return false;
+}
+export function partialBeforeDisj(xs: number[]): boolean {
+  //@ ensures \result ==> forall(i: nat, i <= 1 && xs[i] > 0 && (i === 0 || i === 1) ==> i >= 0)
+  return false;
+}
+export function partialInDisjBranch(xs: number[]): boolean {
+  //@ ensures \result ==> forall(i: nat, (i <= 1 && xs[i] > 0 && i === 0) || i === 0 ==> i >= 0)
+  return false;
+}
+export function guardedExternBounded(xs: number[]): number {
+  //@ extern
+  //@ pure
+  //@ type \result nat
+  //@ ensures \result <= 3
+  //@ ensures xs.length > 0
+  //@ ensures \result === extHead(xs)
+  return 0;
+}
+export function useGuardedExternBounded(xs: number[]): number {
+  //@ ensures \result === guardedExternBounded(xs)
+  return guardedExternBounded(xs);
+}
+export function natUpperThenSet(s: ReadonlySet<number>): boolean {
+  //@ ensures \result === exists(i: nat, i <= 2147483647 && s.has(i))
+  return s.has(0);
+}
+export function natUpperThenMapGetSet(m: ReadonlyMap<number, ReadonlySet<number>>, k: number): boolean {
+  //@ ensures \result === exists(i: nat, i <= 2147483647 && m.has(k) && m.get(k).has(i))
+  return m.has(k);
+}
+export function natUpperThenDisj(): number {
+  //@ type \result nat
+  //@ ensures \result <= 2147483647
+  //@ ensures \result === 0 || \result === 2
+  return 0;
+}
+export function natUpperThenExplicitRange(xs: number[]): number {
+  //@ type \result nat
+  //@ ensures \result <= 2147483647
+  //@ ensures 0 <= \result && \result < xs.length
+  return 0;
+}
 `, `
   run existsTest = hasNegative_valid == Set(false)
   run wildcardTest = wildcardNat_valid == Set(true)
@@ -113,6 +187,10 @@ export function zeroSeparateUpper(xs: number[]): number {
   run literalUpperCallTest = totalWeight_valid([1, 2]) == Set(2) and hasWeight_valid([1, 2]) == Set(true)
   run literalUpperGuardedIndexTest = guardedHead_valid([]) == Set(false) and guardedHead_valid([-3]) == Set(false) and guardedHead_valid([5]) == Set(true)
   run zeroUpperVsStrictTest = zeroUpperWeight_valid([]) == Set(true) and zeroUpperWeight_valid([1]) == Set(false) and zeroSeparateUpper_valid([]) == Set(0) and zeroSeparateUpper_valid([1]) == Set()
+  run multiUpperTest = multiUpperWeight_valid([1, 2]) == Set(2) and multiUpperWeight_valid([1, 2, 3, 4]) == Set() and multiUpperGuardedHead_valid([]) == Set(false) and multiUpperGuardedHead_valid([2]) == Set(true) and multiUpperGuardedHead_valid([5]) == Set(false) and multiUpperEmpty_valid([]) == Set()
+  run partialPrefixDefinednessTest = partialBeforeEq_valid([4]) == Set(false) and partialBeforeEq_valid([4, 5]) == Set(true, false) and partialBeforeMembership_valid([4], Set(0)) == Set(false) and partialBeforeMembership_valid([4, 5], Set(0)) == Set(true, false) and partialBeforeDisj_valid([4]) == Set(false) and partialBeforeDisj_valid([4, 5]) == Set(true, false) and partialInDisjBranch_valid([4]) == Set(false) and partialInDisjBranch_valid([4, 5]) == Set(true, false)
+  run guardedExternTest = guardedExternBounded_valid(xs => xs[0], []) == Set() and guardedExternBounded_valid(xs => xs[0], [2]) == Set(2) and guardedExternBounded_valid(xs => xs[0], [9]) == Set()
+  run membershipAndDisjAfterUpperTest = natUpperThenSet_valid(Set(-1, 5)) == Set(true) and natUpperThenSet_valid(Set(-1)) == Set(false) and natUpperThenMapGetSet_valid(Map(), 0) == Set(false) and natUpperThenMapGetSet_valid(Map(0 -> Set(3)), 0) == Set(true) and natUpperThenDisj_valid == Set(0, 2) and natUpperThenExplicitRange_valid([10, 20]) == Set(0, 1) and natUpperThenExplicitRange_valid([]) == Set()
 `);
 });
 

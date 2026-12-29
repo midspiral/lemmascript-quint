@@ -286,6 +286,106 @@ export function emptyUpperIndex(xs: number[]): boolean {
   assert.match(qnt, /emptyUpperIndex\(xs: List\[int\]\): bool =\s+0\.to\(\(0 - 1\)\)\.filter/);
 });
 
+test("domain extraction allows one partial step after a provably non-empty range and never searches past a partial conjunct", () => {
+  const qnt = compileSource("nat-guards.ts", String.raw`
+export function weight(xs: number[]): number {
+  //@ ensures \result === xs.length
+  return xs.length;
+}
+export function extHead(xs: number[]): number {
+  //@ extern
+  //@ pure
+  //@ requires xs.length > 0
+  //@ ensures \result === xs[0]
+  return xs[0];
+}
+export function multiUpperWeight(xs: number[]): number {
+  //@ type \result nat
+  //@ ensures \result <= 2147483647
+  //@ ensures \result <= 3
+  //@ ensures \result === weight(xs)
+  return weight(xs);
+}
+export function multiUpperEmpty(xs: number[]): number {
+  //@ type \result nat
+  //@ ensures \result <= 2147483647
+  //@ ensures \result < 0
+  //@ ensures \result === xs[0]
+  return 0;
+}
+export function partialBeforeEq(xs: number[]): boolean {
+  //@ ensures \result ==> forall(i: nat, i <= 1 && xs[i] > 0 && i === 0 ==> i >= 0)
+  return false;
+}
+export function partialBeforeMembership(xs: number[], s: ReadonlySet<number>): boolean {
+  //@ ensures \result ==> forall(i: nat, i <= 1 && xs[i] > 0 && s.has(i) ==> i >= 0)
+  return false;
+}
+export function partialBeforeDisj(xs: number[]): boolean {
+  //@ ensures \result ==> forall(i: nat, i <= 1 && xs[i] > 0 && (i === 0 || i === 1) ==> i >= 0)
+  return false;
+}
+export function guardedExternSplit(xs: number[]): number {
+  //@ extern
+  //@ pure
+  //@ ensures xs.length > 0
+  //@ ensures \result === xs[0]
+  return 0;
+}
+export function guardedExternBounded(xs: number[]): number {
+  //@ extern
+  //@ pure
+  //@ type \result nat
+  //@ ensures \result <= 3
+  //@ ensures xs.length > 0
+  //@ ensures \result === extHead(xs)
+  return 0;
+}
+export function useGuardedExterns(xs: number[]): number {
+  //@ ensures \result === guardedExternSplit(xs) + guardedExternBounded(xs)
+  return guardedExternSplit(xs) + guardedExternBounded(xs);
+}
+export function natUpperThenSet(s: ReadonlySet<number>): boolean {
+  //@ ensures \result === exists(i: nat, i <= 2147483647 && s.has(i))
+  return s.has(0);
+}
+export function natUpperThenMapGetSet(m: ReadonlyMap<number, ReadonlySet<number>>, k: number): boolean {
+  //@ ensures \result === exists(i: nat, i <= 2147483647 && m.has(k) && m.get(k).has(i))
+  return m.has(k);
+}
+export function natUpperThenDisj(): number {
+  //@ type \result nat
+  //@ ensures \result <= 2147483647
+  //@ ensures \result === 0 || \result === 2
+  return 0;
+}
+export function natUpperThenExplicitRange(xs: number[]): number {
+  //@ type \result nat
+  //@ ensures \result <= 2147483647
+  //@ ensures 0 <= \result && \result < xs.length
+  return 0;
+}
+export function natUpperThenSymbolicRange(n: number): number {
+  //@ type \result nat
+  //@ ensures \result <= 2147483647
+  //@ ensures 0 <= \result && \result <= n
+  return 0;
+}
+`);
+  assert.match(qnt, /multiUpperWeight_valid\(xs: List\[int\]\): Set\[int\] =\s+Set\(weight\(xs\)\)\.filter/);
+  assert.match(qnt, /multiUpperEmpty_valid\(xs: List\[int\]\): Set\[int\] =\s+0\.to\(\(0 - 1\)\)\.filter/);
+  assert.match(qnt, /partialBeforeEq_ensures[\s\S]*?0\.to\(1\)\.filter\(_nat => _nat >= 0\)\.forall\(i =>/);
+  assert.match(qnt, /partialBeforeMembership_ensures[\s\S]*?0\.to\(1\)\.filter\(_nat => _nat >= 0\)\.forall\(i =>/);
+  assert.match(qnt, /partialBeforeDisj_ensures[\s\S]*?0\.to\(1\)\.filter\(_nat => _nat >= 0\)\.forall\(i =>/);
+  assert.doesNotMatch(qnt, /guardedExternSplit_valid/);
+  assert.match(qnt, /guardedExternBounded_valid\(model_extHead:.*?\): Set\[int\] =\s+0\.to\(3\)\.filter/);
+  assert.match(qnt, /natUpperThenSet\(s: Set\[int\]\): bool =\s+s\.filter\(_nat => _nat >= 0\)\.exists\(/);
+  assert.match(qnt, /natUpperThenMapGetSet\(m: int -> Set\[int\], k: int\): bool =\s+\(\(k\)\.in\(m\.keys\(\)\) and m\.get\(k\)\.filter\(_nat => _nat >= 0\)\.exists\(/);
+  assert.match(qnt, /natUpperThenDisj_valid: Set\[int\] =\s+Set\(0\)\.union\(Set\(2\)\)\.filter/);
+  assert.match(qnt, /natUpperThenExplicitRange_valid\(xs: List\[int\]\): Set\[int\] =\s+xs\.indices\(\)\.filter/);
+  assert.match(qnt, /natUpperThenSymbolicRange_valid\(n: int\): Set\[int\] =\s+0\.to\(n\)\.filter/);
+});
+
 // ── Real case-study integration checks (source of truth) ─────
 
 test("emits Quintet allocator.ts via lsc info --typed --bodies and passes quint typecheck", (t) => {
