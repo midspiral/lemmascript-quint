@@ -1,6 +1,6 @@
 # What does a call mean in a Quint contract?
 
-Design proposal for lemmascript-quint 0.2.0, based on `main` at `2b7509f`.
+Translation semantics for `lemmascript-quint` 0.2.0+.
 
 **Distinguish defined pure functions, abstract pure functions, and contract oracles. When a caller needs a pure function whose definition the translation cannot supply, give the caller a parameter for it.** The protocol decides how much freedom to explore.
 
