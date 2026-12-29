@@ -4,9 +4,33 @@ Design proposal for lemmascript-quint 0.2.0, based on `main` at `2b7509f`.
 
 **Distinguish defined pure functions, abstract pure functions, and contract oracles. When a caller needs a pure function whose definition the translation cannot supply, give the caller a parameter for it.** The protocol decides how much freedom to explore.
 
-## The smallest example
+## Two independent questions
 
-Suppose `pick(n)` promises 0 or 1. Its verified TypeScript implementation returns 0 on input 0 and 1 otherwise. Two other functions have exact postconditions.
+A LemmaScript function raises two independent questions in Quint:
+
+1. **What does the function mean when referenced in a specification?**
+2. **What results does its contract permit?**
+
+The same function can have answers to both simultaneously. Suppose `pick(n)` is a defined pure function returning `0` on input `0` and `1` otherwise, with postcondition `0 <= \result && \result <= 1`, and `mirror(n)` has postcondition `\result === pick(n)`. When `pick`'s definition can be translated faithfully:
+
+```quint
+pure def pick(n: int): int = if (n == 0) 0 else 1
+pure def pick_valid(n: int): Set[int] = Set(0, 1)
+pure def mirror(n: int): int = pick(n)
+```
+
+| Expression | Result |
+|---|---|
+| `pick(0)` | `0` |
+| `pick_valid(0)` | `{0, 1}` |
+| `mirror(0)` | `0` |
+| `mirror_valid(0)` | `{0}` |
+
+All four answers are right at the same time: `pick_valid(0)` explores every result permitted by `pick`'s contract, while `pick(0)` and `mirror(0)` use `pick`'s mathematical definition.
+
+## When Quint has no definition for `pick`
+
+Now suppose Quint does *not* have a definition for `pick`—either because `pick` is intentionally abstract (e.g., `//@ extern`) or because its body cannot be lowered faithfully into Quint. Consider `mirror` and `delta` (`\result === pick(n) - pick(n)`):
 
 ```quint
 pure def pick_valid(n: int): Set[int] = Set(0, 1)
@@ -14,7 +38,7 @@ pure def mirror(pick: (int) => int, n: int): int = pick(n)
 pure def delta(pick: (int) => int, n: int): int = pick(n) - pick(n)
 ```
 
-What can `mirror(0)` return? Either bit across conforming implementations. What can `delta(0)` return? Only zero. Every pure implementation agrees on that answer even though the contract leaves `pick(0)` open.
+What can `mirror(pick, 0)` return? Either bit across conforming interpretations of `pick`. What can `delta(pick, 0)` return? Only zero. Every pure interpretation agrees on that answer even when the contract leaves `pick(0)` open.
 
 Folding the set to one arbitrary element loses a legal answer for `mirror`. Drawing a fresh bit at each occurrence invents −1 and 1 for `delta`. Requiring uniqueness of `pick` rejects both clients. All three approaches miss the same fact. **We can reason about a function before we know which function it is.**
 
@@ -25,7 +49,9 @@ In LemmaScript, a `//@ pure` function can be part of the mathematical vocabulary
 Accordingly, the translation distinguishes three categories:
 
 1. **Defined pure functions.** Export a scalar definition `f` directly whenever the translation can express its exact meaning faithfully—either from an exact definitional contract (`\result === E`) or from a recognized structural body of a pure function (the structural list folds already supported on `main`).
-2. **Abstract or unlowered pure functions.** When a pure function is opaque (e.g., `//@ extern`) or its body has no faithful Quint lowering (such as a general search loop or recursion), never synthesize an arbitrary fallback like `.fold(-1, ...)`. Instead, every emitted definition that calls it as a value receives a typed parameter (`model_f`). Pass the parameter through callers transitively, and reuse the same parameter at every occurrence—including in quantifiers and in predicates on candidate results.
+2. **Abstract or unlowered pure functions.** Never synthesize an arbitrary fallback like `.fold(-1, ...)`. Instead, every emitted definition that calls the function as a value receives a typed parameter (`model_f`). Pass the parameter through callers transitively, and reuse the same parameter at every occurrence—including in quantifiers and in predicates on candidate results. Although they share the same parameterization mechanism, the two cases differ conceptually:
+   - **Abstract:** the specification intentionally leaves the function open (e.g., `//@ extern`).
+   - **Unlowered:** the function has a definite meaning in LemmaScript/Dafny that the translator cannot express (e.g., a search loop or general recursion). Supplying a concrete Quint interpretation for an unlowered function incurs a correspondence obligation if we want to preserve the original specification exactly.
 3. **Contract oracles.** Keep `f_requires`, `f_ensures` and, when a complete finite candidate domain is available, `f_valid`, so protocols and mutation checks can always explore all contract-permitted results independently of any concrete definition:
 
 ```text
