@@ -206,6 +206,25 @@ export function hasBoth(s: Set<number>, a: number, b: number): boolean {
   quintTypecheck(qnt, "bounds.contracts.qnt", t);
 });
 
+test("tight nat domains survive a leading upper bound in total guards", () => {
+  const qnt = compileSource("tight.ts", String.raw`
+export function bounded(n: number): number {
+  //@ type \result nat
+  //@ requires 0 <= n && n <= 2147483647
+  //@ ensures \result <= 2147483647
+  //@ ensures \result === n
+  return n;
+}
+export function last(n: number): boolean {
+  //@ requires n >= 0
+  //@ ensures \result === exists(i: nat, i <= n && i === n)
+  return true;
+}
+`);
+  assert.match(qnt, /bounded_valid\(n: int\): Set\[int\] =\s+Set\(n\)\.filter/);
+  assert.match(qnt, /last\(n: int\): bool =\s+Set\(n\)\.filter/);
+});
+
 // ── Real case-study integration checks (source of truth) ─────
 
 test("emits Quintet allocator.ts via lsc info --typed --bodies and passes quint typecheck", (t) => {

@@ -43,6 +43,10 @@ export function hasNegative(): boolean {
   //@ ensures \result === exists(i: nat, i === -1)
   return false;
 }
+export function wildcardNat(): boolean {
+  //@ ensures \result === exists(_: nat, _ === 1)
+  return true;
+}
 export function nonnegative(): boolean {
   //@ ensures \result === forall(i: nat, -1 <= i && i <= 1 ==> i >= 0)
   return true;
@@ -64,6 +68,7 @@ export function impossibleNatResult(xs: number[]): number {
 }
 `, `
   run existsTest = hasNegative_valid == Set(false)
+  run wildcardTest = wildcardNat_valid == Set(true)
   run forallTest = nonnegative_valid == Set(true)
   run resultTest = pick_valid == Set(0, 1)
   run upperOnlyResultTest = pickUpperOnly_valid(2) == Set(0, 1, 2) and pickUpperOnly_valid(-1) == Set()
