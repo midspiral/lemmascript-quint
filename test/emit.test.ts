@@ -250,6 +250,42 @@ export function admissible(s: ReadonlySet<number>): boolean {
   assert.match(qnt, /s\.filter\(.*\)\.exists\(/);
 });
 
+test("non-empty literal nat upper bounds preserve tight singleton domains over calls and guarded indexing", () => {
+  const qnt = compileSource("nat-nonempty.ts", String.raw`
+export function weight(xs: number[]): number {
+  //@ ensures \result === xs.length
+  return xs.length;
+}
+export function totalWeight(xs: number[]): number {
+  //@ type \result nat
+  //@ ensures \result <= 2147483647
+  //@ ensures \result === weight(xs)
+  return weight(xs);
+}
+export function hasWeight(xs: number[]): boolean {
+  //@ ensures \result === exists(i: nat, i <= 2147483647 && i === weight(xs))
+  return true;
+}
+export function guardedHead(xs: number[]): boolean {
+  //@ ensures \result === exists(i: nat, i <= 2147483647 && xs.length > 0 && i === xs[0])
+  return xs.length > 0 && xs[0] >= 0;
+}
+export function zeroUpperCall(xs: number[]): boolean {
+  //@ ensures \result === exists(i: nat, i <= 0 && i === weight(xs))
+  return xs.length === 0;
+}
+export function emptyUpperIndex(xs: number[]): boolean {
+  //@ ensures \result === exists(i: nat, i < 0 && i === xs[0])
+  return false;
+}
+`);
+  assert.match(qnt, /totalWeight_valid\(xs: List\[int\]\): Set\[int\] =\s+Set\(weight\(xs\)\)\.filter/);
+  assert.match(qnt, /hasWeight\(xs: List\[int\]\): bool =\s+Set\(weight\(xs\)\)\.filter/);
+  assert.match(qnt, /guardedHead\(xs: List\[int\]\): bool =\s+\(\(xs\.length\(\) > 0\) and Set\(xs\[0\]\)\.filter/);
+  assert.match(qnt, /zeroUpperCall\(xs: List\[int\]\): bool =\s+Set\(weight\(xs\)\)\.filter/);
+  assert.match(qnt, /emptyUpperIndex\(xs: List\[int\]\): bool =\s+0\.to\(\(0 - 1\)\)\.filter/);
+});
+
 // ── Real case-study integration checks (source of truth) ─────
 
 test("emits Quintet allocator.ts via lsc info --typed --bodies and passes quint typecheck", (t) => {

@@ -732,6 +732,62 @@ class QuintEmitter {
     return end < 0 ? parts : parts.slice(0, end);
   }
 
+  private intLiteralValue(e: TExpr): bigint | null {
+    if (e.kind === "num" && Number.isInteger(e.value)) return BigInt(e.value as number);
+    if (e.kind === "bigint") return BigInt(e.value as string);
+    if (e.kind === "unop" && (e.op === "-" || e.op === "+")) {
+      const inner = this.intLiteralValue(e.expr as TExpr);
+      if (inner === null) return null;
+      return e.op === "-" ? -inner : inner;
+    }
+    return null;
+  }
+
+  /**
+   * True when `c` is a literal upper bound on `v: nat` satisfied by `v = 0`
+   * (e.g. `v <= 0`, `v <= 2147483647`, `v < 1`), guaranteeing the constrained
+   * natural-number range is non-empty.
+   */
+  private isGuaranteedNonEmptyNatUpperBound(c: TExpr, v: string): boolean {
+    if (c.kind !== "binop") return false;
+    const left = c.left as TExpr;
+    const right = c.right as TExpr;
+    const op = c.op as string;
+    if ((op === "<=" || op === "<") && this.isVarNamed(left, v) && !this.mentionsVar(right, v)) {
+      const lit = this.intLiteralValue(right);
+      if (lit === null) return false;
+      return op === "<=" ? lit >= 0n : lit > 0n;
+    }
+    if ((op === ">=" || op === ">") && this.isVarNamed(right, v) && !this.mentionsVar(left, v)) {
+      const lit = this.intLiteralValue(left);
+      if (lit === null) return false;
+      return op === ">=" ? lit >= 0n : lit > 0n;
+    }
+    if ((op === "<=" || op === "<") && left.kind === "binop" && left.op === "+" && !this.mentionsVar(right, v)) {
+      const ll = left.left as TExpr;
+      const lr = left.right as TExpr;
+      let offset: TExpr | null = null;
+      if (this.isVarNamed(ll, v) && !this.mentionsVar(lr, v)) offset = lr;
+      else if (this.isVarNamed(lr, v) && !this.mentionsVar(ll, v)) offset = ll;
+      if (offset) {
+        const offLit = this.intLiteralValue(offset);
+        const rLit = this.intLiteralValue(right);
+        if (offLit === null || rLit === null) return false;
+        return op === "<=" ? offLit <= rLit : offLit < rLit;
+      }
+    }
+    return false;
+  }
+
+  private isNonEmptyNatOneSidedBound(p: TExpr, v: string): boolean {
+    if (!this.isTotalOneSidedIntBound(p, v)) return false;
+    const bound = p as Extract<TExpr, { kind: "binop" }>;
+    const upper = this.isVarNamed(bound.left, v)
+      ? bound.op === "<" || bound.op === "<="
+      : bound.op === ">" || bound.op === ">=";
+    return !upper || this.isGuaranteedNonEmptyNatUpperBound(bound, v);
+  }
+
   private extractIntDomain(v: string, guard: TExpr, natural = false): ExtractedDomain | null {
     if (guard.kind === "binop" && guard.op === "||") {
       const d1 = this.extractIntDomain(v, guard.left as TExpr, natural);
@@ -762,6 +818,7 @@ class QuintEmitter {
     let hiExpr: TExpr | null = null;
     let hiDomExprs: TExpr[] = [];
     let hiLenObj: string | null = null;
+    let hiGuaranteedNonEmpty = false;
     let eqRhs: TExpr | null = null;
     let eqExpr: TExpr | null = null;
 
@@ -807,18 +864,30 @@ class QuintEmitter {
             hiExpr = c;
             hiDomExprs = [right];
             hiLenObj = arrayLengthOwner(right);
+            hiGuaranteedNonEmpty = this.isGuaranteedNonEmptyNatUpperBound(c, v);
           }
         } else if (op === "<=" && this.isVarNamed(left, v) && !this.mentionsVar(right, v)) {
-          if (hi === null && canHoistAt(idx, [right])) { hi = this.emitExpr(right); hiExpr = c; hiDomExprs = [right]; }
+          if (hi === null && canHoistAt(idx, [right])) {
+            hi = this.emitExpr(right);
+            hiExpr = c;
+            hiDomExprs = [right];
+            hiGuaranteedNonEmpty = this.isGuaranteedNonEmptyNatUpperBound(c, v);
+          }
         } else if (op === ">" && this.isVarNamed(right, v) && !this.mentionsVar(left, v)) {
           if (hi === null && canHoistAt(idx, [left])) {
             hi = `(${this.emitExpr(left)} - 1)`;
             hiExpr = c;
             hiDomExprs = [left];
             hiLenObj = arrayLengthOwner(left);
+            hiGuaranteedNonEmpty = this.isGuaranteedNonEmptyNatUpperBound(c, v);
           }
         } else if (op === ">=" && this.isVarNamed(right, v) && !this.mentionsVar(left, v)) {
-          if (hi === null && canHoistAt(idx, [left])) { hi = this.emitExpr(left); hiExpr = c; hiDomExprs = [left]; }
+          if (hi === null && canHoistAt(idx, [left])) {
+            hi = this.emitExpr(left);
+            hiExpr = c;
+            hiDomExprs = [left];
+            hiGuaranteedNonEmpty = this.isGuaranteedNonEmptyNatUpperBound(c, v);
+          }
         } else if ((op === "<=" || op === "<") && left.kind === "binop" && left.op === "+" && !this.mentionsVar(right, v)) {
           const ll = left.left as TExpr;
           const lr = left.right as TExpr;
@@ -830,10 +899,11 @@ class QuintEmitter {
             hi = op === "<=" ? base : `(${base} - 1)`;
             hiExpr = c;
             hiDomExprs = [right, offset];
+            hiGuaranteedNonEmpty = this.isGuaranteedNonEmptyNatUpperBound(c, v);
           }
         }
         // Never move a partial suffix ahead of a possibly empty range.
-        if (hi !== null && (lo !== null || (natural && idx + 1 >= totalEnd))) break;
+        if (hi !== null && (lo !== null || (natural && !hiGuaranteedNonEmpty && idx + 1 >= totalEnd))) break;
       }
     }
 
@@ -989,16 +1059,13 @@ class QuintEmitter {
     if (firstUse > 0) {
       prefixParts = parts.slice(0, firstUse);
       restParts = parts.slice(firstUse);
-    } else if (firstUse === 0 && parts.length >= 3 && this.isTotalOneSidedIntBound(parts[0], v)) {
-      // For nat an upper bound may leave no values. Keep any partial
-      // suffix inside the quantifier in that case.
-      if ((e.varTy as Ty)?.kind === "nat") {
-        const bound = parts[0] as Extract<TExpr, { kind: "binop" }>;
-        const upper = this.isVarNamed(bound.left, v)
-          ? bound.op === "<" || bound.op === "<="
-          : bound.op === ">" || bound.op === ">=";
-        if (upper) return null;
-      }
+    } else if (
+      firstUse === 0 &&
+      parts.length >= 3 &&
+      ((e.varTy as Ty)?.kind === "nat"
+        ? this.isNonEmptyNatOneSidedBound(parts[0], v)
+        : this.isTotalOneSidedIntBound(parts[0], v))
+    ) {
       const nextUse = parts.findIndex((p, idx) => idx > 0 && this.mentionsVar(p, v));
       if (nextUse <= 1) return null;
       prefixParts = parts.slice(1, nextUse);
@@ -1884,10 +1951,31 @@ class QuintEmitter {
   private extractResultDomain(decl: CallableDecl, natural = decl.returnTy.kind === "nat"): string | null {
     if (decl.returnTy.kind === "bool") return "Set(true, false)";
     if (decl.returnTy.kind !== "int" && decl.returnTy.kind !== "nat") return null;
-    // Use the same safe prefix across postcondition boundaries.
+    // Prefer explicit domains across postcondition boundaries before falling
+    // back to an implicit [0, hi] interval: scan the total prefix of clauses,
+    // plus the immediately following clause when preceded only by a single
+    // guaranteed-nonempty nat bound (e.g. `\result <= 2147483647` before
+    // `\result === weight(xs)`), or the total conjunct prefix of the first
+    // non-total clause.
     if (natural && decl.ensures.length > 1) {
-      const ensures = this.totalPrefix(decl.ensures.flatMap(e => this.splitAnd(e)));
-      const explicit = this.extractResultDomain({ ...decl, ensures }, false);
+      const safeClauses: TExpr[] = [];
+      let stopIdx = decl.ensures.length;
+      for (let i = 0; i < decl.ensures.length; i++) {
+        if (this.isTotalExpr(decl.ensures[i])) {
+          safeClauses.push(decl.ensures[i]);
+        } else {
+          stopIdx = i;
+          break;
+        }
+      }
+      if (stopIdx < decl.ensures.length) {
+        if (stopIdx === 1 && this.isNonEmptyNatOneSidedBound(decl.ensures[0], "\\result")) {
+          safeClauses.push(decl.ensures[1]);
+        } else {
+          safeClauses.push(...this.totalPrefix(this.splitAnd(decl.ensures[stopIdx])));
+        }
+      }
+      const explicit = this.extractResultDomain({ ...decl, ensures: safeClauses }, false);
       if (explicit) return explicit;
     }
     let fallback: string | null = null;

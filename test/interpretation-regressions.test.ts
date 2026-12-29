@@ -66,16 +66,53 @@ export function impossibleNatResult(xs: number[]): number {
   //@ ensures \result < 0 && \result === xs[0]
   return 0;
 }
+export function weight(xs: number[]): number {
+  //@ ensures \result === xs.length
+  return xs.length;
+}
+export function totalWeight(xs: number[]): number {
+  //@ type \result nat
+  //@ ensures \result <= 2147483647
+  //@ ensures \result === weight(xs)
+  return weight(xs);
+}
+export function hasWeight(xs: number[]): boolean {
+  //@ ensures \result === exists(i: nat, i <= 2147483647 && i === weight(xs))
+  return true;
+}
+export function guardedHead(xs: number[]): boolean {
+  //@ ensures \result === exists(i: nat, i <= 2147483647 && xs.length > 0 && i === xs[0])
+  return xs.length > 0 && xs[0] >= 0;
+}
+export function zeroUpperWeight(xs: number[]): boolean {
+  //@ ensures \result === exists(i: nat, i <= 0 && i === weight(xs))
+  return xs.length === 0;
+}
+export function emptySeparateUpper(xs: number[]): number {
+  //@ type \result nat
+  //@ ensures \result < 0
+  //@ ensures \result === xs[0]
+  return 0;
+}
+export function zeroSeparateUpper(xs: number[]): number {
+  //@ type \result nat
+  //@ ensures \result <= 0
+  //@ ensures \result === weight(xs)
+  return 0;
+}
 `, `
   run existsTest = hasNegative_valid == Set(false)
   run wildcardTest = wildcardNat_valid == Set(true)
   run forallTest = nonnegative_valid == Set(true)
   run resultTest = pick_valid == Set(0, 1)
   run upperOnlyResultTest = pickUpperOnly_valid(2) == Set(0, 1, 2) and pickUpperOnly_valid(-1) == Set()
-  run emptyNatResultTest = impossibleNatResult_valid([]) == Set()
+  run emptyNatResultTest = impossibleNatResult_valid([]) == Set() and emptySeparateUpper_valid([]) == Set()
   run emptyDomainTest = impossibleIndex_valid([]) == Set(false)
   run emptyGuardTest = emptyGuard_valid([]) == Set(false)
   run candidateGuardTest = allowed_valid([]) == Set(true, false)
+  run literalUpperCallTest = totalWeight_valid([1, 2]) == Set(2) and hasWeight_valid([1, 2]) == Set(true)
+  run literalUpperGuardedIndexTest = guardedHead_valid([]) == Set(false) and guardedHead_valid([-3]) == Set(false) and guardedHead_valid([5]) == Set(true)
+  run zeroUpperVsStrictTest = zeroUpperWeight_valid([]) == Set(true) and zeroUpperWeight_valid([1]) == Set(false) and zeroSeparateUpper_valid([]) == Set(0) and zeroSeparateUpper_valid([1]) == Set()
 `);
 });
 
