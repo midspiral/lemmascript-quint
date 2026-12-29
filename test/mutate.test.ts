@@ -358,3 +358,84 @@ test("mutateContracts supports --include to scope emission and mutation to selec
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("mutateContracts extracts clause previews and kills missing clauses on parameterized contracts", (t) => {
+  if (!hasQuint()) {
+    t.skip("quint CLI unavailable");
+    return;
+  }
+
+  const root = mkdtempSync(path.join(tmpdir(), "lsq-mutate-param-"));
+  try {
+    mkdirSync(path.join(root, "src"));
+    mkdirSync(path.join(root, "specs"));
+    const sourcePath = path.join(root, "src/alloc.ts");
+    const specPath = path.join(root, "specs/alloc.qnt");
+
+    writeFileSync(
+      sourcePath,
+      [
+        "export function findZero(xs: number[]): number {",
+        "  //@ ensures \\result === -1 || (0 <= \\result && \\result < xs.length)",
+        "  //@ ensures \\result >= 0 ==> xs[\\result] === 0",
+        "  //@ ensures \\result === -1 ==> forall(i, 0 <= i && i < xs.length ==> xs[i] !== 0)",
+        "  for (let i = 0; i < xs.length; i++) {",
+        "    if (xs[i] === 0) return i;",
+        "  }",
+        "  return -1;",
+        "}",
+        "",
+        "export function hasZero(xs: number[]): boolean {",
+        "  //@ ensures \\result === (findZero(xs) >= 0)",
+        "  return findZero(xs) >= 0;",
+        "}",
+        "",
+      ].join("\n"),
+    );
+
+    writeFileSync(
+      specPath,
+      [
+        "module alloc {",
+        '  import alloc_contracts.* from "../src/alloc.contracts"',
+        "  pure def leftmostZero(xs: List[int]): int =",
+        "    range(0, xs.length()).foldl(-1, (first, i) => if (first < 0 and xs[i] == 0) i else first)",
+        "  var xs: List[int]",
+        "  var chosen: int",
+        "  var ok: bool",
+        "  action init = all { xs' = [1, 0, 1], chosen' = 1, ok' = true }",
+        "  action step = {",
+        "    nondet idx = findZero_valid(xs).oneOf()",
+        "    all {",
+        "      xs' = xs,",
+        "      chosen' = idx,",
+        "      ok' = hasZero_ensures(leftmostZero, xs, true) and (idx >= 0 implies xs[idx] == 0),",
+        "    }",
+        "  }",
+        "  val Inv = ok and (chosen >= 0 or xs.indices().forall(i => xs[i] != 0))",
+        "}",
+        "",
+      ].join("\n"),
+    );
+
+    const report = mutateContracts({
+      sourcePath,
+      specPath,
+      main: "alloc",
+      invariant: "Inv",
+      functions: ["findZero", "hasZero"],
+      maxSamples: 50,
+      maxSteps: 10,
+      seed: "0x42",
+    });
+
+    assert.equal(report.baselineOk, true, report.baselineError);
+    const hasZeroRes = report.results.find(r => r.fn === "hasZero");
+    assert.ok(hasZeroRes, "expected hasZero mutation entry");
+    assert.match(hasZeroRes.clausePreview, /model_findZero/, "expected real Quint clause preview despite function-typed param parens");
+    const completeness = report.results.find(r => r.fn === "findZero" && r.clauseIndex === 2);
+    assert.equal(completeness?.status, "killed");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

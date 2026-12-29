@@ -184,7 +184,8 @@ function runQuintOnSandbox(
 
 /** Extract emitted `ensures` clause lines for a function from baseline Quint text. */
 function extractClausePreviews(baselineQuint: string, fnName: string): string[] {
-  const re = new RegExp(`pure def ${fnName}_ensures\\([^)]*\\): bool =\\n([\\s\\S]*?)\\n\\n`);
+  const escaped = fnName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const re = new RegExp(`pure def ${escaped}_ensures\\([^\\n]*\\): bool =\\n([\\s\\S]*?)\\n\\n`);
   const m = baselineQuint.match(re);
   if (!m) return [];
   return m[1]

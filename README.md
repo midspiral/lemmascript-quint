@@ -4,12 +4,13 @@ Satellite package connecting [**LemmaScript**](https://lemmascript.org/) (unboun
 
 - **Introductory blog post:** [lemmascript-quint: Checking LemmaScript Contracts Against Quint Protocols](https://midspiral.com/blog/lemmascript-quint-checking-lemmascript-contracts-against-quint-protocols/) — motivation, architecture, real bugs caught, and walkthrough across all 4 case studies.
 - **Plain-English translation reference:** [TRANSLATION.md](TRANSLATION.md)
+- **0.2.0 translation semantics design:** [DESIGN_TRANSLATION.md](DESIGN_TRANSLATION.md)
 - **Zero coupling to LemmaScript internals:** reads LemmaScript’s versioned `lsc info --typed --bodies` JSON contract.
 
 ## Features
 
 1. **Strict Quint Contract Emitter (`emit` / `check`):**
-   Compiles LemmaScript types (records, string unions, discriminated-union ADTs, `Set`, `Map`), `//@ requires`, `//@ ensures`, integer & `Set`/`Map`-domain quantifiers, definitional helpers, verified structural list folds (sum/count, first-match, repeat, list-map, slice-update), and bounded nondeterministic `<fn>_valid` oracles into `<file>.contracts.qnt`. Fails closed on unsupported constructs and removes stale artifacts on error.
+   Compiles LemmaScript types (records, string unions, discriminated-union ADTs, `Set`, `Map`), `//@ requires`, `//@ ensures`, integer & `Set`/`Map`-domain quantifiers, definitional helpers, verified structural list folds (sum/count, first-match, repeat, list-map, slice-update), bounded nondeterministic `<fn>_valid` oracles, and explicit `model_<fn>` interpretation parameters for abstract or unlowered pure calls into `<file>.contracts.qnt`. Fails closed on unsupported constructs and removes stale artifacts on error.
 2. **Clause-by-Clause & Sub-Conjunct Contract Adequacy / Mutation Runner (`mutate`) + Symbolic Verification (`verify`):**
    Drops each `//@ ensures` clause one by one (and automatically splits definitional boolean conjunctions like `\result === (A && B && C)` into individual sub-conjunct mutations at the Typed IR level, without touching your source files), regenerates `.contracts.qnt` into an isolated temp workspace, and runs Quint (`--mode=simulate` via `quint run`, or `--mode=verify` via Apalache/TLC `quint verify`) to report which clauses are *killed* by a system invariant vs. *survived*.
 3. **Lossless `quint-connect` MBT Harness (`lemmascript-quint/connect`):**
