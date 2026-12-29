@@ -128,10 +128,92 @@ function sanitizeIdent(s: string): string {
   return /^[0-9]/.test(cleaned) ? `_${cleaned}` : cleaned;
 }
 
+function collectExprNames(e: TExpr, out: Set<string>): void {
+  switch (e.kind) {
+    case "var":
+      out.add(String(e.name));
+      out.add(safeParamName(String(e.name)));
+      break;
+    case "binop":
+      collectExprNames(e.left as TExpr, out);
+      collectExprNames(e.right as TExpr, out);
+      break;
+    case "unop":
+    case "checkedUnwrap":
+      collectExprNames(e.expr as TExpr, out);
+      break;
+    case "index":
+      collectExprNames(e.obj as TExpr, out);
+      collectExprNames(e.idx as TExpr, out);
+      break;
+    case "field":
+      collectExprNames(e.obj as TExpr, out);
+      break;
+    case "call":
+      collectExprNames(e.fn as TExpr, out);
+      for (const a of e.args as TExpr[]) collectExprNames(a, out);
+      break;
+    case "conditional":
+      collectExprNames(e.cond as TExpr, out);
+      collectExprNames(e.then as TExpr, out);
+      collectExprNames(e.else as TExpr, out);
+      break;
+    case "arrayLiteral":
+      for (const x of e.elems as TExpr[]) collectExprNames(x, out);
+      break;
+    case "record":
+      if (e.spread) collectExprNames(e.spread as TExpr, out);
+      for (const f of e.fields as { name: string; value: TExpr }[]) collectExprNames(f.value, out);
+      break;
+    case "forall":
+    case "exists":
+      out.add(String(e.var));
+      out.add(safeParamName(String(e.var)));
+      collectExprNames(e.body as TExpr, out);
+      break;
+    default:
+      break;
+  }
+}
+
 function resultName(fn: TypedFnInfo): string {
+  const used = new Set<string>([fn.name]);
+  for (const p of fn.params) {
+    used.add(p.name);
+    used.add(safeParamName(p.name));
+  }
+  for (const r of fn.requires) collectExprNames(r, used);
+  for (const e of fn.ensures) collectExprNames(e, used);
   let name = "res";
-  while (fn.params.some(p => p.name === name)) name = "_" + name;
+  while (used.has(name)) name = "_" + name;
   return name;
+}
+
+function andGuard(a: string | null, b: string | null): string | null {
+  if (!a) return b;
+  if (!b) return a;
+  if (a === b) return a;
+  return `(${a} and ${b})`;
+}
+
+function impliesGuard(cond: string, guard: string | null): string | null {
+  return guard ? `(${cond} implies ${guard})` : null;
+}
+
+function combineAndExprs(exprs: TExpr[]): TExpr {
+  return exprs.reduce((left, right): TExpr => ({
+    kind: "binop",
+    op: "&&",
+    left,
+    right,
+    ty: { kind: "bool" },
+  }));
+}
+
+interface ExtractedDomain {
+  domain: string;
+  extra: TExpr[];
+  domainGuard: string | null;
 }
 
 function safeParamName(name: string): string {
@@ -188,6 +270,7 @@ class QuintEmitter {
   private unions = new Map<string, UnionMeta>();
   private records = new Map<string, TypeDeclInfo>();
   private localFnNames = new Set<string>();
+  private localFns = new Map<string, TypedFnInfo>();
   private emittedPureFns = new Set<string>();
   private emittedTypes: string[] = [];
   private emittedRequires: string[] = [];
@@ -210,6 +293,7 @@ class QuintEmitter {
   ) {
     for (const fn of mod.functions) {
       this.localFnNames.add(fn.name);
+      this.localFns.set(fn.name, fn);
     }
     for (const td of mod.typeDecls) {
       if (td.kind === "discriminated-union" && td.variants) {
@@ -499,29 +583,58 @@ class QuintEmitter {
     }
   }
 
-  private extractIntDomain(v: string, guard: TExpr): { domain: string; extra: TExpr[] } | null {
+  private boundGuard(boundExprs: TExpr[], prefix: TExpr[]): { wf: string | null; cond: string | null } {
+    let raw: string | null = null;
+    for (const expr of boundExprs) raw = andGuard(raw, this.exprGuard(expr));
+    if (!raw) return { wf: null, cond: null };
+    if (prefix.length === 0) return { wf: raw, cond: raw };
+    const prefixExpr = combineAndExprs(prefix);
+    const prefixWf = this.exprGuard(prefixExpr);
+    const prefixStr = prefix.map(p => `(${this.emitExpr(p)})`).join(" and ");
+    return {
+      wf: andGuard(prefixWf, impliesGuard(`(${prefixStr})`, raw)),
+      cond: andGuard(andGuard(prefixWf, `(${prefixStr})`), raw),
+    };
+  }
+
+  private extractIntDomain(v: string, guard: TExpr): ExtractedDomain | null {
     if (guard.kind === "binop" && guard.op === "||") {
       const d1 = this.extractIntDomain(v, guard.left as TExpr);
       const d2 = this.extractIntDomain(v, guard.right as TExpr);
       if (d1 && d2) {
         const extra = (d1.extra.length === 0 && d2.extra.length === 0) ? [] : [guard];
-        return { domain: `${d1.domain}.union(${d2.domain})`, extra };
+        return {
+          domain: `${d1.domain}.union(${d2.domain})`,
+          extra,
+          domainGuard: andGuard(d1.domainGuard, d2.domainGuard),
+        };
       }
       return null;
     }
 
     const conjuncts = this.splitAnd(guard);
     let lo: string | null = null;
-    let loExpr: TExpr | null = null;
+    let loBoundExprs: TExpr[] = [];
+    let loPrefix: TExpr[] = [];
     let hi: string | null = null;
-    let hiExpr: TExpr | null = null;
-    let hiLenObj: string | null = null;
+    let hiBoundExprs: TExpr[] = [];
+    let hiPrefix: TExpr[] = [];
+    let hiLenObj: { str: string; expr: TExpr } | null = null;
     let eqVal: string | null = null;
+    let eqExpr: TExpr | null = null;
+    let eqBoundExpr: TExpr | null = null;
+    let eqPrefix: TExpr[] = [];
     const extra: TExpr[] = [];
+    const nonVarPrefix: TExpr[] = [];
 
-    const arrayLengthOwner = (expr: TExpr): string | null => {
+    const pushExtra = (c: TExpr) => {
+      extra.push(c);
+      if (!this.mentionsVar(c, v)) nonVarPrefix.push(c);
+    };
+
+    const arrayLengthOwner = (expr: TExpr): { str: string; expr: TExpr } | null => {
       if (expr.kind === "field" && expr.field === "length" && (expr.obj as TExpr).ty?.kind === "array") {
-        return this.emitExpr(expr.obj as TExpr);
+        return { str: this.emitExpr(expr.obj as TExpr), expr: expr.obj as TExpr };
       }
       return null;
     };
@@ -532,51 +645,63 @@ class QuintEmitter {
         const right = c.right as TExpr;
         const op = c.op as string;
         if ((op === "===" || op === "==") && this.isVarNamed(left, v) && !this.mentionsVar(right, v)) {
-          if (eqVal === null) eqVal = this.emitExpr(right); else extra.push(c);
+          if (eqVal === null) {
+            eqVal = this.emitExpr(right);
+            eqExpr = c;
+            eqBoundExpr = right;
+            eqPrefix = [...nonVarPrefix];
+          } else pushExtra(c);
           continue;
         }
         if ((op === "===" || op === "==") && this.isVarNamed(right, v) && !this.mentionsVar(left, v)) {
-          if (eqVal === null) eqVal = this.emitExpr(left); else extra.push(c);
+          if (eqVal === null) {
+            eqVal = this.emitExpr(left);
+            eqExpr = c;
+            eqBoundExpr = left;
+            eqPrefix = [...nonVarPrefix];
+          } else pushExtra(c);
           continue;
         }
         if (op === "<=" && this.isVarNamed(right, v) && !this.mentionsVar(left, v)) {
-          if (lo === null) { lo = this.emitExpr(left); loExpr = c; } else extra.push(c);
+          if (lo === null) { lo = this.emitExpr(left); loBoundExprs = [left]; loPrefix = [...nonVarPrefix]; } else pushExtra(c);
           continue;
         }
         if (op === "<" && this.isVarNamed(right, v) && !this.mentionsVar(left, v)) {
-          if (lo === null) { lo = `(${this.emitExpr(left)} + 1)`; loExpr = c; } else extra.push(c);
+          if (lo === null) { lo = `(${this.emitExpr(left)} + 1)`; loBoundExprs = [left]; loPrefix = [...nonVarPrefix]; } else pushExtra(c);
           continue;
         }
         if (op === ">=" && this.isVarNamed(left, v) && !this.mentionsVar(right, v)) {
-          if (lo === null) { lo = this.emitExpr(right); loExpr = c; } else extra.push(c);
+          if (lo === null) { lo = this.emitExpr(right); loBoundExprs = [right]; loPrefix = [...nonVarPrefix]; } else pushExtra(c);
           continue;
         }
         if (op === ">" && this.isVarNamed(left, v) && !this.mentionsVar(right, v)) {
-          if (lo === null) { lo = `(${this.emitExpr(right)} + 1)`; loExpr = c; } else extra.push(c);
+          if (lo === null) { lo = `(${this.emitExpr(right)} + 1)`; loBoundExprs = [right]; loPrefix = [...nonVarPrefix]; } else pushExtra(c);
           continue;
         }
         if (op === "<" && this.isVarNamed(left, v) && !this.mentionsVar(right, v)) {
           if (hi === null) {
             hi = `(${this.emitExpr(right)} - 1)`;
-            hiExpr = c;
+            hiBoundExprs = [right];
+            hiPrefix = [...nonVarPrefix];
             hiLenObj = arrayLengthOwner(right);
-          } else extra.push(c);
+          } else pushExtra(c);
           continue;
         }
         if (op === "<=" && this.isVarNamed(left, v) && !this.mentionsVar(right, v)) {
-          if (hi === null) { hi = this.emitExpr(right); hiExpr = c; } else extra.push(c);
+          if (hi === null) { hi = this.emitExpr(right); hiBoundExprs = [right]; hiPrefix = [...nonVarPrefix]; } else pushExtra(c);
           continue;
         }
         if (op === ">" && this.isVarNamed(right, v) && !this.mentionsVar(left, v)) {
           if (hi === null) {
             hi = `(${this.emitExpr(left)} - 1)`;
-            hiExpr = c;
+            hiBoundExprs = [left];
+            hiPrefix = [...nonVarPrefix];
             hiLenObj = arrayLengthOwner(left);
-          } else extra.push(c);
+          } else pushExtra(c);
           continue;
         }
         if (op === ">=" && this.isVarNamed(right, v) && !this.mentionsVar(left, v)) {
-          if (hi === null) { hi = this.emitExpr(left); hiExpr = c; } else extra.push(c);
+          if (hi === null) { hi = this.emitExpr(left); hiBoundExprs = [left]; hiPrefix = [...nonVarPrefix]; } else pushExtra(c);
           continue;
         }
         if ((op === "<=" || op === "<") && left.kind === "binop" && left.op === "+" && !this.mentionsVar(right, v)) {
@@ -589,37 +714,55 @@ class QuintEmitter {
             if (hi === null) {
               const base = `(${this.emitExpr(right)} - ${this.emitExpr(offset)})`;
               hi = op === "<=" ? base : `(${base} - 1)`;
-              hiExpr = c;
+              hiBoundExprs = [right, offset];
+              hiPrefix = [...nonVarPrefix];
             } else {
-              extra.push(c);
+              pushExtra(c);
             }
             continue;
           }
         }
       }
-      extra.push(c);
+      pushExtra(c);
     }
 
     if (eqVal !== null) {
-      const preserved: TExpr[] = [];
-      if (loExpr) preserved.push(loExpr);
-      if (hiExpr) preserved.push(hiExpr);
-      preserved.push(...extra);
-      return { domain: `Set(${eqVal})`, extra: preserved };
+      const preserved = conjuncts.filter(c => c !== eqExpr);
+      const bg = this.boundGuard(eqBoundExpr ? [eqBoundExpr] : [], eqPrefix);
+      const rawDomain = `Set(${eqVal})`;
+      const domain = bg.cond ? `(if (${bg.cond}) ${rawDomain} else Set())` : rawDomain;
+      return { domain, extra: preserved, domainGuard: bg.wf };
     }
     if (lo !== null && hi !== null) {
       if (lo === "0" && hiLenObj !== null) {
-        return { domain: `${hiLenObj}.indices()`, extra };
+        const bg = this.boundGuard([hiLenObj.expr], hiPrefix);
+        const rawDomain = `${hiLenObj.str}.indices()`;
+        const domain = bg.cond ? `(if (${bg.cond}) ${rawDomain} else Set())` : rawDomain;
+        return { domain, extra, domainGuard: bg.wf };
       }
-      return { domain: `${lo}.to(${hi})`, extra };
+      const loBg = this.boundGuard(loBoundExprs, loPrefix);
+      const hiBg = this.boundGuard(hiBoundExprs, hiPrefix);
+      const wf = andGuard(loBg.wf, hiBg.wf);
+      const cond = andGuard(loBg.cond, hiBg.cond);
+      const rawDomain = `${lo}.to(${hi})`;
+      const domain = cond ? `(if (${cond}) ${rawDomain} else Set())` : rawDomain;
+      return { domain, extra, domainGuard: wf };
     }
     return null;
   }
 
-  private extractCollectionDomain(v: string, guard: TExpr): { domain: string; extra: TExpr[] } | null {
+  private extractCollectionDomain(v: string, guard: TExpr): ExtractedDomain | null {
     const conjuncts = this.splitAnd(guard);
     let domain: string | null = null;
+    let domainExpr: TExpr | null = null;
+    let domainPrefix: TExpr[] = [];
     const extra: TExpr[] = [];
+    const nonVarPrefix: TExpr[] = [];
+
+    const pushExtra = (c: TExpr) => {
+      extra.push(c);
+      if (!this.mentionsVar(c, v)) nonVarPrefix.push(c);
+    };
 
     for (const c of conjuncts) {
       if (domain === null && c.kind === "binop" && c.op === "in") {
@@ -629,14 +772,20 @@ class QuintEmitter {
           const rStr = this.emitExpr(right);
           if (right.ty?.kind === "set") {
             domain = rStr;
+            domainExpr = right;
+            domainPrefix = [...nonVarPrefix];
             continue;
           }
           if (right.ty?.kind === "map") {
             domain = `${rStr}.keys()`;
+            domainExpr = right;
+            domainPrefix = [...nonVarPrefix];
             continue;
           }
           if (right.ty?.kind === "array") {
             domain = `${rStr}.foldl(Set(), (_s, _el) => _s.union(Set(_el)))`;
+            domainExpr = right;
+            domainPrefix = [...nonVarPrefix];
             continue;
           }
         }
@@ -655,25 +804,147 @@ class QuintEmitter {
           const objStr = this.emitExpr(fnE.obj as TExpr);
           if (bid === "set.has") {
             domain = objStr;
+            domainExpr = fnE.obj as TExpr;
+            domainPrefix = [...nonVarPrefix];
             continue;
           }
           if (bid === "map.has") {
             domain = `${objStr}.keys()`;
+            domainExpr = fnE.obj as TExpr;
+            domainPrefix = [...nonVarPrefix];
             continue;
           }
           if (bid === "array.includes") {
             domain = `${objStr}.foldl(Set(), (_s, _el) => _s.union(Set(_el)))`;
+            domainExpr = fnE.obj as TExpr;
+            domainPrefix = [...nonVarPrefix];
             continue;
           }
         }
       }
-      extra.push(c);
+      pushExtra(c);
     }
 
     if (domain !== null) {
-      return { domain, extra };
+      const bg = this.boundGuard(domainExpr ? [domainExpr] : [], domainPrefix);
+      const guarded = bg.cond ? `(if (${bg.cond}) ${domain} else Set())` : domain;
+      return { domain: guarded, extra, domainGuard: bg.wf };
     }
     return null;
+  }
+
+  private quantifierGuard(kind: "forall" | "exists", v: string, body: TExpr): string | null {
+    const qv = safeParamName(v);
+    if (kind === "forall" && body.kind === "binop" && body.op === "==>") {
+      const dom = this.extractIntDomain(v, body.left as TExpr) ?? this.extractCollectionDomain(v, body.left as TExpr);
+      if (dom) {
+        const bodyGuard = this.withRenames({ [v]: qv }, () => {
+          const conclGuard = this.exprGuard(body.right as TExpr);
+          if (dom.extra.length === 0) return conclGuard;
+          const extraGuard = this.exprGuard(combineAndExprs(dom.extra));
+          if (!conclGuard) return extraGuard;
+          const extraCond = dom.extra.map(x => `(${this.emitExpr(x)})`).join(" and ");
+          return andGuard(extraGuard, impliesGuard(`(${extraCond})`, conclGuard));
+        });
+        const quantGuard = bodyGuard ? `${dom.domain}.forall(${qv} => ${bodyGuard})` : null;
+        return andGuard(dom.domainGuard, quantGuard);
+      }
+    }
+    if (kind === "exists") {
+      const dom = this.extractIntDomain(v, body) ?? this.extractCollectionDomain(v, body);
+      if (dom) {
+        const bodyGuard = this.withRenames({ [v]: qv }, () =>
+          dom.extra.length === 0 ? null : this.exprGuard(combineAndExprs(dom.extra)),
+        );
+        const quantGuard = bodyGuard ? `${dom.domain}.forall(${qv} => ${bodyGuard})` : null;
+        return andGuard(dom.domainGuard, quantGuard);
+      }
+    }
+    return null;
+  }
+
+  private exprGuard(e: TExpr): string | null {
+    switch (e.kind) {
+      case "var":
+      case "num":
+      case "bigint":
+      case "str":
+      case "bool":
+      case "havoc":
+        return null;
+      case "unop":
+      case "checkedUnwrap":
+        return this.exprGuard(e.expr as TExpr);
+      case "field":
+        return this.exprGuard(e.obj as TExpr);
+      case "index":
+        return andGuard(this.exprGuard(e.obj as TExpr), this.exprGuard(e.idx as TExpr));
+      case "arrayLiteral":
+        return (e.elems as TExpr[]).reduce<string | null>((acc, x) => andGuard(acc, this.exprGuard(x)), null);
+      case "record": {
+        let g = e.spread ? this.exprGuard(e.spread as TExpr) : null;
+        for (const f of e.fields as { name: string; value: TExpr }[]) {
+          g = andGuard(g, this.exprGuard(f.value));
+        }
+        return g;
+      }
+      case "conditional": {
+        const cond = e.cond as TExpr;
+        const cg = this.exprGuard(cond);
+        const tg = this.exprGuard(e.then as TExpr);
+        const eg = this.exprGuard(e.else as TExpr);
+        if (!tg && !eg) return cg;
+        const condStr = this.emitExpr(cond);
+        const branchGuard = tg && eg
+          ? `(if (${condStr}) ${tg} else ${eg})`
+          : tg
+            ? `(${condStr} implies ${tg})`
+            : `(not(${condStr}) implies ${eg})`;
+        return andGuard(cg, branchGuard);
+      }
+      case "binop": {
+        const left = e.left as TExpr;
+        const right = e.right as TExpr;
+        const lg = this.exprGuard(left);
+        const rg = this.exprGuard(right);
+        if (e.op === "&&" || e.op === "==>") {
+          return andGuard(lg, rg ? impliesGuard(this.emitExpr(left), rg) : null);
+        }
+        if (e.op === "||") {
+          return andGuard(lg, rg ? impliesGuard(`not(${this.emitExpr(left)})`, rg) : null);
+        }
+        return andGuard(lg, rg);
+      }
+      case "call": {
+        const fnE = e.fn as TExpr;
+        const rawArgs = e.args as TExpr[];
+        let g: string | null = fnE.kind === "field"
+          ? this.exprGuard(fnE.obj as TExpr)
+          : fnE.kind === "var"
+            ? null
+            : this.exprGuard(fnE);
+        for (const a of rawArgs) g = andGuard(g, this.exprGuard(a));
+        if (fnE.kind === "var") {
+          const callee = this.localFns.get(String(fnE.name));
+          if (callee && callee.requires.length > 0) {
+            const args = rawArgs.map(a => this.emitExpr(a)).join(", ");
+            g = andGuard(g, `${callee.name}_requires(${args})`);
+          }
+        }
+        return g;
+      }
+      case "forall":
+      case "exists":
+        return this.quantifierGuard(e.kind, e.var as string, e.body as TExpr);
+      default:
+        return null;
+    }
+  }
+
+  private emitGuardedClause(e: TExpr): string {
+    const exprStr = this.emitExpr(e);
+    const guard = this.exprGuard(e);
+    return guard ? `(${guard} and (${exprStr}))` : `(${exprStr})`;
   }
 
   private emitQuantifier(kind: "forall" | "exists", v: string, body: TExpr): string {
@@ -1448,7 +1719,7 @@ class QuintEmitter {
       if (fn.requires.length > 0) {
         try {
           const reqStr = this.withRenames(paramRenames, () =>
-            fn.requires.map(r => `(${this.emitExpr(r)})`).join(" and "),
+            fn.requires.map(r => this.emitGuardedClause(r)).join(" and "),
           );
           out.push(`  pure def ${fn.name}_requires(${paramSig}): bool =`);
           out.push(`    ${reqStr}`);
@@ -1512,7 +1783,7 @@ class QuintEmitter {
         const resName = resultName(fn);
         try {
           const ensStr = this.withRenames({ ...paramRenames, "\\result": resName }, () =>
-            fn.ensures.map(e => `(${this.emitExpr(e)})`).join(" and\n    "),
+            fn.ensures.map(e => this.emitGuardedClause(e)).join(" and\n    "),
           );
           const ensParams = paramSig ? `${paramSig}, ${resName}: ${retTy}` : `${resName}: ${retTy}`;
           out.push(`  pure def ${fn.name}_ensures(${ensParams}): bool =`);
@@ -1524,7 +1795,7 @@ class QuintEmitter {
           const resDomain = this.withRenames(paramRenames, () => this.extractResultDomain(fn));
           if (resDomain) {
             let binder = "_r";
-            while (fn.params.some(p => p.name === binder)) binder += "_";
+            while (fn.params.some(p => p.name === binder || safeParamName(p.name) === binder)) binder += "_";
             const callWithR = paramCall ? `${paramCall}, ${binder}` : binder;
             out.push(`  // Nondeterministic oracle: ALL return values permitted by ${fn.name}'s LemmaScript contract`);
             out.push(`  pure def ${fn.name}_valid(${paramSig}): Set[${retTy}] =`);

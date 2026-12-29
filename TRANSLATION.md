@@ -121,7 +121,7 @@ Quint protocol specs often call pure helpers (like `isFreeBlock`, `stampGe`, `co
 If a function matches neither Path A nor Path B (e.g., `mergeCell` or recursive `lookup`/`merge` in Folio, or `findContiguous` in Quintet), no body-based `pure def` is emitted.
 
 ### 3. Postcondition Relation: `fn_ensures(p1, ..., pn, res): bool`
-Emitted whenever `fn` has one or more `//@ ensures` clauses, binding `\result` to `res` (or `_res` if a parameter is already named `res`) and conjoining all clauses with `and`.
+Emitted whenever `fn` has one or more `//@ ensures` clauses, binding `\result` to `res` (or `_res`, `__res`, … to avoid collisions with parameters, quantifier binders, or referenced identifiers) and conjoining all clauses with `and`.
 
 ### 4. Bounded Nondeterministic Oracle: `fn_valid(p1, ..., pn): Set[R]` (and Selector `fn`)
 When `R` is `bool` (domain `Set(true, false)`) or `int`/`nat` and `fn`’s `//@ ensures` clauses bound `\result` into a finite integer set `D` (either in a single clause like `\result === -1 || (0 <= \result && \result + k <= seats.length)` or across separate `//@ ensures` lines like `0 <= \result` and `\result <= n`):
@@ -149,7 +149,7 @@ pure def mirror_valid(n: int): Set[int] = pick_valid(n)
 pure def mirror_ensures(n: int, res: int): bool = res.in(mirror_valid(n))
 ```
 
-Within one defining expression the emitter shares choices for equal arguments, including across nested relational wrappers. Thus `pick(x) - pick(x)` can only be zero. Supported expressions include calls, literals, integer addition, subtraction, multiplication and comparisons. Branches, quantifiers, extra clauses and unsupported scalar contexts fail strict emission when they require an unresolved choice. Different top-level evaluations do not share a choice history. Large products of independent choices can be expensive.
+Within one defining expression the emitter shares choices for equal arguments, including across nested relational wrappers. Thus `pick(x) - pick(x)` can only be zero. Supported expressions include calls, literals, integer addition, subtraction, multiplication and comparisons. Branches, quantifiers, extra clauses and unsupported scalar contexts fail strict emission when they require an unresolved choice. Calls to local functions with preconditions are guarded by `<callee>_requires` in relational composition, contract predicates, and oracle domains so out-of-precondition candidates are excluded instead of crashing evaluation. Different top-level evaluations do not share a choice history. Large products of independent choices can be expensive.
 
 **Mutation testing.** Each changed contract gets new obligations. The runner tries the full relation first. If losing a previously proved selector prevents compilation, simulation can search for a counterexample using the minimum and maximum permitted answers in the temporary sandbox. The report identifies the witness used. A witness requires a counterexample trace to count as killed. Without one, the original emission or typecheck error stands. Public emission and symbolic verification do not use these witnesses.
 

@@ -159,3 +159,208 @@ export function total(xs: number[]): number {
 `);
   assert.throws(() => emitQuintFile(typed, "sample.ts"), /total .*pick.*pick_valid/);
 });
+
+const partial = String.raw`//@ backend dafny
+export function one(i: number): number {
+  //@ verify
+  //@ pure
+  //@ requires i === 1
+  //@ ensures i <= \result && \result <= i
+  return i;
+}
+`;
+
+test("relational map respects the precondition of a scalar callee", () => {
+  const typed = fixture(partial + String.raw`
+export function pick(n: number): number {
+  //@ verify
+  //@ pure
+  //@ ensures 0 <= \result && \result <= 1
+  return 1;
+}
+export function mirror(n: number): number {
+  //@ verify
+  //@ pure
+  //@ ensures \result === one(pick(n))
+  return one(pick(n));
+}
+`);
+  const code = emitQuintFile(typed, "sample.ts");
+  check(code, `
+    run domainTest = pick_valid(0) == Set(0, 1)
+    run mirrorTest = mirror_valid(0) == Set(1)
+  `);
+});
+
+test("oracle filter respects the precondition of a scalar callee", () => {
+  const typed = fixture(partial + String.raw`
+export function pick(n: number): number {
+  //@ verify
+  //@ pure
+  //@ ensures 0 <= \result && \result <= 1
+  //@ ensures one(\result) === 1
+  return 1;
+}
+`);
+  check(emitQuintFile(typed, "sample.ts"), "run pickTest = pick_valid(0) == Set(1)");
+});
+
+test("a quantifier named res cannot capture the selector result", () => {
+  const typed = fixture(String.raw`//@ backend dafny
+export function rank(xs: number[]): number {
+  //@ verify
+  //@ pure
+  //@ requires xs.length === 1
+  //@ requires xs[xs.length - 1] === 1
+  //@ ensures 1 <= \result && \result <= 2
+  //@ ensures (\result === 1) === forall(res, 0 <= res && res < xs.length ==> \result >= xs[res])
+  return 1;
+}
+`);
+  const result = emitQuint(typed, "sample.ts");
+  assert.deepEqual(result.diagnostics, []);
+  assert.deepEqual(result.emitted.selectors, ["rank"]);
+  check(result.code, `
+    run domainTest = rank_valid([1]) == Set(1)
+    run selectorTest = rank([1]) == 1
+  `);
+});
+
+test("relational composition guards chained, interleaved, leading and relational partial callees", () => {
+  const typed = fixture(partial + String.raw`
+export function two(i: number): number {
+  //@ verify
+  //@ pure
+  //@ requires i === 1
+  //@ ensures i + 1 <= \result && \result <= i + 1
+  return i + 1;
+}
+export function pick(n: number): number {
+  //@ verify
+  //@ pure
+  //@ ensures 0 <= \result && \result <= 1
+  return 1;
+}
+export function relPartial(i: number): number {
+  //@ verify
+  //@ pure
+  //@ requires i === 1
+  //@ ensures i <= \result && \result <= i + 1
+  return i;
+}
+export function chained(n: number): number {
+  //@ verify
+  //@ pure
+  //@ ensures \result === two(one(pick(n)))
+  return two(one(pick(n)));
+}
+export function interleaved(n: number): number {
+  //@ verify
+  //@ pure
+  //@ ensures \result === pick(one(pick(n)))
+  return pick(one(pick(n)));
+}
+export function leading(n: number): number {
+  //@ verify
+  //@ pure
+  //@ requires n === 1
+  //@ ensures \result === one(n) + pick(n)
+  return one(n) + pick(n);
+}
+export function composedPartialRel(n: number): number {
+  //@ verify
+  //@ pure
+  //@ ensures \result === relPartial(pick(n))
+  return relPartial(pick(n));
+}
+`);
+  const code = emitQuintFile(typed, "sample.ts");
+  check(code, `
+    run chainedTest = chained_valid(0) == Set(2)
+    run interleavedDiffTest = interleaved_valid(0) == Set(0, 1)
+    run interleavedSameTest = interleaved_valid(1) == Set(1)
+    run leadingValidTest = leading_valid(1) == Set(1, 2)
+    run leadingInvalidTest = leading_valid(0) == Set()
+    run composedPartialRelTest = composedPartialRel_valid(0) == Set(1, 2)
+  `);
+});
+
+test("oracle filtering preserves short-circuit guards, negation, quantifiers and partial bounds", () => {
+  const typed = fixture(partial + String.raw`
+export function guardedImpl(n: number): number {
+  //@ verify
+  //@ pure
+  //@ ensures 0 <= \result && \result <= 1
+  //@ ensures \result === 1 ==> one(\result) === 1
+  return 0;
+}
+export function guardedOr(n: number): number {
+  //@ verify
+  //@ pure
+  //@ ensures 0 <= \result && \result <= 1
+  //@ ensures \result === 0 || one(\result) === 1
+  return 0;
+}
+export function negated(n: number): number {
+  //@ verify
+  //@ pure
+  //@ ensures 0 <= \result && \result <= 1
+  //@ ensures !(one(\result) === 2)
+  return 1;
+}
+export function quantified(xs: number[]): number {
+  //@ verify
+  //@ pure
+  //@ requires xs.length === 1 && xs[0] === 0
+  //@ ensures 0 <= \result && \result <= 1
+  //@ ensures forall(i, 0 <= i && i < one(\result) ==> xs[i] === 0)
+  return 1;
+}
+export function partialBound(n: number): number {
+  //@ verify
+  //@ pure
+  //@ ensures \result === 0 || (0 <= \result && \result <= one(n))
+  return 0;
+}
+export function pinnedSelector(n: number): number {
+  //@ verify
+  //@ pure
+  //@ ensures 0 <= \result && \result <= 1
+  //@ ensures one(\result) === 1
+  //@ ensures \result >= 1
+  return 1;
+}
+`);
+  const result = emitQuint(typed, "sample.ts");
+  assert.deepEqual(result.diagnostics, []);
+  assert.ok(result.emitted.selectors.includes("pinnedSelector"));
+  check(result.code, `
+    run guardedImplTest = guardedImpl_valid(0) == Set(0, 1)
+    run guardedOrTest = guardedOr_valid(0) == Set(0, 1)
+    run negatedTest = negated_valid(0) == Set(1)
+    run quantifiedTest = quantified_valid([0]) == Set(1)
+    run partialBoundZeroTest = partialBound_valid(0) == Set(0)
+    run partialBoundOneTest = partialBound_valid(1) == Set(0, 1)
+    run pinnedSelectorTest = pinnedSelector(0) == 1
+  `);
+});
+
+test("result naming avoids both parameter and nested quantifier collisions", () => {
+  const typed = fixture(String.raw`//@ backend dafny
+export function rankNested(res: number, xs: number[]): number {
+  //@ verify
+  //@ pure
+  //@ requires xs.length === 1 && xs[0] === 1
+  //@ ensures 1 <= \result && \result <= 2
+  //@ ensures (\result === 1) === exists(_res, 0 <= _res && _res < xs.length && \result >= xs[_res])
+  return 1;
+}
+`);
+  const result = emitQuint(typed, "sample.ts");
+  assert.deepEqual(result.diagnostics, []);
+  assert.deepEqual(result.emitted.selectors, ["rankNested"]);
+  check(result.code, `
+    run nestedDomainTest = rankNested_valid(0, [1]) == Set(1)
+    run nestedSelectorTest = rankNested(0, [1]) == 1
+  `);
+});
