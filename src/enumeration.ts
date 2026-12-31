@@ -35,6 +35,7 @@ import {
 import {
   qBinop,
   qCallGlobal,
+  qIf,
   qInt,
   qLambda,
   qMethod,
@@ -207,6 +208,28 @@ function crossedAllTotal(
   return true;
 }
 
+const I64_MIN = -9223372036854775808n;
+const I64_MAX = 9223372036854775807n;
+
+function canIncSafely(expr: QExpr): boolean {
+  if (expr.kind !== "int") return false;
+  try {
+    return BigInt(expr.value) < I64_MAX;
+  } catch {
+    return false;
+  }
+}
+
+function canDecSafely(expr: QExpr, hiLenObj: LoweredExpr | null): boolean {
+  if (hiLenObj !== null) return true;
+  if (expr.kind !== "int") return false;
+  try {
+    return BigInt(expr.value) > I64_MIN;
+  } catch {
+    return false;
+  }
+}
+
 interface RawConjunctionResult {
   readonly domain: LoweredExpr;
   readonly residual: TExpr[];
@@ -225,8 +248,10 @@ function extractConjunctionDomain(
   const resolvedVTy = resTy(vTy) ?? vTy;
 
   let lo: LoweredExpr | null = null;
+  let loStrict = false;
   let loIdx = -1;
   let hi: LoweredExpr | null = null;
+  let hiStrict = false;
   let hiIdx = -1;
   let hiLenObj: LoweredExpr | null = null;
   let intrinsicNatZero = false;
@@ -275,15 +300,13 @@ function extractConjunctionDomain(
   const lowerUpperStrict = (boundExpr: TExpr): { hi: LoweredExpr; lenObj: LoweredExpr | null } => {
     if (boundExpr.kind === "field" && boundExpr.field === "length" && resTy((boundExpr.obj as TExpr).ty)?.kind === "array") {
       const objL = ops.lower(boundExpr.obj as TExpr, ctx);
-      const lenL = loweredEager(qMethod(objL.expr, "length", []), [objL]);
       return {
-        hi: loweredEager(qBinop("-", lenL.expr, qInt("1")), [lenL]),
+        hi: loweredEager(qMethod(objL.expr, "length", []), [objL]),
         lenObj: objL,
       };
     }
-    const r = ops.lower(boundExpr, ctx);
     return {
-      hi: loweredEager(qBinop("-", r.expr, qInt("1")), [r]),
+      hi: ops.lower(boundExpr, ctx),
       lenObj: null,
     };
   };
@@ -356,29 +379,32 @@ function extractConjunctionDomain(
       } else if (op === "<=" && isVarNamed(right, v) && !ops.mentionsVar(left, v)) {
         if (lo === null && canUseAt(idx, [left], chosenForLo)) {
           lo = ops.lower(left, ctx);
+          loStrict = false;
           loIdx = idx;
         }
       } else if (op === "<" && isVarNamed(right, v) && !ops.mentionsVar(left, v)) {
         if (lo === null && canUseAt(idx, [left], chosenForLo)) {
-          const l = ops.lower(left, ctx);
-          lo = loweredEager(qBinop("+", l.expr, qInt("1")), [l]);
+          lo = ops.lower(left, ctx);
+          loStrict = true;
           loIdx = idx;
         }
       } else if (op === ">=" && isVarNamed(left, v) && !ops.mentionsVar(right, v)) {
         if (lo === null && canUseAt(idx, [right], chosenForLo)) {
           lo = ops.lower(right, ctx);
+          loStrict = false;
           loIdx = idx;
         }
       } else if (op === ">" && isVarNamed(left, v) && !ops.mentionsVar(right, v)) {
         if (lo === null && canUseAt(idx, [right], chosenForLo)) {
-          const r = ops.lower(right, ctx);
-          lo = loweredEager(qBinop("+", r.expr, qInt("1")), [r]);
+          lo = ops.lower(right, ctx);
+          loStrict = true;
           loIdx = idx;
         }
       } else if (op === "<" && isVarNamed(left, v) && !ops.mentionsVar(right, v)) {
         if (hi === null && canUseAt(idx, [right], chosenForHi)) {
           const upper = lowerUpperStrict(right);
           hi = upper.hi;
+          hiStrict = true;
           hiIdx = idx;
           hiLenObj = upper.lenObj;
           completeNatUpperBound(idx);
@@ -386,6 +412,7 @@ function extractConjunctionDomain(
       } else if (op === "<=" && isVarNamed(left, v) && !ops.mentionsVar(right, v)) {
         if (hi === null && canUseAt(idx, [right], chosenForHi)) {
           hi = ops.lower(right, ctx);
+          hiStrict = false;
           hiIdx = idx;
           completeNatUpperBound(idx);
         }
@@ -393,6 +420,7 @@ function extractConjunctionDomain(
         if (hi === null && canUseAt(idx, [left], chosenForHi)) {
           const upper = lowerUpperStrict(left);
           hi = upper.hi;
+          hiStrict = true;
           hiIdx = idx;
           hiLenObj = upper.lenObj;
           completeNatUpperBound(idx);
@@ -400,6 +428,7 @@ function extractConjunctionDomain(
       } else if (op === ">=" && isVarNamed(right, v) && !ops.mentionsVar(left, v)) {
         if (hi === null && canUseAt(idx, [left], chosenForHi)) {
           hi = ops.lower(left, ctx);
+          hiStrict = false;
           hiIdx = idx;
           completeNatUpperBound(idx);
         }
@@ -417,8 +446,8 @@ function extractConjunctionDomain(
         if (offset && hi === null && canUseAt(idx, [right, offset], chosenForHi)) {
           const r = ops.lower(right, ctx);
           const off = ops.lower(offset, ctx);
-          const base = qBinop("-", r.expr, off.expr);
-          hi = loweredEager(op === "<=" ? base : qBinop("-", base, qInt("1")), [r, off]);
+          hi = loweredEager(qBinop("-", r.expr, off.expr), [r, off]);
+          hiStrict = op === "<";
           hiIdx = idx;
           completeNatUpperBound(idx);
         }
@@ -506,18 +535,30 @@ function extractConjunctionDomain(
 
   if (lo !== null && hi !== null) {
     const residual = rest.filter((_, i) => i !== loIdx && i !== hiIdx);
-    const isZeroLo = lo.expr.kind === "int" && lo.expr.value === "0";
-    if (isZeroLo && hiLenObj !== null) {
+    const isZeroLo = !loStrict && lo.expr.kind === "int" && lo.expr.value === "0";
+    if (isZeroLo && hiStrict && hiLenObj !== null) {
       return {
         domain: loweredEager(qMethod(hiLenObj.expr, "indices", []), [lo, hiLenObj]),
         residual,
         nonNegativeGuaranteed: true,
       };
     }
+    const loExpr = loStrict ? qBinop("+", lo.expr, qInt("1")) : lo.expr;
+    const hiExpr = hiStrict ? qBinop("-", hi.expr, qInt("1")) : hi.expr;
+    const rangeExpr = qMethod(loExpr, "to", [hiExpr]);
+    // Compare raw endpoints before `+ 1` / `- 1` on strict bounds so empty domains
+    // at `i64::MIN` (`n - 1`) or `i64::MAX` (`lo + 1`) never overflow in Rust.
+    const needsGuard =
+      (loStrict && !canIncSafely(lo.expr)) ||
+      (hiStrict && !canDecSafely(hi.expr, hiLenObj));
+    const domExpr = needsGuard
+      ? qIf(qBinop("<", lo.expr, hi.expr), rangeExpr, qCallGlobal("Set", []))
+      : rangeExpr;
+    const nonNeg = intrinsicNatZero || isZeroLo || (loStrict && lo.expr.kind === "int" && lo.expr.value === "0");
     return {
-      domain: loweredEager(qMethod(lo.expr, "to", [hi.expr]), [lo, hi]),
+      domain: loweredEager(domExpr, [lo, hi]),
       residual,
-      nonNegativeGuaranteed: intrinsicNatZero || isZeroLo,
+      nonNegativeGuaranteed: nonNeg,
     };
   }
 

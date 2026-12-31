@@ -900,11 +900,25 @@ class QuintEmitter {
     ]);
 
     let domExpr = plan.domain.expr;
-    if (resolvedVTy?.kind === "nat" && !plan.nonNegativeGuaranteed) {
+    if (resolvedVTy?.kind === "nat") {
+      if (!plan.nonNegativeGuaranteed) {
+        const natB = this.binders.create("_nat");
+        domExpr = qMethod(domExpr, "filter", [
+          qLambda([natB], qBinop(">=", qVar(natB), qInt("0"), false)),
+        ]);
+      }
+    } else {
       const natB = this.binders.create("_nat");
-      domExpr = qMethod(domExpr, "filter", [
-        qLambda([natB], qBinop(">=", qVar(natB), qInt("0"), false)),
-      ]);
+      const elemNatGuard = natGuardForExpr(qVar(natB), resolvedVTy, {
+        binders: this.binders,
+        records: this.records,
+        aliases: this.aliases,
+        unions: this.unions,
+        sanitizeIdent,
+      });
+      if (elemNatGuard) {
+        domExpr = qMethod(domExpr, "filter", [qLambda([natB], elemNatGuard)]);
+      }
     }
 
     const domainControl = ctx.controlDep || plan.prefix.some(p => p.untrusted);
@@ -1081,7 +1095,7 @@ class QuintEmitter {
           if (opRaw === "/") this.usesTruncDiv = true;
           else this.usesTruncMod = true;
           const divGuard =
-            ctx.controlDep || right.untrusted
+            ctx.controlDep || left.untrusted || right.untrusted
               ? qBinop("!=", right.expr, qInt("0"))
               : null;
           return loweredEager(

@@ -583,8 +583,40 @@ export function boolAliasDisj(flags: ReadonlySet<boolean>, flag: boolean, xs: bo
   //@ ensures \result ==> exists(b: BoolAlias, flags.has(b) || (flag && b === xs[0]))
   return false;
 }
+
+//@ type nat[]
+export type Nats = number[];
+
+export function allFirst(xs: number[][]): boolean {
+  //@ ensures \result === forall(a: Nats, (xs.includes(a) || a === [0]) ==> a.length === 0 || a[0] >= 0)
+  return true;
+}
+
+export function natLt(n: number): boolean {
+  //@ ensures \result === forall(i: nat, i < n ==> false)
+  return n <= 0;
+}
+
+export function strictLo(lo: number, hi: number): boolean {
+  //@ ensures \result === forall(i, lo < i && i <= hi ==> false)
+  return lo >= hi;
+}
+
+export function strictBoth(lo: number, hi: number): boolean {
+  //@ ensures \result === forall(i, lo < i && i < hi ==> false)
+  return lo >= hi;
+}
+
+export function divLeftUntrusted(b: number): number {
+  //@ ensures 0 <= \result && \result <= 2
+  //@ ensures \result % b === 0
+  return 0;
+}
 `,
     `
+  pure val MIN = -9223372036854775807 - 1
+  pure val MAX = 9223372036854775807
+
   run upperOnlyNatTest =
     allPosNat_valid([]) == Set(true) and
     allPosNat_valid([1, 2]) == Set(true) and
@@ -612,6 +644,27 @@ export function boolAliasDisj(flags: ReadonlySet<boolean>, flag: boolean, xs: bo
     allPosListAlias_valid([1, 0]) == Set(false) and
     boolAliasDisj_valid(Set(false, true), true, []) == Set(false, true) and
     boolAliasDisj_valid(Set(false), true, []) == Set(false)
+
+  run nestedNatBinderTest =
+    allFirst_valid([[-1]]) == Set(true) and
+    allFirst_valid([[1], [-1]]) == Set(true)
+
+  run strictBoundOverflowTest =
+    natLt_valid(MIN) == Set(true) and
+    natLt_valid(0) == Set(true) and
+    natLt_valid(1) == Set(false) and
+    strictLo_valid(MAX, MAX) == Set(true) and
+    strictLo_valid(MAX, MIN) == Set(true) and
+    strictLo_valid(MAX - 1, MAX) == Set(false) and
+    strictBoth_valid(MAX, MIN) == Set(true) and
+    strictBoth_valid(MIN, MIN) == Set(true) and
+    strictBoth_valid(MAX, MAX) == Set(true) and
+    strictBoth_valid(MIN, MIN + 1) == Set(true) and
+    strictBoth_valid(MIN, MIN + 2) == Set(false)
+
+  run divLeftUntrustedTest =
+    divLeftUntrusted_valid(0) == Set() and
+    divLeftUntrusted_valid(2) == Set(0, 2)
 `,
     { backends: ["typescript", "rust"] },
   );
@@ -885,4 +938,63 @@ export function makeRem(a: number): RemPair {
   assert.equal(report.summary.emitError, 0, JSON.stringify(report.results));
   assert.equal(report.summary.killed, 2, JSON.stringify(report.results));
   assert.equal(report.summary.survived, 1, JSON.stringify(report.results));
+});
+
+test("zero division in __lsq_truncDiv and __lsq_truncMod still raises runtime error instead of false mutation kill", t => {
+  if (!hasQuint()) {
+    t.skip("Quint unavailable");
+    return;
+  }
+  const root = mkdtempSync(path.join(tmpdir(), "lq-div0-mut-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  mkdirSync(path.join(root, "src"));
+  mkdirSync(path.join(root, "specs"));
+  const sourcePath = path.join(root, "src/zero_div.ts");
+  const specPath = path.join(root, "specs/zero_div.qnt");
+
+  writeFileSync(
+    sourcePath,
+    String.raw`
+export function zeroRem(n: number): boolean {
+  //@ ensures \result === (n !== 0 && 0 % n === 0)
+  return n !== 0 && 0 % n === 0;
+}
+export function zeroDiv(n: bigint): boolean {
+  //@ ensures \result === (n !== 0n && 0n / n === 0n)
+  return n !== 0n && 0n / n === 0n;
+}
+`,
+  );
+  writeFileSync(
+    specPath,
+    `module zero_div {
+  import zero_div_contracts.* from "../src/zero_div.contracts"
+  var ok: bool
+  action init = ok' = false
+  action step = {
+    nondet r1 = zeroRem_valid(0).oneOf()
+    nondet r2 = zeroDiv_valid(0).oneOf()
+    ok' = r1 or r2
+  }
+  val Inv = not(ok)
+}
+`,
+  );
+
+  const report = mutateContracts({
+    sourcePath,
+    specPath,
+    main: "zero_div",
+    invariant: "Inv",
+    maxSamples: 10,
+    maxSteps: 3,
+    seed: "0x42",
+  });
+  assert.equal(report.baselineOk, true, report.baselineError);
+  const dropRemNonZero = report.results.find(r => r.fn === "zeroRem" && r.subClauseIndex === 0);
+  const dropDivNonZero = report.results.find(r => r.fn === "zeroDiv" && r.subClauseIndex === 0);
+  assert.ok(dropRemNonZero, `missing zeroRem[0.0]: ${JSON.stringify(report.results)}`);
+  assert.ok(dropDivNonZero, `missing zeroDiv[0.0]: ${JSON.stringify(report.results)}`);
+  assert.equal(dropRemNonZero.status, "runtime-error", `0 % 0 must fail as runtime-error, not ${dropRemNonZero.status}`);
+  assert.equal(dropDivNonZero.status, "runtime-error", `0 / 0 must fail as runtime-error, not ${dropDivNonZero.status}`);
 });

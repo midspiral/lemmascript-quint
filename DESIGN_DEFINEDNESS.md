@@ -176,14 +176,18 @@ export interface DomainPlan {
      left-to-right for a point equality (`v === E`), collection membership
      (`v in C` / `.has` / `.includes`), a finite disjunction cover, or a
      complete `[lo, hi]` interval, stopping at the first safe cover.
-3. **Intrinsic `nat` zero:** normalize every upper bound first
-   (`v < hi` → `hi - 1`, `v <= hi` → `hi`, `v + k <= hi` → `hi - k`,
-   `v + k < hi` → `hi - k - 1`) to obtain `hi'`. For `v: nat` (including
-   aliases resolving to `nat`), the first upper bound completes `[0, hi']` if
-   no lower bound has been seen yet — unless the immediately following conjunct
-   is a total lower bound (preserving `n.to(n)` for `r <= n && n <= r`), while
-   partial lower bounds stay residual. Intersect every domain with `v >= 0`
-   (eliding the filter when `nonNegativeGuaranteed` is true).
+3. **Intrinsic `nat` zero & recursive `nat` filtering:** normalize every upper
+   bound first (`v < hi` → `hi - 1`, `v <= hi` → `hi`, `v + k <= hi` → `hi - k`,
+   `v + k < hi` → `hi - k - 1`) to obtain `hi'`, comparing raw endpoints
+   (`if (lo < hi) ... else Set()`) before `+ 1` / `- 1` on strict bounds so
+   empty domains at `i64::MIN` or `i64::MAX` never overflow in Rust. For `v: nat`
+   (including aliases resolving to `nat`), the first upper bound completes
+   `[0, hi']` if no lower bound has been seen yet — unless the immediately
+   following conjunct is a total lower bound (preserving `n.to(n)` for
+   `r <= n && n <= r`), while partial lower bounds stay residual. Intersect
+   every quantifier domain with `v`'s recursive `nat` type invariant (including
+   nested `nat` elements in arrays, sets, maps, records, tuples, unions, and
+   aliases; eliding the scalar filter when `nonNegativeGuaranteed` is true).
 
 ### Two separate positional checks
 
@@ -266,7 +270,7 @@ A union evaluates every operand, whereas `||` may short-circuit an entire branch
   pure def __lsq_truncDiv(a: int, b: int): int = {
     val na = if (a > 0) (-a) else a
     val nb = if (b > 0) (-b) else b
-    if (na > nb) 0 else if (na == nb) (if ((a < 0) != (b < 0)) (-1) else 1) else {
+    if (na > nb) 0 else if ((nb != 0) and (na == nb)) (if ((a < 0) != (b < 0)) (-1) else 1) else {
       val q1 = (nb - na) / (-nb)
       if ((a < 0) != (b < 0)) ((-1) - q1) else (1 + q1)
     }
@@ -275,7 +279,7 @@ A union evaluates every operand, whereas `||` may short-circuit an entire branch
   pure def __lsq_truncMod(a: int, b: int): int = {
     val na = if (a > 0) (-a) else a
     val nb = if (b > 0) (-b) else b
-    if (na > nb) a else if (na == nb) 0 else {
+    if (na > nb) a else if ((nb != 0) and (na == nb)) 0 else {
       val r = (nb - na) % (-nb)
       if (a < 0) (-r) else r
     }

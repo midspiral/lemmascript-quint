@@ -379,6 +379,12 @@ export function buildTruncDivHelper(name: string, binders: BinderFactory): {
     ),
     6,
   );
+  const eqCond = qBinop(
+    "and",
+    qBinop("!=", qVar(nbB), qInt("0")),
+    qBinop("==", qVar(naB), qVar(nbB)),
+    false,
+  );
   const body = qBlock(
     [
       { binder: naB, value: negA },
@@ -387,7 +393,7 @@ export function buildTruncDivHelper(name: string, binders: BinderFactory): {
     qIf(
       qBinop(">", qVar(naB), qVar(nbB), false),
       qInt("0"),
-      qIf(qBinop("==", qVar(naB), qVar(nbB), false), eqBranch, gtBranch, false),
+      qIf(eqCond, eqBranch, gtBranch, false),
       false,
     ),
     4,
@@ -425,6 +431,12 @@ export function buildTruncModHelper(name: string, binders: BinderFactory): {
     qIf(qBinop("<", qVar(aB), qInt("0"), false), qUnop("-", qVar(rB)), qVar(rB), false),
     6,
   );
+  const eqCond = qBinop(
+    "and",
+    qBinop("!=", qVar(nbB), qInt("0")),
+    qBinop("==", qVar(naB), qVar(nbB)),
+    false,
+  );
   const body = qBlock(
     [
       { binder: naB, value: negA },
@@ -433,7 +445,7 @@ export function buildTruncModHelper(name: string, binders: BinderFactory): {
     qIf(
       qBinop(">", qVar(naB), qVar(nbB), false),
       qVar(aB),
-      qIf(qBinop("==", qVar(naB), qVar(nbB), false), qInt("0"), gtBranch, false),
+      qIf(eqCond, qInt("0"), gtBranch, false),
       false,
     ),
     4,
