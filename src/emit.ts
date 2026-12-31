@@ -21,11 +21,14 @@ import {
   buildTruncModHelper,
   chainLoweredAnd,
   combineAnd,
+  flattenAnd,
+  isKnownInBounds,
   loweredAtom,
   loweredConditional,
   loweredEager,
   loweredShortCircuitBinop,
   natGuardForExpr,
+  subtractWf,
   TRUSTED_CTX,
   untrustedCtx,
   withControlDep,
@@ -861,7 +864,11 @@ class QuintEmitter {
       const domExpr = qCallGlobal("Set", [qBool(true), qBool(false)]);
       const innerUntrusted = new Set(ctx.untrusted);
       innerUntrusted.delete(v);
-      const innerCtx: LowerContext = { untrusted: innerUntrusted, controlDep: ctx.controlDep };
+      const innerCtx: LowerContext = {
+        untrusted: innerUntrusted,
+        controlDep: ctx.controlDep,
+        ...(ctx.knownInBounds ? { knownInBounds: ctx.knownInBounds } : {}),
+      };
       const bodyL = this.withScope({ [v]: qBinder }, () =>
         this.lowerExpr(body, innerCtx, guardSite),
       );
@@ -930,24 +937,42 @@ class QuintEmitter {
       if (plan.domain.untrusted) innerUntrusted.add(v);
       else innerUntrusted.delete(v);
 
+      let innerKnownInBounds = ctx.knownInBounds;
+      if (plan.indicesOf) {
+        const nextMap = new Map(ctx.knownInBounds);
+        nextMap.set(qBinder.id, plan.indicesOf);
+        innerKnownInBounds = nextMap;
+      }
+
       let curControlDep = bodyControl;
       const residualLowered: LoweredExpr[] = [];
       const seenResidualExprs: QExpr[] = [];
+      const establishedWf: QExpr[] = [];
       const wfParts: (QExpr | null)[] = [];
 
       for (const rExpr of plan.residual) {
         const rL = this.lowerExpr(
           rExpr,
-          { untrusted: innerUntrusted, controlDep: curControlDep },
+          {
+            untrusted: innerUntrusted,
+            controlDep: curControlDep,
+            ...(innerKnownInBounds ? { knownInBounds: innerKnownInBounds } : {}),
+          },
           guardSite,
         );
         residualLowered.push(rL);
-        if (rL.wf) {
-          wfParts.push(
-            seenResidualExprs.length > 0
-              ? qBinop("implies", qJoin(" and ", seenResidualExprs, true), rL.wf)
-              : rL.wf,
-          );
+        const rKnown =
+          seenResidualExprs.length > 0
+            ? [...establishedWf, ...seenResidualExprs.flatMap(flattenAnd)]
+            : establishedWf;
+        const remWf = subtractWf(rL.wf, rKnown);
+        if (remWf) {
+          if (seenResidualExprs.length > 0) {
+            wfParts.push(qBinop("implies", qJoin(" and ", seenResidualExprs, true), remWf));
+          } else {
+            wfParts.push(remWf);
+            establishedWf.push(...flattenAnd(remWf));
+          }
         }
         seenResidualExprs.push(rL.expr);
         if (rL.untrusted) {
@@ -959,14 +984,23 @@ class QuintEmitter {
       if (kind === "forall") {
         const conclL = this.lowerExpr(
           concl!,
-          { untrusted: innerUntrusted, controlDep: curControlDep },
+          {
+            untrusted: innerUntrusted,
+            controlDep: curControlDep,
+            ...(innerKnownInBounds ? { knownInBounds: innerKnownInBounds } : {}),
+          },
           guardSite,
         );
-        if (conclL.wf) {
+        const conclKnown =
+          seenResidualExprs.length > 0
+            ? [...establishedWf, ...seenResidualExprs.flatMap(flattenAnd)]
+            : establishedWf;
+        const remConclWf = subtractWf(conclL.wf, conclKnown);
+        if (remConclWf) {
           wfParts.push(
             seenResidualExprs.length > 0
-              ? qBinop("implies", qJoin(" and ", seenResidualExprs, true), conclL.wf)
-              : conclL.wf,
+              ? qBinop("implies", qJoin(" and ", seenResidualExprs, true), remConclWf)
+              : remConclWf,
           );
         }
         const rhs =
@@ -1125,7 +1159,9 @@ class QuintEmitter {
         const objL = this.lowerExpr(objExpr, ctx, guardSite);
         const idxL = this.lowerExpr(e.idx as TExpr, ctx, guardSite);
         const boundsGuard =
-          this.resolveTy(objExpr.ty)?.kind === "array" && (ctx.controlDep || objL.untrusted || idxL.untrusted)
+          this.resolveTy(objExpr.ty)?.kind === "array" &&
+          (ctx.controlDep || objL.untrusted || idxL.untrusted) &&
+          !isKnownInBounds(ctx, idxL.expr, objL.expr)
             ? qBinop(
                 "and",
                 qBinop("<=", qInt("0"), idxL.expr),

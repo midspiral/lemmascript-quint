@@ -195,6 +195,104 @@ export function sanitizeBinderHint(hint: string): string {
   return QUINT_RESERVED.has(prefixed) ? `_${prefixed}` : prefixed;
 }
 
+/** Unwrap outer grouping parentheses on a `QExpr`. */
+export function unwrapQParen(e: QExpr): QExpr {
+  let cur = e;
+  while (cur.kind === "paren") cur = cur.expr;
+  return cur;
+}
+
+/**
+ * Structural equality on `QExpr` trees (up to outer `paren` wrappers).
+ * Local variables compare by unique `Binder.id`, so equality is immune to
+ * lexical shadowing. Conservative (`false`) on `lambda` and `block`.
+ */
+export function qExprEqual(rawA: QExpr, rawB: QExpr): boolean {
+  const a = unwrapQParen(rawA);
+  const b = unwrapQParen(rawB);
+  if (a === b) return true;
+  if (a.kind !== b.kind) return false;
+  switch (a.kind) {
+    case "var":
+      return a.binder.id === (b as typeof a).binder.id;
+    case "global":
+      return a.name === (b as typeof a).name;
+    case "bool":
+      return a.value === (b as typeof a).value;
+    case "int":
+      return a.value === (b as typeof a).value;
+    case "str":
+      return a.value === (b as typeof a).value;
+    case "unop": {
+      const bb = b as typeof a;
+      return a.op === bb.op && qExprEqual(a.expr, bb.expr);
+    }
+    case "binop": {
+      const bb = b as typeof a;
+      return a.op === bb.op && qExprEqual(a.left, bb.left) && qExprEqual(a.right, bb.right);
+    }
+    case "join": {
+      const bb = b as typeof a;
+      return (
+        a.op === bb.op &&
+        a.parts.length === bb.parts.length &&
+        a.parts.every((p, i) => qExprEqual(p, bb.parts[i]))
+      );
+    }
+    case "if": {
+      const bb = b as typeof a;
+      return qExprEqual(a.cond, bb.cond) && qExprEqual(a.then, bb.then) && qExprEqual(a.else, bb.else);
+    }
+    case "index": {
+      const bb = b as typeof a;
+      return qExprEqual(a.obj, bb.obj) && qExprEqual(a.idx, bb.idx);
+    }
+    case "field": {
+      const bb = b as typeof a;
+      return a.field === bb.field && qExprEqual(a.obj, bb.obj);
+    }
+    case "call": {
+      const bb = b as typeof a;
+      if (a.args.length !== bb.args.length || a.callee.kind !== bb.callee.kind) return false;
+      if (a.callee.kind === "global") {
+        if (a.callee.name !== (bb.callee as typeof a.callee).name) return false;
+      } else if (a.callee.kind === "binder") {
+        if (a.callee.binder.id !== (bb.callee as typeof a.callee).binder.id) return false;
+      } else if (!qExprEqual(a.callee.expr, (bb.callee as typeof a.callee).expr)) {
+        return false;
+      }
+      return a.args.every((arg, i) => qExprEqual(arg, bb.args[i]));
+    }
+    case "method": {
+      const bb = b as typeof a;
+      return (
+        a.method === bb.method &&
+        a.args.length === bb.args.length &&
+        qExprEqual(a.receiver, bb.receiver) &&
+        a.args.every((arg, i) => qExprEqual(arg, bb.args[i]))
+      );
+    }
+    case "list":
+    case "tuple": {
+      const bb = b as typeof a;
+      return a.elems.length === bb.elems.length && a.elems.every((el, i) => qExprEqual(el, bb.elems[i]));
+    }
+    case "record": {
+      const bb = b as typeof a;
+      if (Boolean(a.spread) !== Boolean(bb.spread)) return false;
+      if (a.spread && bb.spread && !qExprEqual(a.spread, bb.spread)) return false;
+      return (
+        a.fields.length === bb.fields.length &&
+        a.fields.every((f, i) => f.name === bb.fields[i].name && qExprEqual(f.value, bb.fields[i].value))
+      );
+    }
+    case "paren":
+    case "lambda":
+    case "block":
+      return false;
+  }
+}
+
 /** Collect every module-level symbol name referenced anywhere in `exprs`. */
 export function collectFreeGlobals(exprs: readonly QExpr[]): Set<string> {
   const globals = new Set<string>();

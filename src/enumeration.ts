@@ -56,6 +56,8 @@ export interface DomainPlan {
   readonly residual: readonly TExpr[];
   /** True when `domain` is statically guaranteed to yield only values >= 0 (e.g. `xs.indices()` or intrinsic `nat` `0.to(...)`). */
   readonly nonNegativeGuaranteed: boolean;
+  /** When `domain` is `arr.indices()`, holds `arr` so body lookups `arr[v]` omit tautological bounds checks. */
+  readonly indicesOf?: QExpr;
 }
 
 export interface EnumerationOps {
@@ -234,6 +236,7 @@ interface RawConjunctionResult {
   readonly domain: LoweredExpr;
   readonly residual: TExpr[];
   readonly nonNegativeGuaranteed: boolean;
+  readonly indicesOf?: QExpr;
 }
 
 function extractConjunctionDomain(
@@ -541,6 +544,7 @@ function extractConjunctionDomain(
         domain: loweredEager(qMethod(hiLenObj.expr, "indices", []), [lo, hiLenObj]),
         residual,
         nonNegativeGuaranteed: true,
+        indicesOf: hiLenObj.expr,
       };
     }
     const loExpr = loStrict ? qBinop("+", lo.expr, qInt("1")) : lo.expr;
@@ -586,6 +590,7 @@ function planConjunction(
       domain: res.domain,
       residual: res.residual,
       nonNegativeGuaranteed: res.nonNegativeGuaranteed,
+      ...(res.indicesOf ? { indicesOf: res.indicesOf } : {}),
     };
   }
 
@@ -597,6 +602,7 @@ function planConjunction(
     domain: res.domain,
     residual: res.residual,
     nonNegativeGuaranteed: res.nonNegativeGuaranteed,
+    ...(res.indicesOf ? { indicesOf: res.indicesOf } : {}),
   };
 }
 

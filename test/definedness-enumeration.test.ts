@@ -998,3 +998,120 @@ export function zeroDiv(n: bigint): boolean {
   assert.equal(dropRemNonZero.status, "runtime-error", `0 % 0 must fail as runtime-error, not ${dropRemNonZero.status}`);
   assert.equal(dropDivNonZero.status, "runtime-error", `0 / 0 must fail as runtime-error, not ${dropDivNonZero.status}`);
 });
+
+test("wf deduplication and .indices() bounds tracking keep guards minimal without losing soundness", t => {
+  const qnt = runQuintCheck(
+    t,
+    String.raw`
+export interface Pair {
+  a: number;
+  b: number;
+  c: number;
+  d: number;
+}
+
+export interface Node {
+  edges: number[];
+}
+
+// 1. Self-indexing inside res.indices() omits tautological 0 <= i && i < res.length.
+export function allPos(xs: number[]): number[] {
+  //@ ensures forall(i, 0 <= i && i < \result.length ==> \result[i] > 0)
+  return xs;
+}
+
+// 2. Multi-field && chain + identical-guard conditional inside xs.indices()
+//    checks 0 <= i && i < res.length ONCE instead of quadratically, while
+//    still guarding res[i] (different array from xs) and rejecting short res.
+export function copyPairs(xs: Pair[], flag: boolean): Pair[] {
+  //@ ensures \result.length === xs.length
+  //@ ensures forall(i, 0 <= i && i < xs.length ==> \result[i].a === xs[i].a && \result[i].b === xs[i].b && \result[i].c === xs[i].c && \result[i].d === xs[i].d)
+  //@ ensures forall(i, 0 <= i && i < xs.length ==> (flag ? \result[i].a === 1 : \result[i].a === xs[i].a))
+  return xs;
+}
+
+// 3. Explicit bounds antecedent (0 <= k && k < res.length ==> res[k] > 0) does not emit P implies P.
+export function guardedAt(k: number): number[] {
+  //@ ensures 0 <= k && k < \result.length ==> \result[k] > 0
+  return [];
+}
+
+// 4. Nested .indices() omits tautological bounds on res[i] and res[i].edges[j],
+//    while still guarding res[res[i].edges[j]] and rejecting OOB targets.
+export function closedGraph(g: Node[]): Node[] {
+  //@ ensures forall(i, 0 <= i && i < \result.length ==> forall(j, 0 <= j && j < \result[i].edges.length ==> 0 <= \result[i].edges[j] && \result[i].edges[j] < i && \result[\result[i].edges[j]].edges.length >= 0))
+  return g;
+}
+
+// 5. Alpha-hygiene: inner binder i ranging over ys.indices() must NOT suppress
+//    the bounds guard on res[i] even though an outer binder i ranged over res.indices().
+export function shadowedIndices(xs: number[], ys: number[]): number[] {
+  //@ ensures forall(i, 0 <= i && i < \result.length ==> forall(i, 0 <= i && i < ys.length ==> \result[i] > 0))
+  return xs;
+}
+
+// 5b. Same shadowing check under control-dependent _valid oracle.
+export function shadowedControl(xs: number[], ys: number[]): boolean {
+  //@ ensures \result ==> forall(i, 0 <= i && i < xs.length ==> forall(i, 0 <= i && i < ys.length ==> xs[i] > 0))
+  return false;
+}
+
+// 6. Offset index res[i + 1] inside res.indices() must STILL be guarded.
+export function adjacentMatch(xs: number[]): number[] {
+  //@ ensures forall(i, 0 <= i && i < \result.length ==> \result[i] === \result[i + 1])
+  return xs;
+}
+`,
+    `
+  run cleanupSoundnessTest =
+    // Short res fails cleanly (false, no crash)
+    not(copyPairs_ensures([{ a: 1, b: 2, c: 3, d: 4 }], true, [])) and
+    copyPairs_ensures([{ a: 1, b: 2, c: 3, d: 4 }], true, [{ a: 1, b: 2, c: 3, d: 4 }]) and
+    // guardedAt handles out-of-bounds k cleanly
+    guardedAt_ensures(5, []) and
+    not(guardedAt_ensures(0, [0])) and
+    // closedGraph rejects OOB edge target cleanly (false, no crash)
+    closedGraph_ensures([{ edges: [] }, { edges: [0] }], [{ edges: [] }, { edges: [0] }]) and
+    not(closedGraph_ensures([{ edges: [] }], [{ edges: [5] }])) and
+    // shadowedIndices & shadowedControl reject OOB inner index on shorter array without crashing!
+    not(shadowedIndices_ensures([1], [10, 20], [1])) and
+    shadowedIndices_ensures([1, 2], [10, 20], [1, 2]) and
+    shadowedControl_valid([1], [10, 20]) == Set(false) and
+    shadowedControl_valid([1, 2], [10, 20]) == Set(true, false) and
+    // adjacentMatch rejects non-empty list without crashing on res[i + 1]
+    adjacentMatch_ensures([], []) and
+    not(adjacentMatch_ensures([1], [1]))
+`,
+    { backends: ["typescript", "rust"] },
+  );
+
+  // 1. allPos_ensures has NO tautological `((0 <= i) and (i < res.length()))`.
+  const allPosDef = qnt.match(/pure def allPos_ensures[\s\S]*?(?=\n\n  pure def )/)?.[0] ?? "";
+  assert.doesNotMatch(allPosDef, /i < res\.length\(\)/);
+
+  // 2. copyPairs_ensures checks `i < res.length()` ONCE per quantifier clause (no quadratic `implies`, no `if ... else ...` guard).
+  const copyPairsDef = qnt.match(/pure def copyPairs_ensures[\s\S]*?(?=\n\n  pure def )/)?.[0] ?? "";
+  assert.doesNotMatch(copyPairsDef, /i < xs\.length\(\)/);
+  assert.equal((copyPairsDef.match(/i < res\.length\(\)/g) ?? []).length, 2, copyPairsDef);
+  assert.doesNotMatch(copyPairsDef, /implies \(\(0 <= i\)/);
+
+  // 3. guardedAt_ensures emits no tautological `implies ((0 <= k) and (k < res.length()))`.
+  const guardedAtDef = qnt.match(/pure def guardedAt_ensures[\s\S]*?(?=\n\n  pure def )/)?.[0] ?? "";
+  assert.doesNotMatch(guardedAtDef, /implies \(\(0 <= k\)/);
+
+  // 4. closedGraph_ensures guards only `res[i].edges[j] < res.length()` (not `i < res.length()` or `j < res[i].edges.length()`).
+  const closedGraphDef = qnt.match(/pure def closedGraph_ensures[\s\S]*?(?=\n\n  pure def )/)?.[0] ?? "";
+  assert.doesNotMatch(closedGraphDef, /i < res\.length\(\)/);
+  assert.doesNotMatch(closedGraphDef, /j < res\[i\]\.edges\.length\(\)/);
+  assert.match(closedGraphDef, /res\[i\]\.edges\[j\] < res\.length\(\)/);
+
+  // 5. shadowedIndices_ensures and shadowedControl_ensures STILL guard the inner shadowed binder.
+  const shadowedDef = qnt.match(/pure def shadowedIndices_ensures[\s\S]*?(?=\n\n  pure def )/)?.[0] ?? "";
+  assert.match(shadowedDef, /\(0 <= i_\w*\) and \(i_\w* < res\.length\(\)\)/);
+  const shadowedCtrlDef = qnt.match(/pure def shadowedControl_ensures[\s\S]*?(?=\n\n  \/\/ Nondeterministic oracle)/)?.[0] ?? "";
+  assert.match(shadowedCtrlDef, /\(0 <= i_\w*\) and \(i_\w* < xs\.length\(\)\)/);
+
+  // 6. adjacentMatch_ensures STILL guards `res[i + 1]`.
+  const adjDef = qnt.match(/pure def adjacentMatch_ensures[\s\S]*?(?=\n\})/)?.[0] ?? "";
+  assert.match(adjDef, /\(i \+ 1\) < res\.length\(\)/);
+});

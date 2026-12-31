@@ -13,6 +13,7 @@ import {
   qBlock,
   qBool,
   qCallGlobal,
+  qExprEqual,
   qField,
   qIf,
   qIndex,
@@ -20,8 +21,10 @@ import {
   qJoin,
   qLambda,
   qMethod,
+  qParen,
   qUnop,
   qVar,
+  unwrapQParen,
   type BinderFactory,
   type QExpr,
 } from "./quint-ir.js";
@@ -39,10 +42,12 @@ export interface LoweredExpr {
   readonly untrusted: boolean;
 }
 
-/** Immutable context tracking untrusted binders and control dependence. */
+/** Immutable context tracking untrusted binders, control dependence, and `.indices()` bounds. */
 export interface LowerContext {
   readonly untrusted: ReadonlySet<string>;
   readonly controlDep: boolean;
+  /** Quantifier binder IDs ranging directly over `arr.indices()`, mapped to `arr`. */
+  readonly knownInBounds?: ReadonlyMap<number, QExpr>;
 }
 
 export const TRUSTED_CTX: LowerContext = {
@@ -61,14 +66,103 @@ export function untrustedCtx(names: Iterable<string>, controlDep = false): Lower
 
 export function withControlDep(ctx: LowerContext, extraControlDep: boolean): LowerContext {
   if (!extraControlDep || ctx.controlDep) return ctx;
-  return { untrusted: ctx.untrusted, controlDep: true };
+  return {
+    untrusted: ctx.untrusted,
+    controlDep: true,
+    ...(ctx.knownInBounds ? { knownInBounds: ctx.knownInBounds } : {}),
+  };
+}
+
+export function isKnownInBounds(ctx: LowerContext, idxExpr: QExpr, arrExpr: QExpr): boolean {
+  if (!ctx.knownInBounds || ctx.knownInBounds.size === 0) return false;
+  const idx = unwrapQParen(idxExpr);
+  if (idx.kind !== "var") return false;
+  const boundArr = ctx.knownInBounds.get(idx.binder.id);
+  return Boolean(boundArr && qExprEqual(boundArr, arrExpr));
+}
+
+/** Flatten top-level `and` conjunctions in exact left-to-right evaluation order. */
+export function flattenAnd(expr: QExpr): QExpr[] {
+  const e = unwrapQParen(expr);
+  if (e.kind === "binop" && e.op === "and") {
+    return [...flattenAnd(e.left), ...flattenAnd(e.right)];
+  }
+  if (e.kind === "join" && e.op.trim() === "and") {
+    return e.parts.flatMap(flattenAnd);
+  }
+  return [e];
+}
+
+function wrapForAndAtom(atom: QExpr): QExpr {
+  if ((atom.kind === "binop" || atom.kind === "if" || atom.kind === "join") && atom.parens === false) {
+    return qParen(atom);
+  }
+  return atom;
+}
+
+function isEstablished(expr: QExpr, established: readonly QExpr[]): boolean {
+  return established.some(e => qExprEqual(e, expr));
+}
+
+function simplifyGuardedAtom(atom: QExpr, known: readonly QExpr[]): QExpr | null {
+  if (atom.kind === "binop" && (atom.op === "implies" || atom.op === "or")) {
+    const rightKnown = atom.op === "implies" ? [...known, ...flattenAnd(atom.left)] : known;
+    const remRight = subtractWf(atom.right, rightKnown);
+    if (!remRight) return null;
+    if (remRight === atom.right) return atom;
+    return qBinop(atom.op, atom.left, remRight, atom.parens);
+  }
+  if (atom.kind === "if") {
+    const remThen = subtractWf(atom.then, [...known, ...flattenAnd(atom.cond)]);
+    const remElse = subtractWf(atom.else, known);
+    if (!remThen && !remElse) return null;
+    if (remThen && remElse && qExprEqual(remThen, remElse)) return remThen;
+    if (remThen === atom.then && remElse === atom.else) return atom;
+    return qIf(atom.cond, remThen ?? qBool(true), remElse ?? qBool(true), atom.parens);
+  }
+  return atom;
+}
+
+/**
+ * Remove guard conjuncts from `target` that are already unconditionally checked
+ * in `established` (pure tautological simplification: `G and (A implies G) <=> G`,
+ * `G and (A or G) <=> G`, `G and (if (c) G else G) <=> G`), preserving exact
+ * left-to-right McCarthy definedness.
+ */
+export function subtractWf(
+  target: QExpr | null | undefined,
+  established: readonly QExpr[],
+): QExpr | null {
+  if (!target) return null;
+  const kept: QExpr[] = [];
+  const known = [...established];
+  for (const atom of flattenAnd(target)) {
+    if (atom.kind === "bool" && atom.value) continue;
+    if (isEstablished(atom, known)) continue;
+    const simplified = simplifyGuardedAtom(atom, known);
+    if (!simplified) continue;
+    if (!isEstablished(simplified, known)) {
+      kept.push(simplified);
+      known.push(simplified);
+    }
+  }
+  return combineAnd(kept);
 }
 
 export function combineAnd(parts: readonly (QExpr | null | undefined)[]): QExpr | null {
-  const filtered = parts.filter((p): p is QExpr => Boolean(p));
-  if (filtered.length === 0) return null;
-  if (filtered.length === 1) return filtered[0];
-  return qJoin(" and ", filtered, true);
+  const unique: QExpr[] = [];
+  for (const p of parts) {
+    if (!p) continue;
+    for (const atom of flattenAnd(p)) {
+      if (atom.kind === "bool" && atom.value) continue;
+      if (!isEstablished(atom, unique)) {
+        unique.push(atom);
+      }
+    }
+  }
+  if (unique.length === 0) return null;
+  if (unique.length === 1) return unique[0];
+  return qJoin(" and ", unique.map(wrapForAndAtom), true);
 }
 
 export function loweredAtom(expr: QExpr, untrusted = false): LoweredExpr {
@@ -95,8 +189,11 @@ export function loweredShortCircuitBinop(
   right: LoweredExpr,
   expr: QExpr,
 ): LoweredExpr {
-  const rightGuard = right.wf
-    ? qBinop(op === "||" ? "or" : "implies", left.expr, right.wf)
+  const established = left.wf ? flattenAnd(left.wf) : [];
+  const rightEstablished = op === "||" ? established : [...established, ...flattenAnd(left.expr)];
+  const remRightWf = subtractWf(right.wf, rightEstablished);
+  const rightGuard = remRightWf
+    ? qBinop(op === "||" ? "or" : "implies", left.expr, remRightWf)
     : null;
   return {
     expr,
@@ -112,10 +209,15 @@ export function loweredConditional(
   elseL: LoweredExpr,
   expr: QExpr,
 ): LoweredExpr {
-  const branchWf =
-    thenL.wf || elseL.wf
-      ? qIf(cond.expr, thenL.wf ?? qBool(true), elseL.wf ?? qBool(true))
-      : null;
+  const established = cond.wf ? flattenAnd(cond.wf) : [];
+  const remThenWf = subtractWf(thenL.wf, [...established, ...flattenAnd(cond.expr)]);
+  const remElseWf = subtractWf(elseL.wf, established);
+  let branchWf: QExpr | null = null;
+  if (remThenWf && remElseWf && qExprEqual(remThenWf, remElseWf)) {
+    branchWf = remThenWf;
+  } else if (remThenWf || remElseWf) {
+    branchWf = qIf(cond.expr, remThenWf ?? qBool(true), remElseWf ?? qBool(true));
+  }
   return {
     expr,
     wf: combineAnd([cond.wf, branchWf]),
@@ -142,11 +244,13 @@ export function chainLoweredAnd(parts: readonly LoweredExpr[]): LoweredExpr {
  * as `if (prefix) dom else Set()`. Preserves `wf` as `prefix.wf and (prefix implies dom.wf)`.
  */
 export function loweredGuardedSet(prefix: LoweredExpr, dom: LoweredExpr): LoweredExpr {
+  const established = prefix.wf ? flattenAnd(prefix.wf) : [];
+  const remDomWf = subtractWf(dom.wf, [...established, ...flattenAnd(prefix.expr)]);
   return {
     expr: qIf(prefix.expr, dom.expr, qCallGlobal("Set", [])),
     wf: combineAnd([
       prefix.wf,
-      dom.wf ? qBinop("implies", prefix.expr, dom.wf) : null,
+      remDomWf ? qBinop("implies", prefix.expr, remDomWf) : null,
     ]),
     isTotal: prefix.isTotal && dom.isTotal,
     untrusted: prefix.untrusted || dom.untrusted,
