@@ -33,10 +33,11 @@ positions on `xs = []`:
 //@ ensures 0 <= \result && \result < xs.length
 ```
 
-- **In the quantifier:** for any integer `i`, LemmaScript evaluates `xs[i] > 0`
-  *before* `0 <= i && i < xs.length`, so on `xs = []` every `i` hits an
-  out-of-bounds read. If we skip `xs[i] > 0` and extract `D = xs.indices() = Set()`,
-  Quint evaluates `Set().forall(...)` as vacuously `true` — returning
+- **In the quantifier:** in LemmaScript `forall(i, ...)` ranges over *all*
+  integers `i`, so on `xs = []` even `i = 0` evaluates `xs[0]` *before*
+  checking `0 <= i && i < xs.length` — making the spec ill-defined, not
+  vacuously true. If we skip `xs[i] > 0` and extract `D = xs.indices() = Set()`,
+  Quint evaluates `Set().forall(...)` as vacuously `true`, returning
   `check_valid([]) == Set(false, true)` and hiding the out-of-bounds read
   (reproduced on `main` `287c9ec`). **We must reject this quantifier.**
 - **In `_valid`:** extracting `D = xs.indices() = Set()` *is* sound. No
@@ -166,14 +167,21 @@ export interface DomainPlan {
    (even if partial, since they cross nothing). Once any conjunct stays
    unfactored, a later `v`-free conjunct moves to `prefix` only if both it and
    **every** unfactored conjunct crossed so far are syntactically total.
-2. **Domain scan:** scan the remaining conjuncts `r_0, ..., r_{p-1}` left-to-right
-   for a point equality (`v === E`), collection membership (`v in C` / `.has` /
-   `.includes`), a finite disjunction cover, or a complete `[lo, hi]` interval,
-   stopping at the first safe cover.
-3. **Intrinsic `nat` zero:** for `v: nat`, the first upper bound (`v < hi`,
-   `v <= hi`, `v + k <= hi`) immediately completes `[0, hi]` if no lower bound
-   has been seen yet (`v < xs.length` emits `xs.indices()`, `v <= n` emits
-   `0.to(n)`). Intersect every domain with `v >= 0` (eliding the filter when
+2. **Domain scan:**
+   - **Boolean quantifier binders (`v: boolean`):** enumerate directly over
+     `Set(true, false)` (total and exact, keeping the full guard/body in place;
+     avoids losing valid results on `exists(b: boolean, flags.has(b) || (flag && b === xs[0]))`
+     when `flags = {false, true}`).
+   - **Other types:** scan the remaining conjuncts `r_0, ..., r_{p-1}`
+     left-to-right for a point equality (`v === E`), collection membership
+     (`v in C` / `.has` / `.includes`), a finite disjunction cover, or a
+     complete `[lo, hi]` interval, stopping at the first safe cover.
+3. **Intrinsic `nat` zero:** normalize every upper bound first
+   (`v < hi` → `hi - 1`, `v <= hi` → `hi`, `v + k <= hi` → `hi - k`,
+   `v + k < hi` → `hi - k - 1`) to obtain `hi'`. For `v: nat`, the first upper
+   bound immediately completes `[0, hi']` if no lower bound has been seen yet
+   (`v < xs.length` → `xs.indices()`, `v + k <= hi` → `0.to(hi - k)`).
+   Intersect every domain with `v >= 0` (eliding the filter when
    `nonNegativeGuaranteed` is true).
 
 ### Two separate positional checks
@@ -196,22 +204,23 @@ export interface DomainPlan {
 ### Quantifier definedness rule
 
 For prefix `P`, domain `D`, and remaining body `B` (residual conjuncts plus
-`forall`'s conclusion), **both** `forall` and `exists` use the same universal
-definedness rule:
+`forall`'s conclusion), propagate control dependence across all three stages:
 
 ```text
-wf(P) and (P implies (wf(D) and D.forall(v => wf(B(v)))))
+domainControl = ctx.controlDep || P.untrusted
+bodyControl   = domainControl || D.untrusted
+wf            = wf(P) and (P implies (wf(D) and D.forall(v => wf(B(v)))))
 ```
 
 - Definedness is **universal** even for `exists`.
 - Inside `D`, earlier residual conjuncts control later residual conjuncts and
   (for `forall`) the conclusion.
-- A candidate-dependent domain (`D.untrusted`) introduces `controlDep` into
-  `B(v)` even when `B` never mentions `v`.
-  - *Example:* in `forall(i, 0 <= i && i < \result ==> xs[0] > 0)` on `xs = []`,
-    `D = 0.to(r - 1)` is `Set()` at `r = 0` (accepts `r = 0` without reading
-    `xs`) and `Set(0)` at `r = 1` (`wf(xs[0])` is `false`, rejecting `r = 1`
-    without reading `xs`).
+- Both `P.untrusted` and `D.untrusted` induce `controlDep` into `B(v)` even
+  when `B` never mentions `v`:
+  - `forall(i, \result && i === 0 ==> xs[0] > 0)` on `[]` accepts `false` and
+    rejects `true` without reading `xs`.
+  - `forall(i, 0 <= i && i < \result ==> xs[0] > 0)` on `[]` accepts `0`
+    (`D = Set()`) and rejects `1` (`wf(xs[0]) = false`) without reading `xs`.
 
 ### Disjunctions (`B_1 || ... || B_k`)
 
@@ -222,23 +231,21 @@ A union evaluates every operand, whereas `||` may short-circuit an entire branch
     (leaving unnecessary branch tests in `_ensures`).
     *Example:* `r === 0 || (xs[0] > 0 && r === 1)` uses `{0, 1}` and lets the
     ordered `_ensures` filter return `{0}` on `[]`.
-  - For a guarded conjunction or disjunction branch with a non-empty prefix `P`
-    and partial domain `D`, lower under full definedness (`controlDep: true`)
-    and emit `if (wf(P) and P and wf(D)) D else Set()` in that order. On
-    failure, only that branch contributes `Set()`.
+  - Guard **every** accepted partial `_valid` domain — both conjunctions (even
+    when `P` is empty, treated as `true`, e.g. `0 <= r && r === xs[0]` → `Set()`
+    on `[]`) and guarded disjunction branches (non-empty `P`) — under full
+    definedness (`controlDep: true`) as `if (wf(P) and P and wf(D)) D else Set()`
+    in that order. On failure, only that branch contributes `Set()`.
     *Example:* `r === 0 || (flag && r === xs[0])` returns `{0}` on `([], true)`
-    without crashing, and `//@ ensures xs.length > 0` followed by
-    `//@ ensures \result === xs[0]` returns `Set()` on `[]`.
-  - Keep declining unguarded partial disjunction branches (`P` empty) when no
-    independent safe cover is available (omit `_valid`).
+    without crashing.
+  - Keep declining unguarded partial disjunction branches (`P` empty inside
+    `||`) when no independent safe cover is available (omit `_valid`).
 - **Quantifiers:**
-  - Every branch must have a safe domain *and* preserve defined falsity outside
-    the cover: require every branch's prefix `P` to be syntactically total (and
-    non-empty whenever `D` is partial, emitting `if (P) D else Set()` with
-    `wf = P implies wf(D)`).
-  - Retain the original disjunction as `residual` unless every branch is exact
-    (empty residual). An undefined branch cannot silently become `Set()`; if
-    these obligations cannot be established, fail closed with an error.
+  - Require every branch of a non-`bool` quantifier disjunction to have a
+    **total** domain `D` and **total** prefix `P` (failing closed on partial
+    domains inside quantifier disjunctions, since partial hoisting would need
+    reachability across all earlier branches and outer bounds). Retain the
+    original disjunction as `residual` unless every branch is exact.
 
 ---
 
@@ -272,24 +279,29 @@ A union evaluates every operand, whereas `||` may short-circuit an entire branch
 
 1. **Obligation 2 rejections:** `xs[i] > 0 && 0 <= i && i < xs.length`,
    `0 <= i && xs[i] > 0 && i < xs.length`, prefix crossing unfactored partial
-   `i !== skip && xs[0] > 0 && xs.length > 0 && i === firstOf(xs)`, and
-   quantifier disjunction with non-total branch prefix
-   `i === 5 || (xs[0] > 0 && 0 <= i && i < xs.length)` all fail closed.
-2. **Obligation 1 vs. 2 and disjunctions:** multi-clause guarded `_valid`,
+   `i !== skip && xs[0] > 0 && xs.length > 0 && i === firstOf(xs)`, partial
+   quantifier disjunction `(xs.length > 0 && i === xs[0]) || i === 5`, and
+   non-total branch prefix `i === 5 || (xs[0] > 0 && 0 <= i && i < xs.length)`
+   all fail closed.
+2. **Obligation 1 vs. 2, booleans, and disjunctions:** multi-clause guarded
+   `_valid`, empty-prefix partial `0 <= r && r === xs[0]` → `Set()` on `[]`,
    `r === 0 || (flag && r === xs[0])` on `([], true)` → `Set(0)`,
    `r === 0 || (xs[0] > 0 && r === 1)` on `[]` → `Set(0)`,
-   `guardedChoice_valid`, `(xs.length > 0 && i === xs[0]) || i === 5`, and
+   `guardedChoice_valid`, `exists(b: boolean, flags.has(b) || (flag && b === xs[0]))`
+   on `({false, true}, true, [])` → `Set(false, true)`, and
    `xs.length > 0 && xs[0] <= i && i !== skip && i < n` execute cleanly;
-   unguarded partial disjunction branches still fail closed.
+   unguarded partial `_valid` disjunction branches still fail closed.
 3. **Definedness invariants:** `_ensures` is byte-identical with and without
    `--candidates`; non-`_valid` record/list `_ensures` safely reject bad
    candidates; cross-clause control dependence (`\result` then `xs[0] > 0`);
    speculative call with mixed trusted/untrusted arguments checks all `nat`
    params before `callee_requires` while input-only `firstIsPos` stays untouched;
-   `forall(i, 0 <= i && i < \result ==> xs[0] > 0)` on `[]` accepts `0` and
-   rejects `1` without reading `xs`; `repeatVal(-1, v) == []`.
-4. **Intrinsic `nat` bounds:** upper-only `nat` bounds in quantifiers and
-   `_valid`, plus `i: nat` in `i < n && xs[0] <= i` at `n = 0` on `[]`.
+   `forall(i, \result && i === 0 ==> xs[0] > 0)` and
+   `forall(i, 0 <= i && i < \result ==> xs[0] > 0)` on `[]` avoid reading `xs`;
+   `repeatVal(-1, v) == []`.
+4. **Intrinsic `nat` bounds:** upper-only `nat` bounds (including `v + k <= hi`
+   with negative `k`) in quantifiers and `_valid`, plus `i: nat` in
+   `i < n && xs[0] <= i` at `n = 0` on `[]`.
 5. **Cross-backend `/` and `%`:** all sign combinations (`±5 / ±2`, `±5 % ±2`,
    `0`, plus frozen `--candidates` universe using `%`) verified on TypeScript,
    Rust, TLC, and Apalache.
