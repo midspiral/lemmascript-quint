@@ -5,6 +5,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { emitQuint, emitQuintFile, loadTypedInfo, mutateContracts, QuintEmitError } from "../src/index.js";
+import { isQuintViolationOutput } from "../src/mutate.js";
 import { TRUSTED_CTX, loweredAtom } from "../src/definedness.js";
 import { factorPrefix, planQuantifierDomain, planResultDomain, type EnumerationOps } from "../src/enumeration.js";
 import { BinderFactory, qGlobal, qInt, qMethod, qBinop, type QExpr } from "../src/quint-ir.js";
@@ -20,6 +21,21 @@ function fixture(t: TestContext, source: string) {
   const src = path.join(cwd, "item.ts");
   writeFileSync(src, "//@ backend dafny\n" + source);
   return { cwd, src };
+}
+
+function isBackendUnavailable(stdout: string, stderr: string): boolean {
+  const combined = stdout + "\n" + stderr;
+  if (
+    isQuintViolationOutput(stdout, stderr) ||
+    /\[violation\]|invariant.*violated|found an issue|found a counterexample|outcome is:\s*counterexample/i.test(
+      combined,
+    )
+  ) {
+    return false;
+  }
+  return /spawn\s+(?:EPERM|ENOENT|EACCES)|failed to download|ENOTFOUND|ECONNREFUSED|ETIMEDOUT|unable to locate a java runtime|no java runtime|java:.*not found|not installed/i.test(
+    combined,
+  );
 }
 
 function runQuintCheck(
@@ -44,7 +60,7 @@ function runQuintCheck(
       cwd,
       encoding: "utf8",
     });
-    if (backend === "rust" && res.status !== 0 && /rust|not installed|failed to download/i.test(res.stderr + res.stdout)) {
+    if (backend === "rust" && res.status !== 0 && isBackendUnavailable(res.stdout, res.stderr)) {
       continue;
     }
     assert.equal(res.status, 0, `quint test (${backend}) failed:\n${res.stdout}\n${res.stderr}`);
@@ -529,6 +545,44 @@ export function natUpperBeforePartialLower(xs: number[], n: number): boolean {
   //@ ensures \result ==> forall(i: nat, i < n && xs[0] <= i ==> i >= 0)
   return true;
 }
+
+export function exactNat(n: number): number {
+  //@ type \result nat
+  //@ ensures \result <= n && n <= \result
+  return n;
+}
+
+//@ type nat
+export type NatAlias = number;
+
+export type BoolAlias = boolean;
+
+export type NumList = number[];
+
+export function allPositiveNatAlias(xs: number[]): boolean {
+  //@ ensures \result === forall(i: NatAlias, (xs.includes(i) || i === 0) ==> i >= 0)
+  return true;
+}
+
+export function pickNatAlias(n: number): NatAlias {
+  //@ ensures -1 <= \result && \result <= n
+  return 0;
+}
+
+export function pickNatAliasUpper(n: number): NatAlias {
+  //@ ensures \result <= n
+  return 0;
+}
+
+export function allPosListAlias(xs: NumList): boolean {
+  //@ ensures \result === forall(i: NatAlias, i < xs.length ==> xs[i] > 0)
+  return true;
+}
+
+export function boolAliasDisj(flags: ReadonlySet<boolean>, flag: boolean, xs: boolean[]): boolean {
+  //@ ensures \result ==> exists(b: BoolAlias, flags.has(b) || (flag && b === xs[0]))
+  return false;
+}
 `,
     `
   run upperOnlyNatTest =
@@ -544,11 +598,72 @@ export function natUpperBeforePartialLower(xs: number[], n: number): boolean {
     natUpperBeforePartialLower_valid([], 0) == Set(false, true) and
     natUpperBeforePartialLower_valid([], 2) == Set(false) and
     natUpperBeforePartialLower_valid([1], 2) == Set(false, true)
+
+  run exactNatPerfTest =
+    exactNat_valid(200000) == Set(200000) and
+    exactNat_valid(-1) == Set()
+
+  run aliasResolutionTest =
+    allPositiveNatAlias_valid([-1]) == Set(true) and
+    allPositiveNatAlias_valid([-1, 3]) == Set(true) and
+    pickNatAlias_valid(1) == Set(0, 1) and
+    pickNatAliasUpper_valid(2) == Set(0, 1, 2) and
+    allPosListAlias_valid([1, 2]) == Set(true) and
+    allPosListAlias_valid([1, 0]) == Set(false) and
+    boolAliasDisj_valid(Set(false, true), true, []) == Set(false, true) and
+    boolAliasDisj_valid(Set(false), true, []) == Set(false)
 `,
     { backends: ["typescript", "rust"] },
   );
   // Upper-only `i: nat, i < xs.length` emits clean `xs.indices()` with no redundant nat filter.
   assert.match(qnt, /pure def allPosNat\(xs: List\[int\]\): bool =\s+xs\.indices\(\)\.forall\(/);
+  assert.match(qnt, /pure def allPosListAlias\(xs: List\[int\]\): bool =\s+xs\.indices\(\)\.forall\(/);
+  // Immediately following total lower bound keeps `n.to(n)` instead of widening to `0.to(n)`.
+  assert.match(qnt, /pure def exactNat_valid\(n: int\): Set\[int\] =\s+n\.to\(n\)\.filter\(/);
+});
+
+test("discarded tentative bounds do not leak interpretation parameters into _valid", t => {
+  const { cwd, src } = fixture(
+    t,
+    String.raw`
+export function threshold(): number {
+  //@ ensures 1 <= \result && \result <= 3
+  return 1;
+}
+export function low(x: number): number {
+  //@ requires x >= threshold()
+  //@ ensures \result === x
+  return x;
+}
+export function bounded(x: number): number {
+  //@ ensures low(x) <= \result
+  //@ ensures \result === x
+  return x;
+}
+`,
+  );
+  const res = emitQuint(loadTypedInfo(src, { bodies: true }), "item.ts");
+  assert.deepEqual(res.diagnostics, []);
+  assert.equal(res.emitted.parameters.bounded_valid, undefined);
+  assert.match(res.code, /pure def bounded_valid\(x: int\): Set\[int\] =\s+Set\(x\)\.filter\(/);
+
+  if (!hasQuint()) {
+    t.skip("Quint unavailable");
+    return;
+  }
+  writeFileSync(path.join(cwd, "item.contracts.qnt"), res.code);
+  writeFileSync(
+    path.join(cwd, "probe.qnt"),
+    `module probe {
+  import item_contracts.* from "./item.contracts"
+  run noLeakTest = bounded_valid(5) == Set(5)
+}
+`,
+  );
+  execFileSync("quint", ["test", "probe.qnt", "--backend=typescript", "--seed=0x42"], {
+    cwd,
+    stdio: "pipe",
+  });
 });
 
 // ── 6. Cross-backend truncating / and % ─────────────────────
@@ -626,6 +741,23 @@ export function truncBigMod(a: bigint, b: bigint): bigint {
     truncBigMod(5, -2) == 1 and
     truncBigMod(-5, -2) == -1
 `;
+  // Ensure backend availability filter never swallows real TLC or Apalache counterexamples.
+  assert.equal(
+    isBackendUnavailable(
+      "[TLC] Running TLC model checker...\n[violation] Found an issue (120ms).\n",
+      "Error: Invariant Inv is violated.",
+    ),
+    false,
+  );
+  assert.equal(
+    isBackendUnavailable(
+      "Output directory: _apalache-out\nThe outcome is: Counterexample\n[violation] Found an issue (400ms).\n",
+      "error: found a counterexample",
+    ),
+    false,
+  );
+  assert.equal(isBackendUnavailable("", "Error: spawn EPERM\n  at apalache.js"), true);
+
   writeFileSync(
     path.join(cwd, "arith_probe.qnt"),
     `module arith_probe {
@@ -641,36 +773,62 @@ export function truncBigMod(a: bigint, b: bigint): bigint {
 `,
   );
 
+  // Separate i64::MIN (-2^63) boundary probe for TypeScript and Rust simulators
+  // (TLC uses 32-bit integers for literals, so keep 64-bit MIN checks on TS + Rust).
+  writeFileSync(
+    path.join(cwd, "arith_min_probe.qnt"),
+    `module arith_min_probe {
+  import item_contracts.* from "./item.contracts"
+  pure val MIN = -9223372036854775807 - 1
+  run i64MinBoundaryTest =
+    truncDiv(MIN, 2) == -4611686018427387904 and
+    truncMod(MIN, 2) == 0 and
+    truncDiv(2, MIN) == 0 and
+    truncMod(2, MIN) == 2 and
+    truncDiv(MIN, -2) == 4611686018427387904 and
+    truncMod(MIN, -2) == 0 and
+    truncDiv(MIN, 1) == MIN and
+    truncMod(MIN, 1) == 0 and
+    truncMod(MIN, -1) == 0 and
+    truncDiv(MIN, MIN) == 1 and
+    truncMod(MIN, MIN) == 0 and
+    truncDiv(MIN, 3) == -3074457345618258602 and
+    truncMod(MIN, 3) == -2 and
+    truncDiv(-1, MIN) == 0 and
+    truncMod(-1, MIN) == -1
+}
+`,
+  );
+
   // TypeScript simulator
   execFileSync("quint", ["test", "arith_probe.qnt", "--backend=typescript"], { cwd, stdio: "pipe" });
+  execFileSync("quint", ["test", "arith_min_probe.qnt", "--backend=typescript"], { cwd, stdio: "pipe" });
 
   // Rust simulator (when available)
-  const rustRes = spawnSync("quint", ["test", "arith_probe.qnt", "--backend=rust"], {
-    cwd,
-    encoding: "utf8",
-  });
-  if (rustRes.status !== 0 && !/rust|not installed|failed to download/i.test(rustRes.stderr + rustRes.stdout)) {
-    assert.equal(rustRes.status, 0, `Rust backend failed:\n${rustRes.stdout}\n${rustRes.stderr}`);
+  for (const probeFile of ["arith_probe.qnt", "arith_min_probe.qnt"]) {
+    const rustRes = spawnSync("quint", ["test", probeFile, "--backend=rust"], {
+      cwd,
+      encoding: "utf8",
+    });
+    if (rustRes.status !== 0 && !isBackendUnavailable(rustRes.stdout, rustRes.stderr)) {
+      assert.equal(rustRes.status, 0, `Rust backend failed on ${probeFile}:\n${rustRes.stdout}\n${rustRes.stderr}`);
+    }
   }
 
-  // TLC and Apalache (when installed locally; skip gracefully if backend binary not downloaded)
+  // TLC and Apalache (skip ONLY on explicit backend-unavailability errors, never counterexamples)
   for (const verifier of ["tlc", "apalache"] as const) {
     const vRes = spawnSync(
       "quint",
       ["verify", "arith_probe.qnt", `--backend=${verifier}`, "--invariant=Inv", "--max-steps=1"],
       { cwd, encoding: "utf8" },
     );
-    if (vRes.status !== 0) {
-      const combined = vRes.stdout + vRes.stderr;
-      if (/not found|download|ENOENT|EPERM|java|apalache|tlc|network/i.test(combined)) {
-        continue;
-      }
-      assert.equal(vRes.status, 0, `quint verify --backend=${verifier} failed:\n${combined}`);
+    if (vRes.status !== 0 && !isBackendUnavailable(vRes.stdout, vRes.stderr)) {
+      assert.equal(vRes.status, 0, `quint verify --backend=${verifier} failed:\n${vRes.stdout}\n${vRes.stderr}`);
     }
   }
 });
 
-test("frozen --candidates universe preserves __lsq_truncMod when the % ensures clause is mutated away", t => {
+test("frozen --candidates universe preserves stable __lsq_truncMod across % and string-literal mutations", t => {
   if (!hasQuint()) {
     t.skip("Quint unavailable");
     return;
@@ -692,6 +850,7 @@ export interface RemPair {
 export function makeRem(a: number): RemPair {
   //@ ensures \result.rem === a % 2
   //@ ensures \result.ok === true
+  //@ ensures "__lsq_truncMod" !== ""
   return { rem: a % 2, ok: true };
 }
 `,
@@ -725,4 +884,5 @@ export function makeRem(a: number): RemPair {
   assert.equal(report.summary.typecheckError, 0, JSON.stringify(report.results));
   assert.equal(report.summary.emitError, 0, JSON.stringify(report.results));
   assert.equal(report.summary.killed, 2, JSON.stringify(report.results));
+  assert.equal(report.summary.survived, 1, JSON.stringify(report.results));
 });

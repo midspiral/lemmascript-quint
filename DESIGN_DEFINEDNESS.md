@@ -178,11 +178,12 @@ export interface DomainPlan {
      complete `[lo, hi]` interval, stopping at the first safe cover.
 3. **Intrinsic `nat` zero:** normalize every upper bound first
    (`v < hi` → `hi - 1`, `v <= hi` → `hi`, `v + k <= hi` → `hi - k`,
-   `v + k < hi` → `hi - k - 1`) to obtain `hi'`. For `v: nat`, the first upper
-   bound immediately completes `[0, hi']` if no lower bound has been seen yet
-   (`v < xs.length` → `xs.indices()`, `v + k <= hi` → `0.to(hi - k)`).
-   Intersect every domain with `v >= 0` (eliding the filter when
-   `nonNegativeGuaranteed` is true).
+   `v + k < hi` → `hi - k - 1`) to obtain `hi'`. For `v: nat` (including
+   aliases resolving to `nat`), the first upper bound completes `[0, hi']` if
+   no lower bound has been seen yet — unless the immediately following conjunct
+   is a total lower bound (preserving `n.to(n)` for `r <= n && n <= r`), while
+   partial lower bounds stay residual. Intersect every domain with `v >= 0`
+   (eliding the filter when `nonNegativeGuaranteed` is true).
 
 ### Two separate positional checks
 
@@ -256,17 +257,28 @@ A union evaluates every operand, whereas `||` may short-circuit an entire branch
   Lean). In Quint `0.32.0`, native `-5 / 2 == -2` and `-5 % 2 == -1` pass in
   TypeScript and Rust but **fail in TLC and Apalache**. Real division remains
   rejected; integer `/` and `%` lower to collision-free module-local helpers
-  emitted on demand (and preserved whenever a frozen `--candidates` universe
-  references them):
+  (allocated from stable module symbols, emitted on demand, and preserved
+  whenever a frozen `--candidates` universe references them) using non-positive
+  magnitudes (`na <= 0`, `nb < 0`) so `i64::MIN` (`-2^63`) never overflows
+  negation in Quint's Rust simulator while native `/` and `%` still receive
+  strictly positive operands `(nb - na)` and `(-nb)` for TLC and Apalache:
   ```quint
   pure def __lsq_truncDiv(a: int, b: int): int = {
-    val q = (if (a < 0) (-a) else a) / (if (b < 0) (-b) else b)
-    if ((a < 0) != (b < 0)) (-q) else q
+    val na = if (a > 0) (-a) else a
+    val nb = if (b > 0) (-b) else b
+    if (na > nb) 0 else if (na == nb) (if ((a < 0) != (b < 0)) (-1) else 1) else {
+      val q1 = (nb - na) / (-nb)
+      if ((a < 0) != (b < 0)) ((-1) - q1) else (1 + q1)
+    }
   }
 
   pure def __lsq_truncMod(a: int, b: int): int = {
-    val r = (if (a < 0) (-a) else a) % (if (b < 0) (-b) else b)
-    if (a < 0) (-r) else r
+    val na = if (a > 0) (-a) else a
+    val nb = if (b > 0) (-b) else b
+    if (na > nb) a else if (na == nb) 0 else {
+      val r = (nb - na) % (-nb)
+      if (a < 0) (-r) else r
+    }
   }
   ```
 - **Safe `repeatList` fold:** `tryEmitRepeatList` emits

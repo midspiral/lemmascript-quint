@@ -40,6 +40,7 @@ import {
 } from "./enumeration.js";
 import {
   BinderFactory,
+  collectFreeGlobals,
   QUINT_RESERVED,
   qBinop,
   qBlock,
@@ -585,8 +586,9 @@ class QuintEmitter {
     const check = (lhs: TExpr, rhs: TExpr): LoweredExpr | null => {
       if (lhs.kind === "field" && rhs.kind === "str") {
         const obj = lhs.obj as TExpr;
-        if (obj.ty?.kind === "user") {
-          const meta = this.unions.get(obj.ty.name);
+        const objTy = this.resolveTy(obj.ty);
+        if (objTy?.kind === "user") {
+          const meta = this.unions.get(objTy.name);
           if (meta && lhs.field === meta.discriminant && meta.variantByName.has(rhs.value as string)) {
             const objL = this.lowerExpr(obj, ctx, guardSite);
             const call = qCallGlobal(
@@ -804,10 +806,40 @@ class QuintEmitter {
     return calls;
   }
 
+  private resolveTy(ty: Ty | undefined, seen = new Set<string>()): Ty | undefined {
+    let cur = ty;
+    while (cur && cur.kind === "user") {
+      if (seen.has(cur.name)) break;
+      const target = this.aliases.get(cur.name);
+      if (!target) break;
+      seen.add(cur.name);
+      cur = target;
+    }
+    return cur;
+  }
+
+  private pruneUnusedRequiresRefs(
+    refMark: number,
+    usedExprs: readonly (QExpr | null | undefined)[],
+  ): void {
+    if (this.emittedRefs.length <= refMark) return;
+    const nonNull = usedExprs.filter((e): e is QExpr => Boolean(e));
+    const usedGlobals = collectFreeGlobals(nonNull);
+    let write = refMark;
+    for (let i = refMark; i < this.emittedRefs.length; i++) {
+      const ref = this.emittedRefs[i];
+      if (ref.targetKind !== "requires" || usedGlobals.has(`${ref.callee}_requires`)) {
+        this.emittedRefs[write++] = ref;
+      }
+    }
+    this.emittedRefs.length = write;
+  }
+
   private enumerationOps(guardSite?: GuardSite): EnumerationOps {
     return {
       lower: (expr, ctx) => this.lowerExpr(expr, ctx, guardSite),
       mentionsVar: (expr, v) => this.mentionsVar(expr, v),
+      resolveTy: ty => this.resolveTy(ty),
       binders: this.binders,
     };
   }
@@ -820,9 +852,11 @@ class QuintEmitter {
     ctx: LowerContext,
     guardSite?: GuardSite,
   ): LoweredExpr {
+    const resolvedVTy = this.resolveTy(vTy) ?? vTy;
+
     // Boolean quantifier binders enumerate `Set(true, false)` directly, preserving
     // exact short-circuit semantics even across disjunctions.
-    if (vTy?.kind === "bool") {
+    if (resolvedVTy?.kind === "bool") {
       const qBinder = this.binders.create(v);
       const domExpr = qCallGlobal("Set", [qBool(true), qBool(false)]);
       const innerUntrusted = new Set(ctx.untrusted);
@@ -853,13 +887,20 @@ class QuintEmitter {
       guard = body;
     }
 
-    const plan = planQuantifierDomain(v, vTy, guard, ctx, this.enumerationOps(guardSite));
+    const refMark = this.emittedRefs.length;
+    const plan = planQuantifierDomain(v, resolvedVTy, guard, ctx, this.enumerationOps(guardSite));
     if (!plan) {
+      this.emittedRefs.length = refMark;
       throw new Error(`Cannot lower quantifier '${kind}(${v}, ...)' to a safe finite Quint domain`);
     }
+    this.pruneUnusedRequiresRefs(refMark, [
+      plan.domain.expr,
+      plan.domain.wf,
+      ...plan.prefix.flatMap(p => [p.expr, p.wf]),
+    ]);
 
     let domExpr = plan.domain.expr;
-    if (vTy?.kind === "nat" && !plan.nonNegativeGuaranteed) {
+    if (resolvedVTy?.kind === "nat" && !plan.nonNegativeGuaranteed) {
       const natB = this.binders.create("_nat");
       domExpr = qMethod(domExpr, "filter", [
         qLambda([natB], qBinop(">=", qVar(natB), qInt("0"), false)),
@@ -967,7 +1008,7 @@ class QuintEmitter {
   }
 
   private lowerExpr(e: TExpr, ctx: LowerContext, guardSite?: GuardSite): LoweredExpr {
-    if (e.ty?.kind === "real") {
+    if (this.resolveTy(e.ty)?.kind === "real") {
       throw new Error("Real-valued expression is not supported in Quint contracts (Quint only supports exact integers)");
     }
     switch (e.kind) {
@@ -1005,13 +1046,14 @@ class QuintEmitter {
           const left = this.lowerExpr(e.left as TExpr, ctx, guardSite);
           const rightExpr = e.right as TExpr;
           const right = this.lowerExpr(rightExpr, ctx, guardSite);
-          if (rightExpr.ty?.kind === "set") {
+          const rightTy = this.resolveTy(rightExpr.ty);
+          if (rightTy?.kind === "set") {
             return loweredEager(qMethod(left.expr, "in", [right.expr]), [left, right]);
           }
-          if (rightExpr.ty?.kind === "map") {
+          if (rightTy?.kind === "map") {
             return loweredEager(qMethod(left.expr, "in", [qMethod(right.expr, "keys", [])]), [left, right]);
           }
-          if (rightExpr.ty?.kind === "array") {
+          if (rightTy?.kind === "array") {
             const idxB = this.binders.create("_idx");
             return loweredEager(
               qMethod(qMethod(right.expr, "indices", []), "exists", [
@@ -1069,7 +1111,7 @@ class QuintEmitter {
         const objL = this.lowerExpr(objExpr, ctx, guardSite);
         const idxL = this.lowerExpr(e.idx as TExpr, ctx, guardSite);
         const boundsGuard =
-          objExpr.ty?.kind === "array" && (ctx.controlDep || objL.untrusted || idxL.untrusted)
+          this.resolveTy(objExpr.ty)?.kind === "array" && (ctx.controlDep || objL.untrusted || idxL.untrusted)
             ? qBinop(
                 "and",
                 qBinop("<=", qInt("0"), idxL.expr),
@@ -1082,17 +1124,18 @@ class QuintEmitter {
         const obj = e.obj as TExpr;
         const field = e.field as string;
         const objL = this.lowerExpr(obj, ctx, guardSite);
-        if (field === "length" && obj.ty?.kind === "array") {
+        const objTy = this.resolveTy(obj.ty);
+        if (field === "length" && objTy?.kind === "array") {
           return loweredEager(qMethod(objL.expr, "length", []), [objL]);
         }
-        if (field === "size" && obj.ty?.kind === "set") {
+        if (field === "size" && objTy?.kind === "set") {
           return loweredEager(qMethod(objL.expr, "size", []), [objL]);
         }
-        if (field === "size" && obj.ty?.kind === "map") {
+        if (field === "size" && objTy?.kind === "map") {
           return loweredEager(qMethod(qMethod(objL.expr, "keys", []), "size", []), [objL]);
         }
-        if (obj.ty?.kind === "user") {
-          const meta = this.unions.get(obj.ty.name);
+        if (objTy?.kind === "user") {
+          const meta = this.unions.get(objTy.name);
           if (meta && meta.fieldOwners.has(field)) {
             return loweredEager(
               qCallGlobal(`${meta.decl.name}_${sanitizeIdent(field)}`, [objL.expr]),
@@ -1108,13 +1151,14 @@ class QuintEmitter {
         const rawArgs = e.args as TExpr[];
         if (fnE.kind === "field") {
           const obj = fnE.obj as TExpr;
+          const objTy = this.resolveTy(obj.ty);
           const method = fnE.field as string;
-          if ((bid === "set.has" || (obj.ty?.kind === "set" && method === "has")) && rawArgs.length === 1) {
+          if ((bid === "set.has" || (objTy?.kind === "set" && method === "has")) && rawArgs.length === 1) {
             const objL = this.lowerExpr(obj, ctx, guardSite);
             const argL = this.lowerExpr(rawArgs[0], ctx, guardSite);
             return loweredEager(qMethod(qParen(argL.expr), "in", [objL.expr]), [objL, argL]);
           }
-          if ((bid === "map.has" || (obj.ty?.kind === "map" && method === "has")) && rawArgs.length === 1) {
+          if ((bid === "map.has" || (objTy?.kind === "map" && method === "has")) && rawArgs.length === 1) {
             const objL = this.lowerExpr(obj, ctx, guardSite);
             const argL = this.lowerExpr(rawArgs[0], ctx, guardSite);
             return loweredEager(
@@ -1122,7 +1166,7 @@ class QuintEmitter {
               [objL, argL],
             );
           }
-          if ((bid === "map.get" || (obj.ty?.kind === "map" && method === "get")) && rawArgs.length === 1) {
+          if ((bid === "map.get" || (objTy?.kind === "map" && method === "get")) && rawArgs.length === 1) {
             const objL = this.lowerExpr(obj, ctx, guardSite);
             const argL = this.lowerExpr(rawArgs[0], ctx, guardSite);
             const keyGuard =
@@ -1131,11 +1175,11 @@ class QuintEmitter {
                 : null;
             return loweredEager(qMethod(objL.expr, "get", [argL.expr]), [objL, argL], keyGuard, false);
           }
-          if ((bid === "map.keys" || (obj.ty?.kind === "map" && method === "keys")) && rawArgs.length === 0) {
+          if ((bid === "map.keys" || (objTy?.kind === "map" && method === "keys")) && rawArgs.length === 0) {
             const objL = this.lowerExpr(obj, ctx, guardSite);
             return loweredEager(qMethod(objL.expr, "keys", []), [objL]);
           }
-          if ((bid === "array.includes" || (obj.ty?.kind === "array" && method === "includes")) && rawArgs.length === 1) {
+          if ((bid === "array.includes" || (objTy?.kind === "array" && method === "includes")) && rawArgs.length === 1) {
             const objL = this.lowerExpr(obj, ctx, guardSite);
             const needleL = this.lowerExpr(rawArgs[0], ctx, guardSite);
             const idxB = this.binders.create("_idx");
@@ -1202,8 +1246,9 @@ class QuintEmitter {
       }
       case "record": {
         const fields = e.fields as { name: string; value: TExpr }[];
-        if (e.ty?.kind === "user") {
-          const meta = this.unions.get(e.ty.name);
+        const eTy = this.resolveTy(e.ty);
+        if (eTy?.kind === "user") {
+          const meta = this.unions.get(eTy.name);
           if (meta) {
             const discField = fields.find(f => f.name === meta.discriminant);
             if (discField && discField.value.kind === "str") {
@@ -1798,7 +1843,7 @@ class QuintEmitter {
   private tryPlanResultDomain(decl: CallableDecl, callerKey: string): QExpr | null {
     const refMark = this.emittedRefs.length;
     const plan = planResultDomain(
-      decl.returnTy,
+      this.resolveTy(decl.returnTy) ?? decl.returnTy,
       decl.ensures,
       this.enumerationOps({ fnName: decl.name, callerKey }),
     );
@@ -1806,6 +1851,7 @@ class QuintEmitter {
       this.emittedRefs.length = refMark;
       return null;
     }
+    this.pruneUnusedRequiresRefs(refMark, [plan.expr]);
     return plan.expr;
   }
 
@@ -2069,7 +2115,7 @@ class QuintEmitter {
     return fieldExprs;
   }
 
-  private collectModuleScopeNames(includeArith = true): Set<string> {
+  private collectStableModuleSymbols(): Set<string> {
     const names = new Set<string>();
     for (const fn of this.mod.functions) {
       names.add(fn.name);
@@ -2085,9 +2131,6 @@ class QuintEmitter {
       names.add(`${ext.flat}_ensures`);
       names.add(`${ext.flat}_valid`);
     }
-    for (const mp of this.params.values()) {
-      names.add(mp.name);
-    }
     for (const td of this.mod.typeDecls) {
       names.add(td.name);
       const u = this.unions.get(td.name);
@@ -2102,6 +2145,14 @@ class QuintEmitter {
         }
       }
     }
+    return names;
+  }
+
+  private collectModuleScopeNames(includeArith = true): Set<string> {
+    const names = this.collectStableModuleSymbols();
+    for (const mp of this.params.values()) {
+      names.add(mp.name);
+    }
     for (const sym of this.emittedSymbols) {
       names.add(sym.name);
     }
@@ -2113,10 +2164,10 @@ class QuintEmitter {
   }
 
   private initArithHelperNames(): void {
-    const used = new Set<string>([...this.collectModuleScopeNames(false), ...QUINT_RESERVED]);
-    for (const tok of JSON.stringify(this.mod).match(/[A-Za-z_][A-Za-z_0-9]*/g) ?? []) {
-      used.add(tok);
-    }
+    // Allocate helper names strictly from stable module-level declarations (and Quint
+    // reserved words) so contract-clause mutations — such as removing a string literal
+    // containing "__lsq_truncMod" — never rename helpers referenced by frozen universes.
+    const used = new Set<string>([...this.collectStableModuleSymbols(), ...QUINT_RESERVED]);
     const fresh = (base: string): string => {
       let name = base;
       while (used.has(name)) name += "_";
@@ -2527,12 +2578,14 @@ class QuintEmitter {
 
           const probe = this.options.explainProbe;
           const validKey = `${decl.name}_valid`;
+          const resolvedRetTy = this.resolveTy(decl.returnTy) ?? decl.returnTy;
+          const resolvedOrigRetTy = probe ? (this.resolveTy(probe.originalFn.returnTy) ?? probe.originalFn.returnTy) : undefined;
           if (
             probe &&
             probe.fnName === decl.name &&
             !decl.isExtern &&
-            decl.returnTy.kind === "bool" &&
-            probe.originalFn.returnTy.kind === "bool" &&
+            resolvedRetTy.kind === "bool" &&
+            resolvedOrigRetTy?.kind === "bool" &&
             probe.originalFn.ensures.length > 0
           ) {
             const origEnsKey = `__lsq_orig_ensures:${decl.name}`;
@@ -2685,7 +2738,7 @@ class QuintEmitter {
                   qVar(rB),
                 ];
                 const ensCall = qCallGlobal(ensKey, callArgs);
-                const filterBody = decl.returnTy.kind === "nat"
+                const filterBody = resolvedRetTy.kind === "nat"
                   ? qBinop("and", qBinop("<=", qInt("0"), qVar(rB)), ensCall, false)
                   : ensCall;
                 return renderPureDef({

@@ -178,7 +178,8 @@ export function loweredGuardedValidSet(
  * operations anywhere (even input-only ones). Used by Enumeration before
  * deciding whether a conjunct may be crossed or hoisted.
  */
-export function isTotalExpr(e: TExpr): boolean {
+export function isTotalExpr(e: TExpr, resolveTy?: (ty: Ty | undefined) => Ty | undefined): boolean {
+  const resTy = (ty: Ty | undefined): Ty | undefined => (resolveTy ? resolveTy(ty) : ty);
   switch (e.kind) {
     case "var":
     case "num":
@@ -187,28 +188,28 @@ export function isTotalExpr(e: TExpr): boolean {
     case "str":
       return true;
     case "unop":
-      return isTotalExpr(e.expr as TExpr);
+      return isTotalExpr(e.expr as TExpr, resolveTy);
     case "binop":
       return (
         e.op !== "/" &&
         e.op !== "%" &&
-        isTotalExpr(e.left as TExpr) &&
-        isTotalExpr(e.right as TExpr)
+        isTotalExpr(e.left as TExpr, resolveTy) &&
+        isTotalExpr(e.right as TExpr, resolveTy)
       );
     case "field":
-      return isTotalExpr(e.obj as TExpr);
+      return isTotalExpr(e.obj as TExpr, resolveTy);
     case "conditional":
       return (
-        isTotalExpr(e.cond as TExpr) &&
-        isTotalExpr(e.then as TExpr) &&
-        isTotalExpr(e.else as TExpr)
+        isTotalExpr(e.cond as TExpr, resolveTy) &&
+        isTotalExpr(e.then as TExpr, resolveTy) &&
+        isTotalExpr(e.else as TExpr, resolveTy)
       );
     case "arrayLiteral":
-      return (e.elems as TExpr[]).every(isTotalExpr);
+      return (e.elems as TExpr[]).every(el => isTotalExpr(el, resolveTy));
     case "record":
       return (
-        (e.spread ? isTotalExpr(e.spread as TExpr) : true) &&
-        (e.fields as { name: string; value: TExpr }[]).every(f => isTotalExpr(f.value))
+        (e.spread ? isTotalExpr(e.spread as TExpr, resolveTy) : true) &&
+        (e.fields as { name: string; value: TExpr }[]).every(f => isTotalExpr(f.value, resolveTy))
       );
     case "call": {
       const bid = (e as { builtinId?: string }).builtinId;
@@ -216,14 +217,15 @@ export function isTotalExpr(e: TExpr): boolean {
       const rawArgs = e.args as TExpr[];
       if (fnE.kind === "field") {
         const obj = fnE.obj as TExpr;
+        const objTy = resTy(obj.ty);
         const method = fnE.field as string;
         if (
-          ((bid === "set.has" || (obj.ty?.kind === "set" && method === "has")) && rawArgs.length === 1) ||
-          ((bid === "map.has" || (obj.ty?.kind === "map" && method === "has")) && rawArgs.length === 1) ||
-          ((bid === "map.keys" || (obj.ty?.kind === "map" && method === "keys")) && rawArgs.length === 0) ||
-          ((bid === "array.includes" || (obj.ty?.kind === "array" && method === "includes")) && rawArgs.length === 1)
+          ((bid === "set.has" || (objTy?.kind === "set" && method === "has")) && rawArgs.length === 1) ||
+          ((bid === "map.has" || (objTy?.kind === "map" && method === "has")) && rawArgs.length === 1) ||
+          ((bid === "map.keys" || (objTy?.kind === "map" && method === "keys")) && rawArgs.length === 0) ||
+          ((bid === "array.includes" || (objTy?.kind === "array" && method === "includes")) && rawArgs.length === 1)
         ) {
-          return isTotalExpr(obj) && rawArgs.every(isTotalExpr);
+          return isTotalExpr(obj, resolveTy) && rawArgs.every(a => isTotalExpr(a, resolveTy));
         }
       }
       return false;
@@ -337,6 +339,11 @@ export function natGuardForExpr(
 /**
  * Construct the pure Quint truncating division helper matching LemmaScript's
  * `JSTruncDiv` / `Int.tdiv` across TypeScript, Rust, TLC, and Apalache.
+ *
+ * Uses non-positive magnitudes (`na <= 0`, `nb < 0`) so `i64::MIN` (`-2^63`)
+ * never overflows negation in Quint's Rust simulator, while still passing only
+ * strictly positive operands `(nb - na) / (-nb)` to native `/` so TLC and
+ * Apalache agree on every representable signed input.
  */
 export function buildTruncDivHelper(name: string, binders: BinderFactory): {
   name: string;
@@ -345,18 +352,44 @@ export function buildTruncDivHelper(name: string, binders: BinderFactory): {
 } {
   const aB = binders.create("a", { ty: "int" });
   const bB = binders.create("b", { ty: "int" });
-  const qB = binders.create("q");
-  const absA = qIf(qBinop("<", qVar(aB), qInt("0"), false), qUnop("-", qVar(aB)), qVar(aB));
-  const absB = qIf(qBinop("<", qVar(bB), qInt("0"), false), qUnop("-", qVar(bB)), qVar(bB));
+  const naB = binders.create("na");
+  const nbB = binders.create("nb");
+  const q1B = binders.create("q1");
+  const negA = qIf(qBinop(">", qVar(aB), qInt("0"), false), qUnop("-", qVar(aB)), qVar(aB), false);
+  const negB = qIf(qBinop(">", qVar(bB), qInt("0"), false), qUnop("-", qVar(bB)), qVar(bB), false);
   const signDiff = qBinop(
     "!=",
     qBinop("<", qVar(aB), qInt("0")),
     qBinop("<", qVar(bB), qInt("0")),
     false,
   );
+  const eqBranch = qIf(signDiff, qUnop("-", qInt("1")), qInt("1"));
+  const gtBranch = qBlock(
+    [
+      {
+        binder: q1B,
+        value: qBinop("/", qBinop("-", qVar(nbB), qVar(naB)), qUnop("-", qVar(nbB)), false),
+      },
+    ],
+    qIf(
+      signDiff,
+      qBinop("-", qUnop("-", qInt("1")), qVar(q1B)),
+      qBinop("+", qInt("1"), qVar(q1B)),
+      false,
+    ),
+    6,
+  );
   const body = qBlock(
-    [{ binder: qB, value: qBinop("/", absA, absB, false) }],
-    qIf(signDiff, qUnop("-", qVar(qB)), qVar(qB), false),
+    [
+      { binder: naB, value: negA },
+      { binder: nbB, value: negB },
+    ],
+    qIf(
+      qBinop(">", qVar(naB), qVar(nbB), false),
+      qInt("0"),
+      qIf(qBinop("==", qVar(naB), qVar(nbB), false), eqBranch, gtBranch, false),
+      false,
+    ),
     4,
   );
   return { name, params: [aB, bB], body };
@@ -365,6 +398,10 @@ export function buildTruncDivHelper(name: string, binders: BinderFactory): {
 /**
  * Construct the pure Quint truncating remainder helper matching LemmaScript's
  * `JSRem` / `Int.tmod` across TypeScript, Rust, TLC, and Apalache.
+ *
+ * Uses non-positive magnitudes (`na <= 0`, `nb < 0`) so `i64::MIN` (`-2^63`)
+ * never overflows negation in Quint's Rust simulator, while passing only
+ * strictly positive operands `(nb - na) % (-nb)` to native `%`.
  */
 export function buildTruncModHelper(name: string, binders: BinderFactory): {
   name: string;
@@ -373,12 +410,32 @@ export function buildTruncModHelper(name: string, binders: BinderFactory): {
 } {
   const aB = binders.create("a", { ty: "int" });
   const bB = binders.create("b", { ty: "int" });
+  const naB = binders.create("na");
+  const nbB = binders.create("nb");
   const rB = binders.create("r");
-  const absA = qIf(qBinop("<", qVar(aB), qInt("0"), false), qUnop("-", qVar(aB)), qVar(aB));
-  const absB = qIf(qBinop("<", qVar(bB), qInt("0"), false), qUnop("-", qVar(bB)), qVar(bB));
-  const body = qBlock(
-    [{ binder: rB, value: qBinop("%", absA, absB, false) }],
+  const negA = qIf(qBinop(">", qVar(aB), qInt("0"), false), qUnop("-", qVar(aB)), qVar(aB), false);
+  const negB = qIf(qBinop(">", qVar(bB), qInt("0"), false), qUnop("-", qVar(bB)), qVar(bB), false);
+  const gtBranch = qBlock(
+    [
+      {
+        binder: rB,
+        value: qBinop("%", qBinop("-", qVar(nbB), qVar(naB)), qUnop("-", qVar(nbB)), false),
+      },
+    ],
     qIf(qBinop("<", qVar(aB), qInt("0"), false), qUnop("-", qVar(rB)), qVar(rB), false),
+    6,
+  );
+  const body = qBlock(
+    [
+      { binder: naB, value: negA },
+      { binder: nbB, value: negB },
+    ],
+    qIf(
+      qBinop(">", qVar(naB), qVar(nbB), false),
+      qVar(aB),
+      qIf(qBinop("==", qVar(naB), qVar(nbB), false), qInt("0"), gtBranch, false),
+      false,
+    ),
     4,
   );
   return { name, params: [aB, bB], body };
