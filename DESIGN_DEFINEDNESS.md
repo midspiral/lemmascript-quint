@@ -1,176 +1,299 @@
-# Definedness and Enumeration in Quint Contract Emission
+# Definedness and Finite Domains in Quint
 
-Design for separating definedness guarding and finite-domain enumeration from expression lowering and rendering in `lemmascript-quint`, continuing the decomposition started in [DESIGN_BINDING.md](DESIGN_BINDING.md).
+[DESIGN_BINDING.md](DESIGN_BINDING.md) separates binder identity from rendering.
+This design separates two remaining concerns in [src/emit.ts](src/emit.ts) into
+two small modules — [src/definedness.ts](src/definedness.ts) and
+[src/enumeration.ts](src/enumeration.ts):
 
-## The problem
-
-With lexical binding isolated in [src/quint-ir.ts](src/quint-ir.ts), [src/emit.ts](src/emit.ts) still couples definedness and enumeration across four overlapping `TExpr` traversals (`emitExpr`, `candidateGuard`, `extractIntDomain`/`extractCollectionDomain`, and `extractResultDomain`). That coupling causes five concrete soundness and cross-backend bugs on `main` (`287c9ec`):
-
-1. **Quantifier enumeration can hide an earlier partial operation.** Reproduced on `main`:
-   ```ts
-   export function check(xs: number[]): boolean {
-     //@ ensures \result ==> forall(i, xs[i] > 0 && 0 <= i && i < xs.length ==> xs[i] < 10)
-     return false;
-   }
-   ```
-   Both Quint simulators return `check_valid([]) == Set(false, true)`. `extractIntDomain` skips `xs[i] > 0` and extracts the total domain `xs.indices()`, which is empty on `[]` — so neither the emitted quantifier nor its definedness check ever sees the out-of-bounds `xs[i]` that preceded the bounds.
-
-2. **Prefix factoring must check every conjunct it crosses.** In:
-   ```ts
-   forall(i, i !== skip && xs[0] > 0 && xs.length > 0 && i === firstOf(xs) ==> i > 0)
-   ```
-   `xs[0] > 0` cannot move ahead of `i !== skip` because it is partial; if `xs.length > 0` is factored past the unfactored `xs[0] > 0`, it short-circuits on `[]` and hides the out-of-bounds `xs[0]`.
-
-3. **Result enumeration and `_ensures` guarding are inconsistent.**
-   - `extractResultDomain` scans each `//@ ensures` clause independently, allowing a partial domain in a later clause (e.g. `//@ ensures xs.length > 0` followed by `//@ ensures \result === xs[0]`) to be hoisted past an earlier guard.
-   - `guardCandidates = resDom !== null || wantsCandidates` leaves `_ensures` unguarded for non-`_valid` functions — breaking hand-written `U.filter(r => fn_ensures(..., r))` callers and making `--candidates=fn` silently alter `fn_ensures`.
-   - `candidateGuard` only checks explicit `callee_requires`, missing implicit `nat` (`>= 0`) parameter bounds on callees.
-
-4. **Guarded disjunctions and upper-only `nat` bounds are overly restrictive.**
-   - Guarded domains like `(xs.length === 0 && \result === 0) || (xs.length > 0 && \result === firstOf(xs))` or `(xs.length > 0 && i === xs[0]) || i === 5` fail closed even though every branch has a safe guarded finite domain.
-   - Upper-only `nat` bounds (`forall(i: nat, i < xs.length ==> ...)` or `//@ type \result nat` with `//@ ensures \result <= n`) fail to enumerate even though `0` is intrinsic to `nat`.
-
-5. **Cross-backend Quint divergences on `/` `%` and `range`.**
-   - LemmaScript uses JS truncating signed `%` and `bigint /` (`JSRem` / `JSTruncDiv` in Dafny, `Int.tmod` / `Int.tdiv` in Lean). In Quint `0.32.0`, native `-5 / 2 == -2` and `-5 % 2 == -1` pass in the TypeScript and Rust simulators but **fail in TLC and Apalache** (which inherit TLA+'s floored/Euclidean semantics).
-   - `tryEmitRepeatList` emits `range(0, n).foldl(...)`. `range(i, j)` for `i > j` is UB in Quint and actively counts backwards in the TypeScript simulator (`Immutable.Range(0, -1)` yields `[0]`).
+1. **Definedness:** when is an expression safe to evaluate?
+2. **Enumeration:** which finite set `D` must Quint construct to evaluate it faithfully?
 
 ---
 
-## Two small algebras, one lowering pass
+## Why this is tricky: three concrete failure modes
 
-We replace the separate `emitExpr` / `candidateGuard` / `extract*Domain` traversals with two small, composable algebras built over `quint-ir.ts`:
+LemmaScript contracts are **ordered, short-circuit, and unbounded** (`A && B`
+never evaluates `B` when `A` is false). Quint is **set-based and finite**:
+`D.forall(...)`, `D.filter(...)`, and `D1.union(D2)` must *construct* the
+finite set `D` upfront before evaluating the body. Pulling `D` out of an
+ordered formula can break soundness in two distinct ways — **hiding an
+undefined read outside `D`**, or **crashing while constructing `D`**.
 
-| Layer | Responsibility | Output |
+### 1. Hiding an error outside `D` (quantifiers vs. `_valid`)
+
+Compare the same constraint `xs[i] > 0 && 0 <= i && i < xs.length` in two
+positions on `xs = []`:
+
+```ts
+// As a quantifier (MUST REJECT):
+//@ ensures \result ==> forall(i, xs[i] > 0 && 0 <= i && i < xs.length ==> xs[i] < 10)
+
+// As a result constraint (OK for _valid):
+//@ ensures xs[\result] > 0
+//@ ensures 0 <= \result && \result < xs.length
+```
+
+- **In the quantifier:** for any integer `i`, LemmaScript evaluates `xs[i] > 0`
+  *before* `0 <= i && i < xs.length`, so on `xs = []` every `i` hits an
+  out-of-bounds read. If we skip `xs[i] > 0` and extract `D = xs.indices() = Set()`,
+  Quint evaluates `Set().forall(...)` as vacuously `true` — returning
+  `check_valid([]) == Set(false, true)` and hiding the out-of-bounds read
+  (reproduced on `main` `287c9ec`). **We must reject this quantifier.**
+- **In `_valid`:** extracting `D = xs.indices() = Set()` *is* sound. No
+  integer outside `[0, xs.length)` could satisfy the second clause anyway, and
+  `_valid` filters every candidate in `D` through the complete ordered
+  `_ensures`. On `xs = []`, `_valid([])` returns `Set()`, admitting nothing.
+
+### 2. Jumping a guard over a partial conjunct (prefix factoring)
+
+```ts
+//@ ensures \result ==> forall(i, i !== skip && xs[0] > 0 && xs.length > 0 && i === firstOf(xs) ==> i > 0)
+```
+
+`xs[0] > 0` cannot move ahead of `i !== skip` because it is partial. If the
+later `xs.length > 0` moves ahead of `xs[0] > 0` into the quantifier prefix,
+then on `xs = []` the prefix `xs.length > 0` short-circuits to `false` and
+never evaluates `xs[0] > 0` — hiding an out-of-bounds read. Moving a later
+binder-free conjunct forward is only sound when both it and **every** conjunct
+it crosses (including previously unfactored binder-free conjuncts) are total.
+
+### 3. Crashing while constructing a speculative union branch
+
+```ts
+//@ ensures \result === 0 || (flag && \result === xs[0])
+```
+
+On `(xs = [], flag = true)`, `\result = 0` satisfies the first branch and
+short-circuits `||`, so `xs[0]` is never read and `0` is a valid answer. Yet
+`flag` is total and `true`, so constructing
+`Set(0).union(if (flag) Set(xs[0]) else Set())` evaluates `xs[0]` and crashes
+(reproduced in both Quint simulators). A total prefix alone does not justify
+evaluating a partial domain inside a union.
+
+---
+
+## Two obligations
+
+Assume well-typed inputs satisfying the function's preconditions and fixed
+interpretations that respect their contracts. A speculative candidate result
+may still make a postcondition undefined.
+
+| Consumer | What a finite set `D` must guarantee | On failure |
 |---|---|---|
-| **Definedness** | Single-pass expression lowering with ordered McCarthy well-formedness guards and cross-backend truncating arithmetic. | `LoweredExpr` |
-| **Enumeration** | Finite-domain extraction obeying distinct obligations for result oracles vs. quantifiers, reusing already-lowered `LoweredExpr`s. | `DomainPlan` |
+| `f_valid(x)` | Every admissible result belongs to `D`. Filter `D` by the result type (`>= 0` for `nat`) and the full ordered `f_ensures(x, r)`. | Omit `f_valid` (keep `f_ensures`). |
+| `forall(v, G ==> P)` and `exists(v, G)` | For every value of `v`'s source type outside `D`, `G` must be **defined and false**. Preserve ordered evaluation inside `D`. | Emit a strict error diagnostic. |
+
+In both cases, constructing `D` itself must never crash whenever it is evaluated.
 
 ---
 
-### 1. Definedness algebra (`LoweredExpr`)
+## 1. Definedness algebra (`src/definedness.ts`)
 
-Lowering takes an expression `e` and an immutable tracking context `{ untrusted: ReadonlySet<string>, controlDep: boolean }` and returns a single `LoweredExpr`:
+Lower each `TExpr` **once** per lexical scope and evaluation context
+`ctx = { untrusted: ReadonlySet<string>, controlDep: boolean }`, returning a
+`LoweredExpr` that is reused for the value, its definedness guard, and any
+extracted domain (keeping binder identities distinct between `_ensures` and
+`_valid`):
 
 ```ts
 export interface LoweredExpr {
   readonly expr: QExpr;      // lowered Quint IR expression
-  readonly wf: QExpr | null; // ordered definedness predicate for untrusted/control-dep partial ops
-  readonly isTotal: boolean; // true iff `e` contains NO partial ops anywhere (even input-only)
+  readonly wf: QExpr | null; // ordered McCarthy guard under `ctx`
+  readonly isTotal: boolean; // conservative syntactic totality (false if ANY partial op appears)
   readonly untrusted: boolean; // true iff `e` depends on any binder in `ctx.untrusted`
 }
 ```
 
-**Compositional rules (left-to-right short-circuit logic):**
+The same lowering pass runs in three contexts:
+- **Trusted** (`untrusted: ∅, controlDep: false`): `requires`, pure helpers, folds — emits no guards.
+- **Speculative** (`untrusted: {"\\result"}, controlDep: false`): **always** used for `_ensures`.
+- **Full** (`untrusted: ∅, controlDep: true`): used when constructing speculative `_valid` domain branches (recording any extra `callee_requires` dependencies on `_valid`, never polluting `_ensures`).
 
-- **Atoms (`var`, `num`, `bigint`, `bool`, `str`):** `wf = null`, `isTotal = true`, `untrusted = (kind === "var" && ctx.untrusted.has(name))`.
-- **Eager operators** (`+`, `-`, `*`, `===`, `!==`, `<`, `<=`, `>`, `>=`, **`<==>` (`iff`)**, `!`, unary `-`, record/array literals, `in`, `set.has`, `map.has`, `map.keys`, `array.includes`, record/union field projections):
-  Lower all subexpressions under `ctx`; `wf = and(wf_1, ..., wf_k)`; `isTotal = all total`; `untrusted = any untrusted`. Keeping `iff` eager matches both Quint evaluators.
-- **Short-circuit binary operators (`&&`, `||`, `==>`):**
-  Lower `left` under `ctx`; lower `right` under `rCtx = { ...ctx, controlDep: ctx.controlDep || left.untrusted }`.
-  `wf = and(left.wf, right.wf ? (op === "||" ? (left.expr or right.wf) : (left.expr implies right.wf)) : null)`.
-- **Conditional (`c ? t : e`):**
-  Lower `c` under `ctx`; lower `t`, `e` under `bCtx = { ...ctx, controlDep: ctx.controlDep || c.untrusted }`.
-  `wf = and(c.wf, (t.wf || e.wf) ? if (c.expr) (t.wf ?? true) else (e.wf ?? true) : null)`.
-- **Partial operations** (all set `isTotal = false`; contribute their precondition to `wf` iff `ctx.controlDep` or an operand is `untrusted`):
+### Compositional rules
+
+- **Children before parent:**
+  - Eager ops (`+`, `-`, `*`, comparisons, `<==>` (`iff`), unary ops, literals,
+    projections, `in`, `set.has`, `map.has`, `map.keys`, `array.includes`):
+    lower all children under `ctx`; `wf = and(wf_1, ..., wf_k)`. Keeping `iff`
+    eager matches both Quint evaluators.
+  - Short-circuit binary ops (`&&`, `==>`, `||`): lower `left` under `ctx`,
+    then `right` under `controlDep || left.untrusted`. Guard `right.wf` by
+    `left.expr implies right.wf` (for `&&`, `==>`) or `left.expr or right.wf`
+    (for `||`).
+  - Conditional (`c ? t : e`): lower `t`, `e` under `controlDep || c.untrusted`;
+    guard by `if (c.expr) (t.wf ?? true) else (e.wf ?? true)`.
+- **Partial operations** (all set `isTotal = false`; guard fires iff
+  `ctx.controlDep` or an operand is `untrusted`):
   - `arr[i]` → `(0 <= i) and (i < arr.length())`
   - `m.get(k)` → `(k).in(m.keys())`
   - `a / b`, `a % b` → `b != 0`
-  - `callee(a_1, ..., a_k)` →
-    1. Implicit `nat` parameter checks (`0 <= a_j` for each parameter `p_j: nat`, and recursively for `nat` fields in structured parameters where needed), **before**
-    2. `callee_requires(model_..., a_1, ..., a_k)` when `callee` has `requires`.
-
-**Always guard `_ensures`:**
-Every `fn_ensures` lowers each clause under `{ untrusted: new Set(["\\result"]), controlDep: false }` and emits `wf ? (wf and clause) : clause` — **unconditionally**, regardless of whether `fn_valid` or `--candidates=fn` is requested. Unconditional input-only subexpressions (like `firstIsPos`'s `readAt(xs, 0)`) remain untouched (`wf = null`); candidate-dependent and control-dependent partial ops are always guarded, making `fn_ensures` total on speculative candidates and invariant to `--candidates`.
-
-**Truncating signed `/` and `%`:**
-Real division (`ty.kind === "real"`) remains rejected. Integer `/` and `%` lower to pure module-local helpers mirroring LemmaScript's `JSTruncDiv` and `JSRem` (emitted on demand with collision-free names only when `/` or `%` appears in the module):
-
-```quint
-pure def __lsq_truncDiv(a: int, b: int): int = {
-  val q = (if (a < 0) (-a) else a) / (if (b < 0) (-b) else b)
-  if ((a < 0) != (b < 0)) (-q) else q
-}
-
-pure def __lsq_truncMod(a: int, b: int): int = {
-  val r = (if (a < 0) (-a) else a) % (if (b < 0) (-b) else b)
-  if (a < 0) (-r) else r
-}
-```
-
-Because both operands passed to Quint's native `/` and `%` are non-negative (with positive divisor under `b != 0`), TypeScript, Rust, TLC, and Apalache all agree on every signed input (`-5 / 2 == -2`, `-5 % 2 == -1`, `5 / -2 == -2`, `5 % -2 == 1`, `-5 / -2 == 2`, `-5 % -2 == -1`).
-
-**Safe structural folds:**
-`tryEmitRepeatList` emits `(if (n <= 0) [] else range(0, n).foldl([], ...))`, eliminating the `range(0, n)` UB when `n < 0`.
+  - `callee(a_1, ..., a_k)` → once the call is speculative
+    (`ctx.controlDep || any a_j.untrusted`), check in order:
+    1. argument definedness (`a_j.wf`),
+    2. **all** implicit `nat` parameter constraints of `callee` (recursively
+       through records, tuples, unions, aliases, and collections),
+    3. explicit `callee_requires(model_..., a_1, ..., a_k)` when `callee` has
+       `requires`.
+    Unconditional input-only calls (e.g. `firstIsPos`'s `readAt(xs, 0)`) remain
+    untouched under input assumptions.
+- **Always guard `_ensures` as one ordered conjunction:**
+  Thread `controlDep` left-to-right across `//@ ensures` clauses `E_0, ..., E_{m-1}`
+  and emit each clause `k` as `wf_k ? (wf_k and (E_k)) : (E_k)`. Because Quint
+  `and` is lazy, this is evaluation-equivalent to `wf(E) and E` while evaluating
+  each `E_k` once and keeping the 1-to-1 clause layout used by `mutate.ts`.
+  Whether `_valid` or `--candidates` is requested has **zero** effect on `_ensures`.
 
 ---
 
-### 2. Enumeration algebra (`DomainPlan`)
+## 2. Enumeration algebra (`src/enumeration.ts`)
 
-Finite-domain extraction produces a `DomainPlan` whose `prefix` and `domain` are **already-lowered `LoweredExpr`s** — eliminating `domainSources: TExpr[]` and ensuring every subexpression is lowered once:
+Domain planning consumes a conjunction or disjunction and produces a `DomainPlan`
+whose `prefix` and `domain` are already-lowered `LoweredExpr`s (no second
+traversal over `domainSources`):
 
 ```ts
 export interface DomainPlan {
-  /** Already-lowered v-free guards factored ahead of domain construction (in order). */
-  readonly prefix: readonly LoweredExpr[];
-  /** Already-lowered finite Set[T] domain for v, safe to evaluate under `prefix`. */
-  readonly domain: LoweredExpr;
-  /** Remaining unabsorbed conjuncts in original relative order, to be lowered in v's scope. */
-  readonly residual: readonly TExpr[];
+  readonly prefix: readonly LoweredExpr[]; // v-free guards factored ahead of domain (in order)
+  readonly domain: LoweredExpr;            // finite Set[T] for v, safe under `prefix`
+  readonly residual: readonly TExpr[];     // unabsorbed conjuncts in original relative order
+  readonly nonNegativeGuaranteed: boolean; // true for `xs.indices()` or `0.to(...)`
 }
 ```
 
-#### Prefix factoring law (shared by both obligations)
+### Prefix factoring and scanning
 
-Given conjuncts `c_0, ..., c_{m-1}` for bound variable `v`:
+1. **Prefix factoring:** leading `v`-free conjuncts move to `prefix` in order
+   (even if partial, since they cross nothing). Once any conjunct stays
+   unfactored, a later `v`-free conjunct moves to `prefix` only if both it and
+   **every** unfactored conjunct crossed so far are syntactically total.
+2. **Domain scan:** scan the remaining conjuncts `r_0, ..., r_{p-1}` left-to-right
+   for a point equality (`v === E`), collection membership (`v in C` / `.has` /
+   `.includes`), a finite disjunction cover, or a complete `[lo, hi]` interval,
+   stopping at the first safe cover.
+3. **Intrinsic `nat` zero:** for `v: nat`, the first upper bound (`v < hi`,
+   `v <= hi`, `v + k <= hi`) immediately completes `[0, hi]` if no lower bound
+   has been seen yet (`v < xs.length` emits `xs.indices()`, `v <= n` emits
+   `0.to(n)`). Intersect every domain with `v >= 0` (eliding the filter when
+   `nonNegativeGuaranteed` is true).
 
-- While no conjunct has been left unfactored (`unfactored` is empty), any leading `v`-free conjunct `c_k` (even non-total, such as `m.has(k)` followed by `m.get(k) > 0`) moves directly into `prefix` in its original order — it crosses nothing.
-- Once `unfactored` is non-empty, a later `v`-free conjunct `c_k` may move to `prefix` **only if**:
-  1. `c_k` is syntactically total (`isTotalExpr(c_k)`), **and**
-  2. **every** conjunct currently in `unfactored` — both `v`-dependent conjuncts and previously unfactored `v`-free conjuncts — is syntactically total.
+### Two separate positional checks
 
-As soon as any non-total conjunct enters `unfactored`, prefix factoring stops. This rejects Counterexample #2 (`i !== skip && xs[0] > 0 && xs.length > 0 && ...`) while still factoring `xs.length > 0` past total `0 <= i` or `i !== skip`.
+1. **Construction safety (per partial source at index `k`):** consider **all**
+   prior conjuncts `r_0 .. r_{k-1}`, including earlier endpoints. A partial
+   source may lift past them only if `k = 0`, or `k = 1` and `r_0` is a single
+   total one-sided bound that some value of `v`'s type always satisfies
+   (`lo <= v` / `lo < v` for `int`/`nat`; `v <= hi` / `v < hi` for `int` only,
+   since `i < 0` excludes every `nat`).
+   - *Example:* for `i: nat` in `i < n && xs[0] <= i`, `i < n` already
+     completes `[0, n)` and leaves `xs[0] <= i` residual, so `n = 0` never
+     reads `xs[0]`.
+2. **Excluded-value definedness (quantifiers only, up to `maxIdx`):** every
+   *residual* (unchosen) conjunct before the last selected bound must be total.
+   - *Example:* in `xs.length > 0 && xs[0] <= i && i !== skip && i < n`,
+     `xs.length > 0` factors to `prefix`, guarded `xs[0] <= i` stays at index 0
+     (chosen), and only the total upper bound `i < n` crosses total `i !== skip`.
 
-#### Two distinct correctness obligations
+### Quantifier definedness rule
 
-After prefix factoring yields `prefix` and remaining conjuncts `r_0, ..., r_{p-1}`, scanning `r` left-to-right stops as soon as a point equality (`v === E`), collection membership (`v in C`), or complete `[lo, hi]` interval is found. Let `D_idx` be the chosen domain conjunct indices, `maxIdx = max(D_idx)`, and `crossed = { r_j | j < maxIdx, j ∉ D_idx }`.
+For prefix `P`, domain `D`, and remaining body `B` (residual conjuncts plus
+`forall`'s conclusion), **both** `forall` and `exists` use the same universal
+definedness rule:
 
-| | Obligation 1: Result enumeration (`_valid`) | Obligation 2: Quantifier enumeration (`forall` / `exists`) |
-|---|---|---|
-| **Goal** | `domain` covers every admissible result of `fn_ensures(x, r)`. | Restricting to `domain` preserves both truth value **and definedness** over all `v : T`. |
-| **Domain safety (non-total `E` in `domain`)** | Allowed only if `crossed` is empty, or `crossed` is a single provably-satisfiable total one-sided integer bound (`lo <= v` / `lo < v` for `int`/`nat`; `v <= hi` / `v < hi` for `int`). | Same as `_valid`. |
-| **Excluded-value definedness (`crossed`)** | Not required for total `domain`: `_valid` filters every candidate through the complete, ordered, guarded `fn_ensures`, and excluded values cannot satisfy the total bound anyway. | **Every conjunct in `crossed` MUST be syntactically total.** If any partial op precedes a chosen domain bound (`xs[i] > 0 && 0 <= i && i < xs.length`, or `0 <= i && xs[i] > 0 && i < xs.length`), reject extraction and fail closed. |
-| **On failure** | Omit `<fn>_valid` (keep `<fn>_ensures`). | Emit a strict error diagnostic (fail closed). |
+```text
+wf(P) and (P implies (wf(D) and D.forall(v => wf(B(v)))))
+```
 
-**Why the two obligations diverge on Counterexample #1:**
-- In `//@ ensures xs[\result] > 0` / `//@ ensures 0 <= \result && \result < xs.length`, excluding `r ∉ xs.indices()` from `_valid` is sound: no `r` outside `[0, xs.length)` can satisfy the second clause, and `fn_valid` filters every candidate in `xs.indices()` through the complete ordered `fn_ensures`. On `[]`, `fn_valid([]) == Set()` (admitting nothing).
-- In `forall(i, xs[i] > 0 && 0 <= i && i < xs.length ==> xs[i] < 10)`, excluding `i ∉ xs.indices()` turns `xs[i] > 0` into vacuous `true` on `[]`, hiding an out-of-bounds read on every integer `i`. Obligation 2 therefore forbids crossing any non-total conjunct before a domain bound.
+- Definedness is **universal** even for `exists`.
+- Inside `D`, earlier residual conjuncts control later residual conjuncts and
+  (for `forall`) the conclusion.
+- A candidate-dependent domain (`D.untrusted`) introduces `controlDep` into
+  `B(v)` even when `B` never mentions `v`.
+  - *Example:* in `forall(i, 0 <= i && i < \result ==> xs[0] > 0)` on `xs = []`,
+    `D = 0.to(r - 1)` is `Set()` at `r = 0` (accepts `r = 0` without reading
+    `xs`) and `Set(0)` at `r = 1` (`wf(xs[0])` is `false`, rejecting `r = 1`
+    without reading `xs`).
 
-#### Guarded domains and disjunctions
+### Disjunctions (`B_1 || ... || B_k`)
 
-- **Guarded conjunctions:**
-  - In **quantifiers**, `prefix` wraps the quantifier directly: `prefix ==> domain.forall(...)` or `prefix && domain.exists(...)`, with `wf` guarded by `prefix`.
-  - In **`_valid`**, treating `//@ ensures` clauses `[E_0, ..., E_{m-1}]` as an ordered conjunction yields a `DomainPlan`; when `prefix` is non-empty, `_valid` emits `(if (prefix) domain else Set()).filter(...)` so a partial domain in a later clause (e.g. `//@ ensures xs.length > 0` followed by `//@ ensures \result === xs[0]`) is never evaluated when the earlier guard fails.
-- **Disjunctions (`B_1 || ... || B_k`):**
-  Every branch `B_j` is planned independently under the applicable obligation (Obligation 1 for `_valid`, Obligation 2 for quantifiers). Extraction succeeds iff **every** branch yields a safe finite domain:
-  - A branch with `domain_j.isTotal` is safe unconditionally (emitting `if (prefix_j) domain_j else Set()` if `prefix_j` is non-empty, or `domain_j` otherwise).
-  - A branch with non-total `domain_j` is safe in a disjunction iff `prefix_j` is **non-empty**, emitting `if (prefix_j) domain_j else Set()` (whose lowered `wf` is `prefix_j.wf and (prefix_j implies domain_j.wf)`).
-  - If any branch lacks a finite domain, has an unguarded non-total domain in a disjunction (e.g. `(xs.length === 0 && \result === 0) || \result === firstOf(xs)`), or violates Obligation 2 in a quantifier, fail closed.
-  - When all branches have empty `residual`, the union `D_1.union(...).union(D_k)` is exact; if any branch has a non-empty `residual`, the original disjunction is preserved as the residual predicate.
+A union evaluates every operand, whereas `||` may short-circuit an entire branch.
 
-#### Intrinsic `nat` bounds
-
-For any binder or result with `ty.kind === "nat"`:
-- `0` is intrinsic to `nat`. If an upper bound (`v < hi`, `v <= hi`, `v + k <= hi`) is discovered without an explicit lower bound, default `lo = 0` (`v < xs.length` lowers directly to `xs.indices()`, `v <= n` to `0.to(n)`).
-- When a discovered domain can contain negative integers (explicit lower bound like `-1 <= v`, point equality `v === x`, collection membership `v in s`, or union of branches), filter out negative values (`_nat >= 0` on quantifiers; `(0 <= _r) and fn_ensures(...)` on `_valid`).
+- **Results (`_valid`):**
+  - Prefer an unconditional total cover whenever a branch's domain `D` is total
+    (leaving unnecessary branch tests in `_ensures`).
+    *Example:* `r === 0 || (xs[0] > 0 && r === 1)` uses `{0, 1}` and lets the
+    ordered `_ensures` filter return `{0}` on `[]`.
+  - For a guarded conjunction or disjunction branch with a non-empty prefix `P`
+    and partial domain `D`, lower under full definedness (`controlDep: true`)
+    and emit `if (wf(P) and P and wf(D)) D else Set()` in that order. On
+    failure, only that branch contributes `Set()`.
+    *Example:* `r === 0 || (flag && r === xs[0])` returns `{0}` on `([], true)`
+    without crashing, and `//@ ensures xs.length > 0` followed by
+    `//@ ensures \result === xs[0]` returns `Set()` on `[]`.
+  - Keep declining unguarded partial disjunction branches (`P` empty) when no
+    independent safe cover is available (omit `_valid`).
+- **Quantifiers:**
+  - Every branch must have a safe domain *and* preserve defined falsity outside
+    the cover: require every branch's prefix `P` to be syntactically total (and
+    non-empty whenever `D` is partial, emitting `if (P) D else Set()` with
+    `wf = P implies wf(D)`).
+  - Retain the original disjunction as `residual` unless every branch is exact
+    (empty residual). An undefined branch cannot silently become `Set()`; if
+    these obligations cannot be established, fail closed with an error.
 
 ---
 
-## Verification properties
+## 3. Cross-backend arithmetic and safe folds
 
-Implementation must be validated with Quint-executed regression tests covering:
-1. **Obligation 2 counterexamples:** `xs[i] > 0 && 0 <= i && i < xs.length`, `0 <= i && xs[i] > 0 && i < xs.length`, and prefix factoring blocked by an unfactored partial conjunct (`i !== skip && xs[0] > 0 && xs.length > 0 && i === firstOf(xs)`) all fail closed.
-2. **Obligation 1 vs. 2 contrast:** multi-clause guarded `_valid` (`//@ ensures xs.length > 0` / `//@ ensures \result === xs[0]`) and guarded disjunctions (`guardedChoice_valid`, `(xs.length > 0 && i === xs[0]) || i === 5`) emit and evaluate cleanly on empty and non-empty inputs; unguarded partial disjunction branches fail closed.
-3. **Always-guarded `_ensures` + `nat` callee guards + safe `repeatVal`:** non-`_valid` record/list `_ensures` reject out-of-bounds candidates without crashing; `_ensures` is identical with or without `--candidates`; `nat` parameter checks fire before `callee_requires`; `repeatVal(-1, v) == []`.
-4. **Upper-only `nat` bounds:** `forall(i: nat, i < xs.length ==> ...)`, `exists(i: nat, i <= n && ...)`, and `//@ type \result nat` with `//@ ensures \result <= n` enumerate cleanly without negative values.
-5. **Cross-backend truncating `/` and `%`:** all four sign combinations (`±5 / ±2`, `±5 % ±2`, plus `0`) match JS/LemmaScript semantics in Quint TS, Rust, TLC, and Apalache.
-6. **Existing suite + case studies:** all existing unit/differential/hygiene/mutation tests and Folio, Quintet, Baton, and Runoff pass cleanly.
+- **Truncating signed `/` and `%`:** LemmaScript uses JS truncating signed `%`
+  and `bigint /` (`JSRem` / `JSTruncDiv` in Dafny, `Int.tmod` / `Int.tdiv` in
+  Lean). In Quint `0.32.0`, native `-5 / 2 == -2` and `-5 % 2 == -1` pass in
+  TypeScript and Rust but **fail in TLC and Apalache**. Real division remains
+  rejected; integer `/` and `%` lower to collision-free module-local helpers
+  emitted on demand (and preserved whenever a frozen `--candidates` universe
+  references them):
+  ```quint
+  pure def __lsq_truncDiv(a: int, b: int): int = {
+    val q = (if (a < 0) (-a) else a) / (if (b < 0) (-b) else b)
+    if ((a < 0) != (b < 0)) (-q) else q
+  }
+
+  pure def __lsq_truncMod(a: int, b: int): int = {
+    val r = (if (a < 0) (-a) else a) % (if (b < 0) (-b) else b)
+    if (a < 0) (-r) else r
+  }
+  ```
+- **Safe `repeatList` fold:** `tryEmitRepeatList` emits
+  `if (n <= 0) [] else range(0, n).foldl([], ...)` because `range(0, n)` for
+  `n < 0` is Quint UB and counts backwards (`[0]`) in Quint's TS simulator.
+
+---
+
+## Verification checks
+
+1. **Obligation 2 rejections:** `xs[i] > 0 && 0 <= i && i < xs.length`,
+   `0 <= i && xs[i] > 0 && i < xs.length`, prefix crossing unfactored partial
+   `i !== skip && xs[0] > 0 && xs.length > 0 && i === firstOf(xs)`, and
+   quantifier disjunction with non-total branch prefix
+   `i === 5 || (xs[0] > 0 && 0 <= i && i < xs.length)` all fail closed.
+2. **Obligation 1 vs. 2 and disjunctions:** multi-clause guarded `_valid`,
+   `r === 0 || (flag && r === xs[0])` on `([], true)` → `Set(0)`,
+   `r === 0 || (xs[0] > 0 && r === 1)` on `[]` → `Set(0)`,
+   `guardedChoice_valid`, `(xs.length > 0 && i === xs[0]) || i === 5`, and
+   `xs.length > 0 && xs[0] <= i && i !== skip && i < n` execute cleanly;
+   unguarded partial disjunction branches still fail closed.
+3. **Definedness invariants:** `_ensures` is byte-identical with and without
+   `--candidates`; non-`_valid` record/list `_ensures` safely reject bad
+   candidates; cross-clause control dependence (`\result` then `xs[0] > 0`);
+   speculative call with mixed trusted/untrusted arguments checks all `nat`
+   params before `callee_requires` while input-only `firstIsPos` stays untouched;
+   `forall(i, 0 <= i && i < \result ==> xs[0] > 0)` on `[]` accepts `0` and
+   rejects `1` without reading `xs`; `repeatVal(-1, v) == []`.
+4. **Intrinsic `nat` bounds:** upper-only `nat` bounds in quantifiers and
+   `_valid`, plus `i: nat` in `i < n && xs[0] <= i` at `n = 0` on `[]`.
+5. **Cross-backend `/` and `%`:** all sign combinations (`±5 / ±2`, `±5 % ±2`,
+   `0`, plus frozen `--candidates` universe using `%`) verified on TypeScript,
+   Rust, TLC, and Apalache.
+6. **Existing suite + case studies:** differential, hygiene, interpretation,
+   candidate, mutation, and Folio / Quintet / Baton / Runoff pass cleanly
+   (updating obsolete rejection assertions where guarded disjunctions are now
+   intentionally supported).
