@@ -1,0 +1,728 @@
+import { test, type TestContext } from "node:test";
+import assert from "node:assert/strict";
+import { execFileSync, spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { emitQuint, emitQuintFile, loadTypedInfo, mutateContracts, QuintEmitError } from "../src/index.js";
+import { TRUSTED_CTX, loweredAtom } from "../src/definedness.js";
+import { factorPrefix, planQuantifierDomain, planResultDomain, type EnumerationOps } from "../src/enumeration.js";
+import { BinderFactory, qGlobal, qInt, qMethod, qBinop, type QExpr } from "../src/quint-ir.js";
+import type { TExpr } from "../src/typed-info.js";
+
+function hasQuint(): boolean {
+  return spawnSync("quint", ["--version"]).status === 0;
+}
+
+function fixture(t: TestContext, source: string) {
+  const cwd = mkdtempSync(path.join(tmpdir(), "lq-def-"));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const src = path.join(cwd, "item.ts");
+  writeFileSync(src, "//@ backend dafny\n" + source);
+  return { cwd, src };
+}
+
+function runQuintCheck(
+  t: TestContext,
+  source: string,
+  checks: string,
+  opts?: { backends?: ("typescript" | "rust")[] },
+): string {
+  const { cwd, src } = fixture(t, source);
+  const qnt = emitQuintFile(loadTypedInfo(src, { bodies: true }), "item.ts");
+  if (!hasQuint()) {
+    t.skip("Quint unavailable");
+    return qnt;
+  }
+  writeFileSync(path.join(cwd, "item.contracts.qnt"), qnt);
+  writeFileSync(
+    path.join(cwd, "probe.qnt"),
+    `module probe {\n  import item_contracts.* from "./item.contracts"\n${checks}\n}\n`,
+  );
+  for (const backend of opts?.backends ?? ["typescript"]) {
+    const res = spawnSync("quint", ["test", "probe.qnt", `--backend=${backend}`, "--seed=0x42"], {
+      cwd,
+      encoding: "utf8",
+    });
+    if (backend === "rust" && res.status !== 0 && /rust|not installed|failed to download/i.test(res.stderr + res.stdout)) {
+      continue;
+    }
+    assert.equal(res.status, 0, `quint test (${backend}) failed:\n${res.stdout}\n${res.stderr}`);
+  }
+  return qnt;
+}
+
+// ── 1. Direct algebra unit tests ────────────────────────────
+
+test("enumeration algebra reuses already-lowered expressions without re-traversing bounds", () => {
+  const binders = new BinderFactory();
+  const loweredNodes: TExpr[] = [];
+  const xsVar: TExpr = { kind: "var", name: "xs", ty: { kind: "array", elem: { kind: "int" } } };
+  const xsLen: TExpr = { kind: "field", obj: xsVar, field: "length", ty: { kind: "int" } };
+  const zero: TExpr = { kind: "num", value: 0, ty: { kind: "int" } };
+  const iVar: TExpr = { kind: "var", name: "i", ty: { kind: "int" } };
+
+  const mentionsVar = (e: TExpr, v: string): boolean => {
+    if (e.kind === "var") return e.name === v;
+    if (e.kind === "binop") return mentionsVar(e.left as TExpr, v) || mentionsVar(e.right as TExpr, v);
+    if (e.kind === "field") return mentionsVar(e.obj as TExpr, v);
+    return false;
+  };
+
+  const lowerMock = (e: TExpr): ReturnType<EnumerationOps["lower"]> => {
+    loweredNodes.push(e);
+    if (e.kind === "var") return loweredAtom(qGlobal(e.name as string));
+    if (e.kind === "num") return loweredAtom(qInt(String(e.value)));
+    if (e.kind === "field" && e.field === "length") {
+      const o = lowerMock(e.obj as TExpr);
+      return { ...o, expr: qMethod(o.expr, "length", []) };
+    }
+    if (e.kind === "binop") {
+      const l = lowerMock(e.left as TExpr);
+      const r = lowerMock(e.right as TExpr);
+      return { expr: qBinop(e.op as string, l.expr, r.expr), wf: null, isTotal: true, untrusted: false };
+    }
+    throw new Error(`unexpected mock expr ${e.kind}`);
+  };
+
+  const ops: EnumerationOps = { lower: lowerMock, mentionsVar, binders };
+  const guard: TExpr = {
+    kind: "binop",
+    op: "&&",
+    left: { kind: "binop", op: "<=", left: zero, right: iVar, ty: { kind: "bool" } },
+    right: { kind: "binop", op: "<", left: iVar, right: xsLen, ty: { kind: "bool" } },
+    ty: { kind: "bool" },
+  };
+
+  const plan = planQuantifierDomain("i", { kind: "int" }, guard, TRUSTED_CTX, ops);
+  assert.ok(plan);
+  assert.equal(plan.nonNegativeGuaranteed, true);
+  assert.deepEqual(plan.residual, []);
+  // `zero` lowered once, `xsVar` lowered once (NOT twice via xsLen + xsVar!).
+  assert.equal(loweredNodes.filter(n => n === zero).length, 1);
+  assert.equal(loweredNodes.filter(n => n === xsVar).length, 1);
+  assert.equal(loweredNodes.filter(n => n === xsLen).length, 0);
+
+  // Prefix factoring law: unfactored partial binder-free conjunct blocks later total factoring.
+  const xsIdx: TExpr = { kind: "index", obj: xsVar, idx: zero, ty: { kind: "int" } };
+  const c0: TExpr = { kind: "binop", op: "!==", left: iVar, right: zero, ty: { kind: "bool" } };
+  const c1: TExpr = { kind: "binop", op: ">", left: xsIdx, right: zero, ty: { kind: "bool" } };
+  const c2: TExpr = { kind: "binop", op: ">", left: xsLen, right: zero, ty: { kind: "bool" } };
+  const factored = factorPrefix("i", [c0, c1, c2], mentionsVar);
+  assert.deepEqual(factored.prefixExprs, []);
+  assert.deepEqual(factored.rest, [c0, c1, c2]);
+
+  // Leading partial conjuncts cross nothing and move into prefix in order.
+  const leading = factorPrefix("i", [c2, c1, c0], mentionsVar);
+  assert.deepEqual(leading.prefixExprs, [c2, c1]);
+  assert.deepEqual(leading.rest, [c0]);
+
+  // Result domain for bool returns Set(true, false) without calling ops.lower.
+  loweredNodes.length = 0;
+  const boolDom = planResultDomain({ kind: "bool" }, [], ops);
+  assert.ok(boolDom);
+  assert.equal(loweredNodes.length, 0);
+  const _checkQExpr: QExpr = boolDom.expr;
+  assert.equal(_checkQExpr.kind, "call");
+});
+
+// ── 2. Obligation 2 fail-closed rejections ──────────────────
+
+test("Obligation 2 rejects quantifiers that skip partial operations or cross partial prefixes/disjunctions", t => {
+  const cases: { name: string; source: string }[] = [
+    {
+      name: "partial array read before both bounds (main 287c9ec bug)",
+      source: String.raw`
+export function check(xs: number[]): boolean {
+  //@ ensures \result ==> forall(i, xs[i] > 0 && 0 <= i && i < xs.length ==> xs[i] < 10)
+  return false;
+}
+`,
+    },
+    {
+      name: "partial array read between lower and upper bounds",
+      source: String.raw`
+export function check(xs: number[]): boolean {
+  //@ ensures \result ==> forall(i, 0 <= i && xs[i] > 0 && i < xs.length ==> xs[i] < 10)
+  return false;
+}
+`,
+    },
+    {
+      name: "prefix factoring blocked by unfactored partial binder-free conjunct",
+      source: String.raw`
+export function firstOf(xs: number[]): number {
+  //@ requires xs.length > 0
+  //@ ensures \result === xs[0]
+  return xs[0];
+}
+export function check(xs: number[], skip: number): boolean {
+  //@ ensures \result ==> forall(i, i !== skip && xs[0] > 0 && xs.length > 0 && i === firstOf(xs) ==> i > 0)
+  return false;
+}
+`,
+    },
+    {
+      name: "partial domain in non-bool quantifier disjunction",
+      source: String.raw`
+export function check(xs: number[]): boolean {
+  //@ ensures \result ==> forall(i, (xs.length > 0 && i === xs[0]) || i === 5 ==> i >= 0)
+  return false;
+}
+`,
+    },
+    {
+      name: "non-total branch prefix in quantifier disjunction",
+      source: String.raw`
+export function check(xs: number[]): boolean {
+  //@ ensures \result ==> forall(i, i === 5 || (xs[0] > 0 && 0 <= i && i < xs.length) ==> i >= 0)
+  return false;
+}
+`,
+    },
+  ];
+
+  for (const c of cases) {
+    const { src } = fixture(t, c.source);
+    const res = emitQuint(loadTypedInfo(src, { bodies: true }), "item.ts");
+    assert.ok(
+      res.diagnostics.some(d => d.severity === "error" && d.fn === "check"),
+      `${c.name}: expected strict emission error`,
+    );
+    assert.ok(!res.emitted.oracles.includes("check"), `${c.name}: check_valid must not be emitted`);
+  }
+});
+
+// ── 3. Obligation 1 vs 2, Boolean binders, and Disjunctions ─
+
+test("Obligation 1 vs 2, Boolean binders, guarded _valid domains, and disjunctions execute cleanly", t => {
+  runQuintCheck(
+    t,
+    String.raw`
+export function firstOf(xs: number[]): number {
+  //@ requires xs.length > 0
+  //@ ensures \result === xs[0]
+  return xs[0];
+}
+
+// Obligation 1: partial read before total bounds is sound for _valid (filters through full ordered _ensures).
+export function findPos(xs: number[]): number {
+  //@ ensures xs[\result] > 0
+  //@ ensures 0 <= \result && \result < xs.length
+  return 0;
+}
+
+// Multi-clause guarded partial _valid domain.
+export function headIfNonEmpty(xs: number[]): number {
+  //@ ensures xs.length > 0
+  //@ ensures \result === xs[0]
+  return xs[0];
+}
+
+// Empty-prefix partial _valid domain (0 <= r && r === xs[0] -> Set() on []).
+export function nonNegHead(xs: number[]): number {
+  //@ ensures 0 <= \result && \result === xs[0]
+  return xs[0];
+}
+
+// Speculative union branch with total prefix flag (must not crash on ([], true)).
+export function flagOrHead(xs: number[], flag: boolean): number {
+  //@ ensures \result === 0 || (flag && \result === xs[0])
+  return 0;
+}
+
+// Total-cover disjunction (prefers {0, 1} and lets ordered _ensures return {0} on []).
+export function zeroOrOneIfPos(xs: number[]): number {
+  //@ ensures \result === 0 || (xs[0] > 0 && \result === 1)
+  return 0;
+}
+
+// Boolean quantifier binder enumerated directly over Set(true, false).
+export function boolDisj(flags: ReadonlySet<boolean>, flag: boolean, xs: boolean[]): boolean {
+  //@ ensures \result ==> exists(b: boolean, flags.has(b) || (flag && b === xs[0]))
+  return false;
+}
+
+export function boolForallBare(flag: boolean): boolean {
+  //@ ensures \result === forall(b: boolean, b || !b || flag)
+  return true;
+}
+
+// Guarded lower bound stays at index 0 while total upper bound crosses i !== skip.
+export function boundedFromHead(xs: number[], skip: number, n: number): boolean {
+  //@ ensures \result ==> forall(i, xs.length > 0 && xs[0] <= i && i !== skip && i < n ==> i >= 0)
+  return false;
+}
+`,
+    `
+  run obligation1Test =
+    findPos_valid([]) == Set() and
+    findPos_valid([0, 5, -1, 3]) == Set(1, 3)
+
+  run multiClauseGuardedTest =
+    headIfNonEmpty_valid([]) == Set() and
+    headIfNonEmpty_valid([7]) == Set(7)
+
+  run emptyPrefixPartialTest =
+    nonNegHead_valid([]) == Set() and
+    nonNegHead_valid([-2]) == Set() and
+    nonNegHead_valid([9]) == Set(9)
+
+  run flagOrHeadTest =
+    flagOrHead_valid([], true) == Set(0) and
+    flagOrHead_valid([], false) == Set(0) and
+    flagOrHead_valid([42], true) == Set(0, 42) and
+    flagOrHead_valid([42], false) == Set(0)
+
+  run zeroOrOneIfPosTest =
+    zeroOrOneIfPos_valid([]) == Set(0) and
+    zeroOrOneIfPos_valid([-1]) == Set(0) and
+    zeroOrOneIfPos_valid([5]) == Set(0, 1)
+
+  run boolBinderTest =
+    boolDisj_valid(Set(false, true), true, []) == Set(false, true) and
+    boolDisj_valid(Set(false), true, []) == Set(false) and
+    boolDisj_valid(Set(false), false, []) == Set(false, true) and
+    boolForallBare_valid(false) == Set(true)
+
+  run guardedLowerCrossSkipTest =
+    boundedFromHead_valid([], 3, 5) == Set(false, true) and
+    boundedFromHead_valid([2], 3, 5) == Set(false, true) and
+    boundedFromHead_valid([-1], 3, 5) == Set(false)
+`,
+    { backends: ["typescript", "rust"] },
+  );
+});
+
+test("speculative _valid branch threads model params of callee_requires without polluting input-only _ensures", t => {
+  const { cwd, src } = fixture(
+    t,
+    String.raw`
+export function threshold(): number {
+  //@ ensures 1 <= \result && \result <= 3
+  return 1;
+}
+export function readAbove(xs: number[], i: number): number {
+  //@ requires 0 <= i && i < xs.length && xs.length >= threshold()
+  //@ ensures \result === xs[i]
+  return xs[i];
+}
+export function inputOnly(xs: number[]): boolean {
+  //@ requires xs.length > 0
+  //@ ensures \result === (readAbove(xs, 0) > 0)
+  return readAbove(xs, 0) > 0;
+}
+export function guardedFirst(xs: number[]): number {
+  //@ ensures (xs.length > 0 && \result === readAbove(xs, 0)) || (xs.length === 0 && \result === 0)
+  return xs.length > 0 ? readAbove(xs, 0) : 0;
+}
+`,
+  );
+  const res = emitQuint(loadTypedInfo(src, { bodies: true }), "item.ts");
+  assert.deepEqual(res.diagnostics, []);
+  // Input-only `inputOnly_ensures` must NOT gain a spurious `model_threshold` parameter.
+  assert.equal(res.emitted.parameters.inputOnly_ensures, undefined);
+  // `guardedFirst_valid` uses `readAbove_requires` under full definedness, so it receives `model_threshold`.
+  assert.deepEqual(res.emitted.parameters.guardedFirst_valid, ["threshold"]);
+
+  if (!hasQuint()) {
+    t.skip("Quint unavailable");
+    return;
+  }
+  writeFileSync(path.join(cwd, "item.contracts.qnt"), res.code);
+  writeFileSync(
+    path.join(cwd, "probe.qnt"),
+    `module probe {
+  import item_contracts.* from "./item.contracts"
+  run modelThreadingTest =
+    guardedFirst_valid(2, []) == Set(0) and
+    guardedFirst_valid(2, [9]) == Set() and
+    guardedFirst_valid(2, [9, 10]) == Set(9) and
+    inputOnly_valid([5]) == Set(true)
+}
+`,
+  );
+  execFileSync("quint", ["test", "probe.qnt", "--backend=typescript", "--seed=0x42"], {
+    cwd,
+    stdio: "pipe",
+  });
+});
+
+// ── 4. Definedness invariants ───────────────────────────────
+
+test("always-guarded _ensures is invariant to --candidates and guards non-_valid contracts, nat params, control dep, and repeatVal", t => {
+  const recSrc = String.raw`
+export interface Pick {
+  ok: boolean;
+  idx: number;
+}
+export function pickSlot(xs: number[]): Pick {
+  //@ ensures \result.ok === (xs.length > 0)
+  //@ ensures \result.idx === 0
+  //@ ensures \result.ok ==> xs[\result.idx] > 0
+  return { ok: xs.length > 0, idx: 0 };
+}
+`;
+  const { src: recPath } = fixture(t, recSrc);
+  const typedRec = loadTypedInfo(recPath, { bodies: true });
+  const withoutCand = emitQuint(typedRec, "item.ts");
+  const withCand = emitQuint(typedRec, "item.ts", { candidates: ["pickSlot"] });
+  assert.deepEqual(withoutCand.diagnostics, []);
+  assert.deepEqual(withCand.diagnostics, []);
+
+  const extractEnsures = (code: string, name: string): string => {
+    const m = code.match(new RegExp(`  pure def ${name}_ensures\\([\\s\\S]*?\\n\\n`));
+    assert.ok(m, `missing ${name}_ensures`);
+    return m[0];
+  };
+  assert.equal(
+    extractEnsures(withoutCand.code, "pickSlot"),
+    extractEnsures(withCand.code, "pickSlot"),
+    "_ensures must be byte-identical with and without --candidates",
+  );
+
+  runQuintCheck(
+    t,
+    String.raw`
+export interface NatBox {
+  idx: number //@ type nat
+}
+export type NatAlias = number //@ type nat
+export type NatChoice =
+  | { tag: "none" }
+  | { tag: "some"; k: number /*@ type nat */ };
+
+export function wrapList(x: number): number[] {
+  //@ ensures \result[0] === x
+  return [x];
+}
+
+// Cross-clause control dependence: \result in clause 0 controls input-only xs[0] in clause 1.
+export function crossClause(xs: number[]): boolean {
+  //@ ensures \result
+  //@ ensures xs[0] > 0
+  return xs.length > 0 && xs[0] > 0;
+}
+
+// Mixed trusted + speculative arguments: callee checks ALL nat params (including x) before requires.
+export function readNat(xs: number[], a: number, b: number): number {
+  //@ type a nat
+  //@ requires a < xs.length && xs[a] > b
+  //@ ensures \result === xs[a]
+  return xs[a];
+}
+
+export function callMixed(xs: number[], x: number): number {
+  //@ ensures 0 <= \result && \result <= 2
+  //@ ensures readNat(xs, x, \result) > 0
+  return 0;
+}
+
+export function readBox(xs: number[], box: NatBox, extra: number): number {
+  //@ requires box.idx < xs.length && xs[box.idx] > extra
+  //@ ensures \result === xs[box.idx]
+  return xs[box.idx];
+}
+
+export function callBox(xs: number[], box: NatBox): number {
+  //@ ensures 0 <= \result && \result <= 1
+  //@ ensures readBox(xs, box, \result) > 0
+  return 0;
+}
+
+export function readArrNat(ns: number[], offset: number): number {
+  //@ type ns nat[]
+  //@ requires ns.length > 0
+  //@ ensures \result === ns[0] + offset
+  return ns[0] + offset;
+}
+
+export function callArrNat(ns: number[]): number {
+  //@ ensures 0 <= \result && \result <= 1
+  //@ ensures readArrNat(ns, \result) >= 0
+  return 0;
+}
+
+// Prefix + domain untrusted propagation into input-only quantifier body.
+export function prefixUntrusted(xs: number[]): boolean {
+  //@ ensures forall(i, \result && i === 0 ==> xs[0] > 0)
+  return false;
+}
+
+export function domainUntrusted(xs: number[]): number {
+  //@ ensures 0 <= \result && \result <= 2
+  //@ ensures forall(i, 0 <= i && i < \result ==> xs[0] > 0)
+  return 0;
+}
+
+// Safe repeatList fold on negative n (previously range(0, -1) yielded [0] in TS!).
+export function repeatVal(n: number, v: number): number[] {
+  //@ requires n >= 0
+  //@ decreases n
+  if (n === 0) return [];
+  return [v, ...repeatVal(n - 1, v)];
+}
+`,
+    `
+  run listEnsuresGuardedTest =
+    not(wrapList_ensures(1, [])) and
+    wrapList_ensures(1, [1]) and
+    not(wrapList_ensures(1, [2]))
+
+  run crossClauseControlDepTest =
+    crossClause_valid([]) == Set() and
+    crossClause_valid([5]) == Set(true) and
+    crossClause_valid([-1]) == Set()
+
+  run allNatParamsSpeculativeTest =
+    callMixed_valid([10], -1) == Set() and
+    callMixed_valid([10], 0) == Set(0, 1, 2) and
+    callBox_valid([10], { idx: -1 }) == Set() and
+    callBox_valid([10], { idx: 0 }) == Set(0, 1) and
+    callArrNat_valid([-5]) == Set() and
+    callArrNat_valid([5]) == Set(0, 1)
+
+  run quantifierControlPropagationTest =
+    prefixUntrusted_valid([]) == Set(false) and
+    prefixUntrusted_valid([3]) == Set(false, true) and
+    domainUntrusted_valid([]) == Set(0) and
+    domainUntrusted_valid([3]) == Set(0, 1, 2)
+
+  run safeRepeatValTest =
+    repeatVal(-1, 7) == [] and
+    repeatVal(-5, 7) == [] and
+    repeatVal(0, 7) == [] and
+    repeatVal(3, 7) == [7, 7, 7]
+`,
+    { backends: ["typescript", "rust"] },
+  );
+});
+
+// ── 5. Intrinsic nat bounds ─────────────────────────────────
+
+test("intrinsic nat zero supports upper-only bounds, shifted negative offsets, and residual partial lower tests", t => {
+  const qnt = runQuintCheck(
+    t,
+    String.raw`
+export function allPosNat(xs: number[]): boolean {
+  //@ ensures \result === forall(i: nat, i < xs.length ==> xs[i] > 0)
+  return true;
+}
+
+export function hasTwoNat(n: number): boolean {
+  //@ ensures \result === exists(i: nat, i <= n && i === 2)
+  return n >= 2;
+}
+
+export function shiftedNat(n: number, k: number): boolean {
+  //@ ensures \result === exists(i: nat, i + k <= n && i === 4)
+  return 4 + k <= n;
+}
+
+export function pickUpTo(n: number): number {
+  //@ type \result nat
+  //@ ensures \result <= n
+  return 0;
+}
+
+export function natUpperBeforePartialLower(xs: number[], n: number): boolean {
+  //@ ensures \result ==> forall(i: nat, i < n && xs[0] <= i ==> i >= 0)
+  return true;
+}
+`,
+    `
+  run upperOnlyNatTest =
+    allPosNat_valid([]) == Set(true) and
+    allPosNat_valid([1, 2]) == Set(true) and
+    allPosNat_valid([1, 0]) == Set(false) and
+    hasTwoNat_valid(1) == Set(false) and
+    hasTwoNat_valid(2) == Set(true) and
+    shiftedNat_valid(2, -2) == Set(true) and
+    shiftedNat_valid(1, -2) == Set(false) and
+    pickUpTo_valid(-1) == Set() and
+    pickUpTo_valid(2) == Set(0, 1, 2) and
+    natUpperBeforePartialLower_valid([], 0) == Set(false, true) and
+    natUpperBeforePartialLower_valid([], 2) == Set(false) and
+    natUpperBeforePartialLower_valid([1], 2) == Set(false, true)
+`,
+    { backends: ["typescript", "rust"] },
+  );
+  // Upper-only `i: nat, i < xs.length` emits clean `xs.indices()` with no redundant nat filter.
+  assert.match(qnt, /pure def allPosNat\(xs: List\[int\]\): bool =\s+xs\.indices\(\)\.forall\(/);
+});
+
+// ── 6. Cross-backend truncating / and % ─────────────────────
+
+test("signed integer / and % use truncating helpers matching LemmaScript across backends", t => {
+  const { cwd, src } = fixture(
+    t,
+    String.raw`
+export function truncDiv(a: bigint, b: bigint): bigint {
+  //@ requires b !== 0n
+  //@ ensures \result === a / b
+  return a / b;
+}
+
+export function truncMod(a: number, b: number): number {
+  //@ requires b !== 0
+  //@ ensures \result === a % b
+  return a % b;
+}
+
+export function truncBigMod(a: bigint, b: bigint): bigint {
+  //@ requires b !== 0n
+  //@ ensures \result === a % b
+  return a % b;
+}
+`,
+  );
+
+  const qnt = emitQuintFile(loadTypedInfo(src, { bodies: true }), "item.ts");
+  assert.match(qnt, /pure def __lsq_truncDiv\(/);
+  assert.match(qnt, /pure def __lsq_truncMod\(/);
+
+  // Real division (`number / number`) must remain rejected.
+  assert.throws(() => {
+    const { src: realSrc } = fixture(
+      t,
+      `export function divReal(a: number, b: number): number {\n  //@ requires b !== 0\n  //@ ensures \\result === a / b\n  return a / b;\n}\n`,
+    );
+    emitQuintFile(loadTypedInfo(realSrc, { bodies: true }), "real.ts");
+  }, QuintEmitError);
+
+  // Collision avoidance if user already defines `__lsq_truncDiv` / `__lsq_truncMod`.
+  const { src: colSrc } = fixture(
+    t,
+    `export function __lsq_truncDiv(x: number): number {\n  //@ ensures \\result === x + 1\n  return x + 1;\n}\nexport function modUse(a: bigint, b: bigint): bigint {\n  //@ requires b !== 0n\n  //@ ensures \\result === a / b\n  return a / b;\n}\n`,
+  );
+  const colQnt = emitQuintFile(loadTypedInfo(colSrc, { bodies: true }), "col.ts");
+  assert.match(colQnt, /pure def __lsq_truncDiv_\(/);
+
+  if (!hasQuint()) {
+    t.skip("Quint unavailable");
+    return;
+  }
+
+  writeFileSync(path.join(cwd, "item.contracts.qnt"), qnt);
+  const cases = `
+  val AllSignsMatch =
+    truncDiv(5, 2) == 2 and
+    truncDiv(-5, 2) == -2 and
+    truncDiv(5, -2) == -2 and
+    truncDiv(-5, -2) == 2 and
+    truncDiv(0, 2) == 0 and
+    truncDiv(0, -2) == 0 and
+    truncDiv(-4, 2) == -2 and
+    truncDiv(4, -2) == -2 and
+    truncMod(5, 2) == 1 and
+    truncMod(-5, 2) == -1 and
+    truncMod(5, -2) == 1 and
+    truncMod(-5, -2) == -1 and
+    truncMod(0, 2) == 0 and
+    truncMod(0, -2) == 0 and
+    truncMod(-4, 2) == 0 and
+    truncMod(4, -2) == 0 and
+    truncBigMod(-5, 2) == -1 and
+    truncBigMod(5, -2) == 1 and
+    truncBigMod(-5, -2) == -1
+`;
+  writeFileSync(
+    path.join(cwd, "arith_probe.qnt"),
+    `module arith_probe {
+  import item_contracts.* from "./item.contracts"
+  var done: bool
+  var zeroDiv: int
+  action init = all { done' = AllSignsMatch, zeroDiv' = 0 }
+  action step = all { done' = (truncDiv_valid(5, zeroDiv) == Set() and truncMod_valid(5, zeroDiv) == Set()), zeroDiv' = zeroDiv }
+  ${cases}
+  val Inv = done and AllSignsMatch
+  run allSignsTest = AllSignsMatch and truncDiv_valid(5, 0) == Set() and truncMod_valid(5, 0) == Set()
+}
+`,
+  );
+
+  // TypeScript simulator
+  execFileSync("quint", ["test", "arith_probe.qnt", "--backend=typescript"], { cwd, stdio: "pipe" });
+
+  // Rust simulator (when available)
+  const rustRes = spawnSync("quint", ["test", "arith_probe.qnt", "--backend=rust"], {
+    cwd,
+    encoding: "utf8",
+  });
+  if (rustRes.status !== 0 && !/rust|not installed|failed to download/i.test(rustRes.stderr + rustRes.stdout)) {
+    assert.equal(rustRes.status, 0, `Rust backend failed:\n${rustRes.stdout}\n${rustRes.stderr}`);
+  }
+
+  // TLC and Apalache (when installed locally; skip gracefully if backend binary not downloaded)
+  for (const verifier of ["tlc", "apalache"] as const) {
+    const vRes = spawnSync(
+      "quint",
+      ["verify", "arith_probe.qnt", `--backend=${verifier}`, "--invariant=Inv", "--max-steps=1"],
+      { cwd, encoding: "utf8" },
+    );
+    if (vRes.status !== 0) {
+      const combined = vRes.stdout + vRes.stderr;
+      if (/not found|download|ENOENT|EPERM|java|apalache|tlc|network/i.test(combined)) {
+        continue;
+      }
+      assert.equal(vRes.status, 0, `quint verify --backend=${verifier} failed:\n${combined}`);
+    }
+  }
+});
+
+test("frozen --candidates universe preserves __lsq_truncMod when the % ensures clause is mutated away", t => {
+  if (!hasQuint()) {
+    t.skip("Quint unavailable");
+    return;
+  }
+  const root = mkdtempSync(path.join(tmpdir(), "lq-cand-mod-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  mkdirSync(path.join(root, "src"));
+  mkdirSync(path.join(root, "specs"));
+  const sourcePath = path.join(root, "src/rem.ts");
+  const specPath = path.join(root, "specs/rem.qnt");
+
+  writeFileSync(
+    sourcePath,
+    String.raw`
+export interface RemPair {
+  rem: number;
+  ok: boolean;
+}
+export function makeRem(a: number): RemPair {
+  //@ ensures \result.rem === a % 2
+  //@ ensures \result.ok === true
+  return { rem: a % 2, ok: true };
+}
+`,
+  );
+  writeFileSync(
+    specPath,
+    `module rem {
+  import rem_contracts.* from "../src/rem.contracts"
+  var cur: RemPair
+  action init = cur' = { rem: -1, ok: true }
+  action step = {
+    nondet c = makeRem_candidates(-5).oneOf()
+    cur' = c
+  }
+  val Inv = cur.rem == -1 and cur.ok
+}
+`,
+  );
+
+  const report = mutateContracts({
+    sourcePath,
+    specPath,
+    main: "rem",
+    invariant: "Inv",
+    candidates: ["makeRem"],
+    maxSamples: 20,
+    maxSteps: 5,
+    seed: "0x42",
+  });
+  assert.equal(report.baselineOk, true, report.baselineError);
+  assert.equal(report.summary.typecheckError, 0, JSON.stringify(report.results));
+  assert.equal(report.summary.emitError, 0, JSON.stringify(report.results));
+  assert.equal(report.summary.killed, 2, JSON.stringify(report.results));
+});

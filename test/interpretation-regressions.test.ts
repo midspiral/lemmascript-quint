@@ -309,7 +309,7 @@ export function check(m: ReadonlyMap<number, ReadonlySet<number>>, k: number): b
   }
 });
 
-test("guarded partial result domain omits _valid instead of hoisting partial call, while total later domains still work", t => {
+test("guarded partial result disjunction emits safe _valid, while unguarded partial disjunction omits _valid", t => {
   checkOracle(t, String.raw`
 export function firstOf(xs: number[]): number {
   //@ verify
@@ -329,13 +329,15 @@ export function totalLaterDomain(xs: number[], skip: number): boolean {
   return xs.length === 0;
 }
 `, `
-  run emptyChecks =
+  run guardedChecks =
     guardedChoice_ensures([], 0) and
     not(guardedChoice_ensures([], 1)) and
+    guardedChoice_valid([]) == Set(0) and
+    guardedChoice_valid([42]) == Set(42) and
     totalLaterDomain_valid([], 0) == Set(true, false)
 `);
 
-  // Verify guardedChoice_valid was omitted rather than crashing on [].
+  // Verify unguarded partial disjunction branch still omits _valid rather than hoisting firstOf.
   const { src } = fixture(t, String.raw`
 export function firstOf(xs: number[]): number {
   //@ verify
@@ -343,17 +345,17 @@ export function firstOf(xs: number[]): number {
   //@ ensures \result === xs[0]
   return xs[0];
 }
-export function guardedChoice(xs: number[]): number {
+export function unguardedChoice(xs: number[]): number {
   //@ verify
-  //@ ensures (xs.length === 0 && \result === 0) || (xs.length > 0 && \result === firstOf(xs))
+  //@ ensures (xs.length === 0 && \result === 0) || \result === firstOf(xs)
   if (xs.length === 0) return 0;
   return firstOf(xs);
 }
 `);
   const res = emitQuint(loadTypedInfo(src, { bodies: true }), "item.ts");
   assert.equal(res.diagnostics.filter(d => d.severity === "error").length, 0);
-  assert.ok(res.emitted.ensures.includes("guardedChoice"));
-  assert.ok(!res.emitted.oracles.includes("guardedChoice"));
+  assert.ok(res.emitted.ensures.includes("unguardedChoice"));
+  assert.ok(!res.emitted.oracles.includes("unguardedChoice"));
 });
 
 test("quantifier guards only depend on earlier conjuncts", t => {

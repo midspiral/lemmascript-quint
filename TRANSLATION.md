@@ -75,6 +75,7 @@ the emitter generates:
 ### Operators and Records
 
 - Equality/logic: `===` → `==`, `!==` → `!=`, `&&` → `and`, `||` → `or`, `!x` → `not(x)`, `==>` → `implies`, `<==>` → `iff`.
+- Signed integer division and remainder (`bigint /`, `number %`, `bigint %`): lowered on demand to collision-free truncating helpers (`__lsq_truncDiv`, `__lsq_truncMod`) matching LemmaScript's `JSTruncDiv` / `JSRem` across Quint's TypeScript, Rust, TLC, and Apalache backends. Real division (`number / number`) remains rejected.
 - Membership (`x in C`) and collection methods:
   - On `Set[T]`: `x in s` and `s.has(x)` → `x.in(s)`
   - On `K -> V` (Map): `k in m` and `m.has(k)` → `k.in(m.keys())`; `m.get(k)` / `m.get(k)!` → `m.get(k)`; `m.keys()` → `m.keys()`
@@ -92,11 +93,12 @@ Quint requires every quantifier to iterate over an explicit finite `Set`. The em
 - **Interval bounds:** `lo <= v && v < hi` → `lo.to(hi - 1)`; `lo <= v && v <= hi` → `lo.to(hi)`; shifted upper bounds like `v + k <= n` → `lo.to(n - k)`.
 - **Collection membership domains:** `v in s` / `s.has(v)` → `s`; `v in m` / `m.has(v)` → `m.keys()`; `v in xs` / `xs.includes(v)` → `xs.foldl(Set(), (_s, _el) => _s.union(Set(_el)))`.
 - **Point equality:** `v === val` → `Set(val)`.
+- **Boolean binders (`v: boolean`):** enumerated directly over `Set(true, false)` with the full body preserved in place.
 - **Disjunctions of bounded ranges (frame conditions):**
-  `(0 <= i && i < start) || (start + k <= i && i < seats.length)` → `0.to(start - 1).union((start + k).to(seats.length() - 1))`.
-- **Preserving extra conjuncts and partial domains (soundness rule):** If a guard contains additional conditions—such as a *second* lower/upper bound (`0 <= i && lo2 <= i && i < n`), a bound alongside `i === 0`, or an extra filter (`xs[i] > 0`)—nothing is ever dropped. The extracted finite set serves as a sound superset domain, and all remaining conjuncts are preserved in order inside `implies` (for `forall`) or `and` (for `exists`). Domain extraction scans conjuncts left-to-right and stops as soon as either a point equality (`v === E`) or a complete `[lo, hi]` range is established, and never hoists a potentially partial domain expression (such as an array index, `Map.get`, or function call) past an earlier guard or out of a disjunction branch—failing closed instead of risking runtime errors or silently excluding legal oracle results.
-- **Natural-number binders (`v: nat`):** Discovered finite domains for `nat` binders are filtered to non-negative values (`>= 0`) using a hygienic binder in both the emitted predicate and its definedness guard. Upper-only `nat` bounds (such as `i <= n` without a lower bound) are not inferred as `[0, n]` yet and still require an explicit lower bound.
-- **Unbounded or guarded-partial quantifiers** (e.g., `forall(x, x >= 0 ==> x + 1 > x)` or `forall(i, i !== skip && xs.length > 0 && i === firstOf(xs) ==> ...)`) **fail closed** with an error diagnostic.
+  `(0 <= i && i < start) || (start + k <= i && i < seats.length)` → `0.to(start - 1).union((start + k).to(seats.length() - 1))`. Non-Boolean quantifier disjunctions require every branch's domain and branch prefix to be syntactically total.
+- **Preserving extra conjuncts and definedness (Obligation 2):** If a guard contains additional conditions—such as a *second* lower/upper bound (`0 <= i && lo2 <= i && i < n`), a bound alongside `i === 0`, or an extra filter (`xs[i] > 0`)—nothing is ever dropped. The extracted finite set serves as a sound superset domain, and all remaining conjuncts are preserved in order inside `implies` (for `forall`) or `and` (for `exists`). Domain extraction scans conjuncts left-to-right, stops at the first safe cover, never hoists a partial domain past an unsafe predecessor, and rejects any quantifier where an unchosen non-total conjunct precedes a chosen domain bound (e.g., `xs[i] > 0 && 0 <= i && i < xs.length`) or where prefix factoring would cross a non-total conjunct. See [DESIGN_DEFINEDNESS.md](DESIGN_DEFINEDNESS.md).
+- **Natural-number binders (`v: nat`):** `0` is intrinsic to `nat`, so the first normalized upper bound (`i < xs.length` → `xs.indices()`, `i <= n` → `0.to(n)`, `i + k <= n` → `0.to(n - k)`) immediately completes `[0, hi']` when no lower bound has been seen. Discovered domains that may contain negative integers are intersected with `>= 0` using a hygienic binder.
+- **Unbounded or unsafe partial quantifiers** (e.g., `forall(x, x >= 0 ==> x + 1 > x)`, `forall(i, xs[i] > 0 && 0 <= i && i < xs.length ==> ...)`, or `forall(i, i !== skip && xs.length > 0 && i === firstOf(xs) ==> ...)`) **fail closed** with an error diagnostic.
 
 ---
 
@@ -117,19 +119,19 @@ Quint protocol specs often call pure helpers (like `isFreeBlock`, `stampGe`, `co
   If there is no definitional contract, the emitter checks whether `fn`’s TypeScript body matches one of five exact, strictly verified structural recursion schemas—and rejects (fails closed) if *any* argument, base case, or variable reference deviates:
   1. **List-sum fold** (`countFree`, `countHeldBy`, `countVotesFor`, `sumActiveVotes`): base `xs.length === 0 => base`, recursive step `term(xs[0]) + fn(xs.slice(1), unchanged...)` → `xs.foldl(base, (_acc, _el) => _acc + term)`.
   2. **First-match scan** (`firstActiveChoice`): base `xs.length === 0 => base`, `if (cond(h)) return val(h); return fn(xs.slice(1), unchanged...)` → `xs.foldl({ _found: false, _val: base }, (_acc, h) => if (_acc._found) _acc else if (cond) { _found: true, _val: val } else _acc)._val` (unconditionally sound even if `val` can equal `base`).
-  3. **Repeat-list constructor** (`makeFreeSeats`, `repeatVal`): base `n === 0 => []`, recursive step `[elem, ...fn(n - 1, unchanged...)]` (where `elem` doesn’t depend on `n`) → `range(0, n).foldl([], (_acc, _i) => _acc.append(elem))`.
+  3. **Repeat-list constructor** (`makeFreeSeats`, `repeatVal`): base `n === 0 => []`, recursive step `[elem, ...fn(n - 1, unchanged...)]` (where `elem` doesn’t depend on `n`) → `(if (n <= 0) [] else range(0, n).foldl([], (_acc, _i) => _acc.append(elem)))`.
   4. **Structural list map** (`confirmSeats`, `releaseSeats`, `reclaimExpired`): base `xs.length === 0 => []`, `const h = xs[0]; const rest = fn(xs.slice(1), unchanged...)`, pure element branches returning `[expr(h), ...rest]` → `xs.foldl([], (_acc, h) => _acc.append(...))`.
   5. **Index-range slice update** (`holdBlock`): base `xs.length === 0 => []`, `start === 0` replaces `k` elements with constant `newElem` via `fn(xs.slice(1), 0, k - 1, unchanged...)`, else preserves `xs[0]` via `fn(xs.slice(1), start - 1, k, unchanged...)` → `range(0, xs.length()).foldl([], ...)`.
 
 If a function matches neither Path A nor Path B (e.g., `mergeCell` or recursive `lookup`/`merge` in Folio, or `findContiguous` in Quintet), no body-based `pure def` is emitted.
 
 ### 3. Postcondition Relation: `fn_ensures(model_..., p1, ..., pn, res): bool`
-Emitted whenever `fn` has one or more `//@ ensures` clauses, binding `\result` to a capture-free result name (`res`, or `_res` / `_res0` / … if `res` collides with any parameter or quantifier binder) and conjoining all clauses with `and`.
+Emitted whenever `fn` has one or more `//@ ensures` clauses, binding `\result` to a capture-free result name (`res`, or `_res` / `_res0` / … if `res` collides with any parameter or quantifier binder) and conjoining all clauses in order with `and`.
 
-When `fn` also has a finite candidate domain (`fn_valid`) or opt-in candidate generation (`--candidates`), any clause where `\result` (or a quantifier variable depending on `\result`) either flows into or controls execution of a partial operation—a callee with `//@ requires`, array indexing, `Map.get`, or integer division/modulo—is preceded by its short-circuit well-formedness guard (e.g., `callee_requires(...)` or `0 <= i and i < xs.length()`). Unconditional input-only subexpressions are left untouched.
+Every `fn_ensures` unconditionally guards candidate-dependent and control-dependent partial operations (independent of whether `fn_valid` or `--candidates` is requested), threading control dependence across clauses: array indexing (`0 <= i and i < xs.length()`), `Map.get` (`k.in(m.keys())`), integer division/modulo (`b != 0`), and speculative calls (checking argument definedness, then **all** implicit `nat` parameter constraints, then explicit `callee_requires`). Unconditional input-only subexpressions are left untouched under input assumptions.
 
 ### 4. Bounded Nondeterministic Oracle: `fn_valid(model_..., p1, ..., pn): Set[R]`
-When `R` is `bool` (domain `Set(true, false)`) or `int`/`nat` and `fn`’s `//@ ensures` clauses bound `\result` into a finite integer set `D` (either in a single clause like `\result === -1 || (0 <= \result && \result + k <= seats.length)` or across separate `//@ ensures` lines like `0 <= \result` and `\result <= n`):
+When `R` is `bool` (domain `Set(true, false)`) or `int`/`nat` and `fn`’s ordered `//@ ensures` clauses bound `\result` into a finite integer set `D` (including upper-only `nat` bounds like `\result <= n`, multi-clause bounds, and guarded partial domains or disjunction branches lowered under full definedness as `if (wf(P) and P and wf(D)) D else Set()`, while declining unguarded partial disjunction branches):
 
 ```quint
 pure def findContiguous_valid(seats: List[Seat], k: int): Set[int] =

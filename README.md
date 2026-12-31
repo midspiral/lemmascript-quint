@@ -5,6 +5,8 @@ Satellite package connecting [**LemmaScript**](https://lemmascript.org/) (unboun
 - **Introductory blog post:** [lemmascript-quint: Checking LemmaScript Contracts Against Quint Protocols](https://midspiral.com/blog/lemmascript-quint-checking-lemmascript-contracts-against-quint-protocols/) — motivation, architecture, real bugs caught, and walkthrough across all 4 case studies.
 - **Plain-English translation reference:** [TRANSLATION.md](TRANSLATION.md)
 - **0.2.0 translation semantics design:** [DESIGN_TRANSLATION.md](DESIGN_TRANSLATION.md)
+- **Hygienic binding IR design:** [DESIGN_BINDING.md](DESIGN_BINDING.md)
+- **Definedness & enumeration design:** [DESIGN_DEFINEDNESS.md](DESIGN_DEFINEDNESS.md)
 - **Zero coupling to LemmaScript internals:** reads LemmaScript’s versioned `lsc info --typed --bodies` JSON contract.
 
 ## Features

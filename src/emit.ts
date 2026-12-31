@@ -17,6 +17,28 @@
 
 import path from "node:path";
 import {
+  buildTruncDivHelper,
+  buildTruncModHelper,
+  chainLoweredAnd,
+  combineAnd,
+  loweredAtom,
+  loweredConditional,
+  loweredEager,
+  loweredShortCircuitBinop,
+  natGuardForExpr,
+  TRUSTED_CTX,
+  untrustedCtx,
+  withControlDep,
+  type LowerContext,
+  type LoweredExpr,
+} from "./definedness.js";
+import {
+  planQuantifierDomain,
+  planResultDomain,
+  splitAnd,
+  type EnumerationOps,
+} from "./enumeration.js";
+import {
   BinderFactory,
   QUINT_RESERVED,
   qBinop,
@@ -74,6 +96,10 @@ export interface FrozenCandidateUniverse {
   recordName: string;
   /** Ordered interpretation parameter dependencies (`id` and rendered `name`) baked into `code`. */
   modelParams?: { id: string; name: string }[];
+  /** True when the frozen universe body calls the truncating integer division helper. */
+  usesTruncDiv?: boolean;
+  /** True when the frozen universe body calls the truncating integer remainder helper. */
+  usesTruncMod?: boolean;
 }
 
 export interface QuintEmitOptions {
@@ -160,10 +186,9 @@ interface EmittedRef {
   targetKind: "fn" | "requires";
 }
 
-interface ExtractedDomain {
-  domain: QExpr;
-  extra: TExpr[];
-  domExprs: TExpr[];
+interface GuardSite {
+  readonly fnName: string;
+  readonly callerKey: string;
 }
 
 interface UnionMeta {
@@ -283,6 +308,7 @@ function isSupportedCandidateFieldTy(
 class QuintEmitter {
   private unions = new Map<string, UnionMeta>();
   private records = new Map<string, TypeDeclInfo>();
+  private aliases = new Map<string, Ty>();
   private localFns = new Map<string, TypedFnInfo>();
   private pureExterns = new Map<string, TypedExternInfo>();
   private callableDecls = new Map<string, CallableDecl>();
@@ -307,6 +333,10 @@ class QuintEmitter {
   private availableRequires = new Set<string>();
   private foldCalls: Set<string> | null = null;
   private emittedRefs: EmittedRef[] = [];
+  private truncDivName = "__lsq_truncDiv";
+  private truncModName = "__lsq_truncMod";
+  private usesTruncDiv = false;
+  private usesTruncMod = false;
 
   constructor(
     private mod: QuintInputModule,
@@ -375,6 +405,8 @@ class QuintEmitter {
         });
       } else if (td.kind === "record") {
         this.records.set(td.name, td);
+      } else if (td.kind === "alias" && td.aliasOfTy) {
+        this.aliases.set(td.name, td.aliasOfTy);
       }
     }
   }
@@ -544,32 +576,31 @@ class QuintEmitter {
     return out;
   }
 
-  private tryEmitDiscriminantTest(e: Extract<TExpr, { kind: "binop" }>): QExpr | null {
+  private tryLowerDiscriminantTest(
+    e: Extract<TExpr, { kind: "binop" }>,
+    ctx: LowerContext,
+    guardSite?: GuardSite,
+  ): LoweredExpr | null {
     if (e.op !== "===" && e.op !== "==" && e.op !== "!==" && e.op !== "!=") return null;
-    const check = (lhs: TExpr, rhs: TExpr): QExpr | null => {
+    const check = (lhs: TExpr, rhs: TExpr): LoweredExpr | null => {
       if (lhs.kind === "field" && rhs.kind === "str") {
         const obj = lhs.obj as TExpr;
         if (obj.ty?.kind === "user") {
           const meta = this.unions.get(obj.ty.name);
           if (meta && lhs.field === meta.discriminant && meta.variantByName.has(rhs.value as string)) {
+            const objL = this.lowerExpr(obj, ctx, guardSite);
             const call = qCallGlobal(
               `${meta.decl.name}_is_${sanitizeIdent(rhs.value as string)}`,
-              [this.emitExpr(obj)],
+              [objL.expr],
             );
-            return e.op === "===" || e.op === "==" ? call : qUnop("not", call);
+            const expr = e.op === "===" || e.op === "==" ? call : qUnop("not", call);
+            return loweredEager(expr, [objL]);
           }
         }
       }
       return null;
     };
     return check(e.left, e.right) ?? check(e.right, e.left);
-  }
-
-  private splitAnd(e: TExpr): TExpr[] {
-    if (e.kind === "binop" && e.op === "&&") {
-      return [...this.splitAnd(e.left as TExpr), ...this.splitAnd(e.right as TExpr)];
-    }
-    return [e];
   }
 
   private isVarNamed(e: TExpr, v: string): boolean {
@@ -697,13 +728,6 @@ class QuintEmitter {
     }
   }
 
-  private exprMentionsAny(e: TExpr, vars: Set<string>): boolean {
-    for (const v of vars) {
-      if (this.mentionsVar(e, v)) return true;
-    }
-    return false;
-  }
-
   private resultName(decl: CallableDecl, needsKey = `${decl.name}_ensures`): string {
     const used = new Set<string>([decl.name]);
     for (const p of decl.params) {
@@ -744,13 +768,6 @@ class QuintEmitter {
     this.helperCalls.set(fnName, set);
   }
 
-  private combineAnd(parts: (QExpr | null | undefined)[]): QExpr | null {
-    const filtered = parts.filter((p): p is QExpr => Boolean(p));
-    if (filtered.length === 0) return null;
-    if (filtered.length === 1) return filtered[0];
-    return qJoin(" and ", filtered, true);
-  }
-
   private modelArgExprs(key: string, modelBinders = this.activeModelBinders): QExpr[] {
     return (this.needs.get(key) ?? []).map(id => {
       const mb = modelBinders.get(id);
@@ -787,399 +804,303 @@ class QuintEmitter {
     return calls;
   }
 
-  private precedingMayGuardDomain(conjuncts: TExpr[], targetIdx: number, v: string): boolean {
-    if (targetIdx === 0) return false;
-    if (targetIdx === 1 && this.isTotalOneSidedIntBound(conjuncts[0], v)) return false;
-    return true;
+  private enumerationOps(guardSite?: GuardSite): EnumerationOps {
+    return {
+      lower: (expr, ctx) => this.lowerExpr(expr, ctx, guardSite),
+      mentionsVar: (expr, v) => this.mentionsVar(expr, v),
+      binders: this.binders,
+    };
   }
 
-  private extractIntDomain(v: string, guard: TExpr): ExtractedDomain | null {
-    if (guard.kind === "binop" && guard.op === "||") {
-      const d1 = this.extractIntDomain(v, guard.left as TExpr);
-      const d2 = this.extractIntDomain(v, guard.right as TExpr);
-      if (d1 && d2) {
-        // Never hoist a potentially partial domain expression out of a disjunction
-        // branch where the other branch or a local conjunct may guard its preconditions.
-        if (!d1.domExprs.every(e => this.isTotalExpr(e)) || !d2.domExprs.every(e => this.isTotalExpr(e))) {
-          return null;
+  private lowerQuantifier(
+    kind: "forall" | "exists",
+    v: string,
+    body: TExpr,
+    vTy: Ty,
+    ctx: LowerContext,
+    guardSite?: GuardSite,
+  ): LoweredExpr {
+    // Boolean quantifier binders enumerate `Set(true, false)` directly, preserving
+    // exact short-circuit semantics even across disjunctions.
+    if (vTy?.kind === "bool") {
+      const qBinder = this.binders.create(v);
+      const domExpr = qCallGlobal("Set", [qBool(true), qBool(false)]);
+      const innerUntrusted = new Set(ctx.untrusted);
+      innerUntrusted.delete(v);
+      const innerCtx: LowerContext = { untrusted: innerUntrusted, controlDep: ctx.controlDep };
+      const bodyL = this.withScope({ [v]: qBinder }, () =>
+        this.lowerExpr(body, innerCtx, guardSite),
+      );
+      const quantExpr = qMethod(domExpr, kind, [qLambda([qBinder], bodyL.expr)]);
+      const quantWf = bodyL.wf ? qMethod(domExpr, "forall", [qLambda([qBinder], bodyL.wf)]) : null;
+      return {
+        expr: quantExpr,
+        wf: quantWf,
+        isTotal: false,
+        untrusted: bodyL.untrusted,
+      };
+    }
+
+    let guard: TExpr;
+    let concl: TExpr | null = null;
+    if (kind === "forall") {
+      if (body.kind !== "binop" || body.op !== "==>") {
+        throw new Error(`Cannot lower quantifier 'forall(${v}, ...)' to a safe finite Quint domain`);
+      }
+      guard = body.left as TExpr;
+      concl = body.right as TExpr;
+    } else {
+      guard = body;
+    }
+
+    const plan = planQuantifierDomain(v, vTy, guard, ctx, this.enumerationOps(guardSite));
+    if (!plan) {
+      throw new Error(`Cannot lower quantifier '${kind}(${v}, ...)' to a safe finite Quint domain`);
+    }
+
+    let domExpr = plan.domain.expr;
+    if (vTy?.kind === "nat" && !plan.nonNegativeGuaranteed) {
+      const natB = this.binders.create("_nat");
+      domExpr = qMethod(domExpr, "filter", [
+        qLambda([natB], qBinop(">=", qVar(natB), qInt("0"), false)),
+      ]);
+    }
+
+    const domainControl = ctx.controlDep || plan.prefix.some(p => p.untrusted);
+    const bodyControl = domainControl || plan.domain.untrusted;
+    const qBinder = this.binders.create(v);
+
+    const { bodyExpr, innerWf, bodyUntrusted } = this.withScope({ [v]: qBinder }, () => {
+      const innerUntrusted = new Set(ctx.untrusted);
+      if (plan.domain.untrusted) innerUntrusted.add(v);
+      else innerUntrusted.delete(v);
+
+      let curControlDep = bodyControl;
+      const residualLowered: LoweredExpr[] = [];
+      const seenResidualExprs: QExpr[] = [];
+      const wfParts: (QExpr | null)[] = [];
+
+      for (const rExpr of plan.residual) {
+        const rL = this.lowerExpr(
+          rExpr,
+          { untrusted: innerUntrusted, controlDep: curControlDep },
+          guardSite,
+        );
+        residualLowered.push(rL);
+        if (rL.wf) {
+          wfParts.push(
+            seenResidualExprs.length > 0
+              ? qBinop("implies", qJoin(" and ", seenResidualExprs, true), rL.wf)
+              : rL.wf,
+          );
         }
-        const extra = (d1.extra.length === 0 && d2.extra.length === 0) ? [] : [guard];
+        seenResidualExprs.push(rL.expr);
+        if (rL.untrusted) {
+          innerUntrusted.add(v);
+          curControlDep = true;
+        }
+      }
+
+      if (kind === "forall") {
+        const conclL = this.lowerExpr(
+          concl!,
+          { untrusted: innerUntrusted, controlDep: curControlDep },
+          guardSite,
+        );
+        if (conclL.wf) {
+          wfParts.push(
+            seenResidualExprs.length > 0
+              ? qBinop("implies", qJoin(" and ", seenResidualExprs, true), conclL.wf)
+              : conclL.wf,
+          );
+        }
+        const rhs =
+          residualLowered.length === 0
+            ? conclL.expr
+            : qBinop(
+                "implies",
+                qJoin(" and ", residualLowered.map(r => qParen(r.expr)), true),
+                qParen(conclL.expr),
+              );
         return {
-          domain: qMethod(d1.domain, "union", [d2.domain]),
-          extra,
-          domExprs: [...d1.domExprs, ...d2.domExprs],
+          bodyExpr: rhs,
+          innerWf: combineAnd(wfParts),
+          bodyUntrusted: residualLowered.some(r => r.untrusted) || conclL.untrusted,
         };
       }
-      return null;
-    }
 
-    const conjuncts = this.splitAnd(guard);
-    let lo: QExpr | null = null;
-    let loExpr: TExpr | null = null;
-    let loDomExprs: TExpr[] = [];
-    let hi: QExpr | null = null;
-    let hiExpr: TExpr | null = null;
-    let hiDomExprs: TExpr[] = [];
-    let hiLenObj: QExpr | null = null;
-    let eqRhs: TExpr | null = null;
-    let eqExpr: TExpr | null = null;
+      const pred =
+        residualLowered.length === 0
+          ? qBool(true)
+          : qJoin(" and ", residualLowered.map(r => qParen(r.expr)), false);
+      return {
+        bodyExpr: pred,
+        innerWf: combineAnd(wfParts),
+        bodyUntrusted: residualLowered.some(r => r.untrusted),
+      };
+    });
 
-    const arrayLengthOwner = (expr: TExpr): QExpr | null => {
-      if (expr.kind === "field" && expr.field === "length" && (expr.obj as TExpr).ty?.kind === "array") {
-        return this.emitExpr(expr.obj as TExpr);
-      }
-      return null;
+    const quantWf = innerWf ? qMethod(domExpr, "forall", [qLambda([qBinder], innerWf)]) : null;
+    const quantLowered: LoweredExpr = {
+      expr: qMethod(domExpr, kind, [qLambda([qBinder], bodyExpr)]),
+      wf: combineAnd([plan.domain.wf, quantWf]),
+      isTotal: false,
+      untrusted: plan.domain.untrusted || bodyUntrusted,
     };
 
-    const canHoistAt = (idx: number, exprs: TExpr[]): boolean =>
-      exprs.every(e => this.isTotalExpr(e)) || !this.precedingMayGuardDomain(conjuncts, idx, v);
-
-    for (let idx = 0; idx < conjuncts.length; idx++) {
-      const c = conjuncts[idx];
-      if (c.kind === "binop") {
-        const left = c.left as TExpr;
-        const right = c.right as TExpr;
-        const op = c.op as string;
-        if ((op === "===" || op === "==") && this.isVarNamed(left, v) && !this.mentionsVar(right, v)) {
-          if (canHoistAt(idx, [right])) {
-            eqRhs = right;
-            eqExpr = c;
-            break;
-          }
-        } else if ((op === "===" || op === "==") && this.isVarNamed(right, v) && !this.mentionsVar(left, v)) {
-          if (canHoistAt(idx, [left])) {
-            eqRhs = left;
-            eqExpr = c;
-            break;
-          }
-        } else if (op === "<=" && this.isVarNamed(right, v) && !this.mentionsVar(left, v)) {
-          if (lo === null && canHoistAt(idx, [left])) { lo = this.emitExpr(left); loExpr = c; loDomExprs = [left]; }
-        } else if (op === "<" && this.isVarNamed(right, v) && !this.mentionsVar(left, v)) {
-          if (lo === null && canHoistAt(idx, [left])) { lo = qBinop("+", this.emitExpr(left), qInt("1")); loExpr = c; loDomExprs = [left]; }
-        } else if (op === ">=" && this.isVarNamed(left, v) && !this.mentionsVar(right, v)) {
-          if (lo === null && canHoistAt(idx, [right])) { lo = this.emitExpr(right); loExpr = c; loDomExprs = [right]; }
-        } else if (op === ">" && this.isVarNamed(left, v) && !this.mentionsVar(right, v)) {
-          if (lo === null && canHoistAt(idx, [right])) { lo = qBinop("+", this.emitExpr(right), qInt("1")); loExpr = c; loDomExprs = [right]; }
-        } else if (op === "<" && this.isVarNamed(left, v) && !this.mentionsVar(right, v)) {
-          if (hi === null && canHoistAt(idx, [right])) {
-            hi = qBinop("-", this.emitExpr(right), qInt("1"));
-            hiExpr = c;
-            hiDomExprs = [right];
-            hiLenObj = arrayLengthOwner(right);
-          }
-        } else if (op === "<=" && this.isVarNamed(left, v) && !this.mentionsVar(right, v)) {
-          if (hi === null && canHoistAt(idx, [right])) { hi = this.emitExpr(right); hiExpr = c; hiDomExprs = [right]; }
-        } else if (op === ">" && this.isVarNamed(right, v) && !this.mentionsVar(left, v)) {
-          if (hi === null && canHoistAt(idx, [left])) {
-            hi = qBinop("-", this.emitExpr(left), qInt("1"));
-            hiExpr = c;
-            hiDomExprs = [left];
-            hiLenObj = arrayLengthOwner(left);
-          }
-        } else if (op === ">=" && this.isVarNamed(right, v) && !this.mentionsVar(left, v)) {
-          if (hi === null && canHoistAt(idx, [left])) { hi = this.emitExpr(left); hiExpr = c; hiDomExprs = [left]; }
-        } else if ((op === "<=" || op === "<") && left.kind === "binop" && left.op === "+" && !this.mentionsVar(right, v)) {
-          const ll = left.left as TExpr;
-          const lr = left.right as TExpr;
-          let offset: TExpr | null = null;
-          if (this.isVarNamed(ll, v) && !this.mentionsVar(lr, v)) offset = lr;
-          else if (this.isVarNamed(lr, v) && !this.mentionsVar(ll, v)) offset = ll;
-          if (offset && hi === null && canHoistAt(idx, [right, offset])) {
-            const base = qBinop("-", this.emitExpr(right), this.emitExpr(offset));
-            hi = op === "<=" ? base : qBinop("-", base, qInt("1"));
-            hiExpr = c;
-            hiDomExprs = [right, offset];
-          }
-        }
-        // Stop as soon as a complete [lo, hi] range is established so later
-        // conjuncts (e.g. `i === lastIndex(xs)`) are never hoisted ahead of it.
-        if (lo !== null && hi !== null) break;
-      }
+    if (plan.prefix.length === 0) return quantLowered;
+    const prefixChain = chainLoweredAnd(plan.prefix);
+    if (kind === "forall") {
+      return loweredShortCircuitBinop(
+        "==>",
+        prefixChain,
+        quantLowered,
+        qBinop("implies", prefixChain.expr, quantLowered.expr),
+      );
     }
-
-    if (eqRhs !== null) {
-      const preserved = conjuncts.filter(x => x !== eqExpr);
-      return { domain: qCallGlobal("Set", [this.emitExpr(eqRhs)]), extra: preserved, domExprs: [eqRhs] };
-    }
-    if (lo !== null && hi !== null) {
-      const extra = conjuncts.filter(x => x !== loExpr && x !== hiExpr);
-      const domExprs = [...loDomExprs, ...hiDomExprs];
-      if (lo.kind === "int" && lo.value === "0" && hiLenObj !== null) {
-        return { domain: qMethod(hiLenObj, "indices", []), extra, domExprs };
-      }
-      return { domain: qMethod(lo, "to", [hi]), extra, domExprs };
-    }
-    return null;
-  }
-
-  private extractCollectionDomain(v: string, guard: TExpr): ExtractedDomain | null {
-    const conjuncts = this.splitAnd(guard);
-    let domain: QExpr | null = null;
-    let domExpr: TExpr | null = null;
-    const extra: TExpr[] = [];
-
-    const arrayToSet = (arrQ: QExpr): QExpr => {
-      const sB = this.binders.create("_s");
-      const elB = this.binders.create("_el");
-      return qMethod(arrQ, "foldl", [
-        qCallGlobal("Set", []),
-        qLambda([sB, elB], qMethod(qVar(sB), "union", [qCallGlobal("Set", [qVar(elB)])])),
-      ]);
-    };
-
-    for (let idx = 0; idx < conjuncts.length; idx++) {
-      const c = conjuncts[idx];
-      if (domain === null && c.kind === "binop" && c.op === "in") {
-        const left = c.left as TExpr;
-        const right = c.right as TExpr;
-        if (
-          this.isVarNamed(left, v) &&
-          !this.mentionsVar(right, v) &&
-          (idx === 0 || this.isTotalExpr(right))
-        ) {
-          const rQ = this.emitExpr(right);
-          if (right.ty?.kind === "set") {
-            domain = rQ;
-            domExpr = right;
-            continue;
-          }
-          if (right.ty?.kind === "map") {
-            domain = qMethod(rQ, "keys", []);
-            domExpr = right;
-            continue;
-          }
-          if (right.ty?.kind === "array") {
-            domain = arrayToSet(rQ);
-            domExpr = right;
-            continue;
-          }
-        }
-      }
-      if (domain === null && c.kind === "call") {
-        const bid = (c as { builtinId?: string }).builtinId;
-        const fnE = c.fn as TExpr;
-        const args = c.args as TExpr[];
-        if (
-          (bid === "set.has" || bid === "map.has" || bid === "array.includes") &&
-          fnE.kind === "field" &&
-          args.length === 1 &&
-          this.isVarNamed(args[0], v) &&
-          !this.mentionsVar(fnE.obj as TExpr, v) &&
-          (idx === 0 || this.isTotalExpr(fnE.obj as TExpr))
-        ) {
-          const obj = fnE.obj as TExpr;
-          const objQ = this.emitExpr(obj);
-          if (bid === "set.has") {
-            domain = objQ;
-            domExpr = obj;
-            continue;
-          }
-          if (bid === "map.has") {
-            domain = qMethod(objQ, "keys", []);
-            domExpr = obj;
-            continue;
-          }
-          if (bid === "array.includes") {
-            domain = arrayToSet(objQ);
-            domExpr = obj;
-            continue;
-          }
-        }
-      }
-      extra.push(c);
-    }
-
-    if (domain !== null) {
-      return { domain, extra, domExprs: domExpr ? [domExpr] : [] };
-    }
-    return null;
-  }
-
-  private isTotalExpr(e: TExpr): boolean {
-    switch (e.kind) {
-      case "var":
-      case "num":
-      case "bigint":
-      case "bool":
-      case "str":
-        return true;
-      case "unop":
-        return this.isTotalExpr(e.expr as TExpr);
-      case "binop":
-        return e.op !== "/" && e.op !== "%" && this.isTotalExpr(e.left as TExpr) && this.isTotalExpr(e.right as TExpr);
-      case "field":
-        return this.isTotalExpr(e.obj as TExpr);
-      case "conditional":
-        return this.isTotalExpr(e.cond as TExpr) && this.isTotalExpr(e.then as TExpr) && this.isTotalExpr(e.else as TExpr);
-      default:
-        return false;
-    }
-  }
-
-  private isTotalOneSidedIntBound(p: TExpr, v: string): boolean {
-    if (p.kind !== "binop") return false;
-    const op = p.op as string;
-    if (op !== "<" && op !== "<=" && op !== ">" && op !== ">=") return false;
-    const left = p.left as TExpr;
-    const right = p.right as TExpr;
-    return (
-      (this.isVarNamed(left, v) && !this.mentionsVar(right, v) && this.isTotalExpr(right)) ||
-      (this.isVarNamed(right, v) && !this.mentionsVar(left, v) && this.isTotalExpr(left))
+    return loweredShortCircuitBinop(
+      "&&",
+      prefixChain,
+      quantLowered,
+      qBinop("and", prefixChain.expr, quantLowered.expr),
     );
   }
 
-  // A leading condition independent of the binder guards construction of the
-  // domain itself. Also allow factoring past a single total one-sided bound
-  // (e.g. `0 <= i && xs.length > 0 && i === lastIndex(xs)`). Share this rewrite
-  // between emission and definedness checks.
-  private factorQuantifierGuard(e: TExpr): TExpr | null {
-    if (e.kind !== "forall" && e.kind !== "exists") return null;
-    const v = e.var as string;
-    const body = e.body as TExpr;
-    let guard = body;
-    if (e.kind === "forall") {
-      if (body.kind !== "binop" || body.op !== "==>") return null;
-      guard = body.left as TExpr;
-    }
-    const parts = this.splitAnd(guard);
-    const firstUse = parts.findIndex(p => this.mentionsVar(p, v));
-    const and = (left: TExpr, right: TExpr): TExpr =>
-      ({ kind: "binop", op: "&&", left, right, ty: { kind: "bool" } });
-    let prefixParts: TExpr[];
-    let restParts: TExpr[];
-    if (firstUse > 0) {
-      prefixParts = parts.slice(0, firstUse);
-      restParts = parts.slice(firstUse);
-    } else if (firstUse === 0 && parts.length >= 3 && this.isTotalOneSidedIntBound(parts[0], v)) {
-      const nextUse = parts.findIndex((p, idx) => idx > 0 && this.mentionsVar(p, v));
-      if (nextUse <= 1) return null;
-      prefixParts = parts.slice(1, nextUse);
-      restParts = [parts[0], ...parts.slice(nextUse)];
-    } else {
-      return null;
-    }
-    const prefix = prefixParts.reduce(and);
-    const rest = restParts.reduce(and);
-    const inner = e.kind === "forall" ? { ...body, left: rest } : rest;
-    return {
-      kind: "binop",
-      op: e.kind === "forall" ? "==>" : "&&",
-      left: prefix,
-      right: { ...e, body: inner },
-      ty: { kind: "bool" },
-    };
-  }
-
-  private quantifierDomain(v: string, guard: TExpr, ty: Ty): ExtractedDomain | null {
-    const dom = this.extractIntDomain(v, guard) ?? this.extractCollectionDomain(v, guard);
-    if (!dom || ty?.kind !== "nat") return dom;
-    // Quint represents `nat` as `int`; restrict discovered domains to `>= 0`
-    // using a hygienic binder shared by both emission and definedness checks.
-    const natB = this.binders.create("_nat");
-    return {
-      ...dom,
-      domain: qMethod(dom.domain, "filter", [qLambda([natB], qBinop(">=", qVar(natB), qInt("0"), false))]),
-    };
-  }
-
-  private emitQuantifier(kind: "forall" | "exists", v: string, body: TExpr, ty: Ty): QExpr {
-    const qBinder = this.binders.create(v);
-    if (kind === "forall" && body.kind === "binop" && body.op === "==>") {
-      const dom = this.quantifierDomain(v, body.left as TExpr, ty);
-      if (dom) {
-        const rhs = this.withScope({ [v]: qBinder }, () => {
-          const concl = this.emitExpr(body.right as TExpr);
-          if (dom.extra.length === 0) return concl;
-          const extraCond = qJoin(" and ", dom.extra.map(x => qParen(this.emitExpr(x))), true);
-          return qBinop("implies", extraCond, qParen(concl));
-        });
-        return qMethod(dom.domain, "forall", [qLambda([qBinder], rhs)]);
-      }
-    }
-    if (kind === "exists") {
-      const dom = this.quantifierDomain(v, body, ty);
-      if (dom) {
-        const pred = this.withScope({ [v]: qBinder }, () => {
-          if (dom.extra.length === 0) return qBool(true);
-          return qJoin(" and ", dom.extra.map(x => qParen(this.emitExpr(x))), false);
-        });
-        return qMethod(dom.domain, "exists", [qLambda([qBinder], pred)]);
-      }
-    }
-    throw new Error(`Cannot lower quantifier '${kind}(${v}, ...)' to a safe finite Quint domain`);
-  }
-
-  private emitExpr(e: TExpr): QExpr {
+  private lowerExpr(e: TExpr, ctx: LowerContext, guardSite?: GuardSite): LoweredExpr {
     if (e.ty?.kind === "real") {
       throw new Error("Real-valued expression is not supported in Quint contracts (Quint only supports exact integers)");
     }
     switch (e.kind) {
-      case "var":
-        return this.emitVar(e.name as string);
+      case "var": {
+        const name = e.name as string;
+        return loweredAtom(this.emitVar(name), ctx.untrusted.has(name));
+      }
       case "num":
         if (!Number.isInteger(e.value)) {
           throw new Error(`Non-integer numeric literal '${e.value}' is not supported in Quint contracts`);
         }
-        return qInt(String(e.value));
+        return loweredAtom(qInt(String(e.value)));
       case "bigint":
-        return qInt(String(e.value));
+        return loweredAtom(qInt(String(e.value)));
       case "bool":
-        return qBool(Boolean(e.value));
+        return loweredAtom(qBool(Boolean(e.value)));
       case "str":
-        return qStr(String(e.value));
+        return loweredAtom(qStr(String(e.value)));
       case "unop": {
-        const inner = this.emitExpr(e.expr as TExpr);
-        if (e.op === "!") return qUnop("not", inner);
-        if (e.op === "-") return qUnop("-", inner);
+        const inner = this.lowerExpr(e.expr as TExpr, ctx, guardSite);
+        if (e.op === "!") return loweredEager(qUnop("not", inner.expr), [inner]);
+        if (e.op === "-") return loweredEager(qUnop("-", inner.expr), [inner]);
         if (e.op === "+") return inner;
         throw new Error(`Unsupported unary operator '${e.op}' in Quint contract emitter`);
       }
       case "binop": {
-        const disc = this.tryEmitDiscriminantTest(e as Extract<TExpr, { kind: "binop" }>);
-        if (disc !== null) return disc;
-        if (e.op === "in") {
-          const left = e.left as TExpr;
-          const right = e.right as TExpr;
-          const l = this.emitExpr(left);
-          const r = this.emitExpr(right);
-          if (right.ty?.kind === "set") return qMethod(l, "in", [r]);
-          if (right.ty?.kind === "map") return qMethod(l, "in", [qMethod(r, "keys", [])]);
-          if (right.ty?.kind === "array") {
-            const idxB = this.binders.create("_idx");
-            return qMethod(qMethod(r, "indices", []), "exists", [
-              qLambda([idxB], qBinop("==", qIndex(r, qVar(idxB)), l)),
-            ]);
-          }
-          throw new Error(`Unsupported 'in' target type '${right.ty?.kind}' in Quint contract emitter`);
-        }
-        const op = Object.hasOwn(QUINT_BINOPS, e.op as string) ? QUINT_BINOPS[e.op as string] : undefined;
-        if (!op) {
-          throw new Error(`Unsupported binary operator '${e.op}' in Quint contract emitter`);
-        }
-        return qBinop(op, this.emitExpr(e.left as TExpr), this.emitExpr(e.right as TExpr));
-      }
-      case "conditional":
-        return qIf(
-          this.emitExpr(e.cond as TExpr),
-          this.emitExpr(e.then as TExpr),
-          this.emitExpr(e.else as TExpr),
+        const disc = this.tryLowerDiscriminantTest(
+          e as Extract<TExpr, { kind: "binop" }>,
+          ctx,
+          guardSite,
         );
-      case "index":
-        return qIndex(this.emitExpr(e.obj as TExpr), this.emitExpr(e.idx as TExpr));
+        if (disc !== null) return disc;
+        const opRaw = e.op as string;
+        if (opRaw === "in") {
+          const left = this.lowerExpr(e.left as TExpr, ctx, guardSite);
+          const rightExpr = e.right as TExpr;
+          const right = this.lowerExpr(rightExpr, ctx, guardSite);
+          if (rightExpr.ty?.kind === "set") {
+            return loweredEager(qMethod(left.expr, "in", [right.expr]), [left, right]);
+          }
+          if (rightExpr.ty?.kind === "map") {
+            return loweredEager(qMethod(left.expr, "in", [qMethod(right.expr, "keys", [])]), [left, right]);
+          }
+          if (rightExpr.ty?.kind === "array") {
+            const idxB = this.binders.create("_idx");
+            return loweredEager(
+              qMethod(qMethod(right.expr, "indices", []), "exists", [
+                qLambda([idxB], qBinop("==", qIndex(right.expr, qVar(idxB)), left.expr)),
+              ]),
+              [left, right],
+            );
+          }
+          throw new Error(`Unsupported 'in' target type '${rightExpr.ty?.kind}' in Quint contract emitter`);
+        }
+        if (opRaw === "&&" || opRaw === "||" || opRaw === "==>") {
+          const left = this.lowerExpr(e.left as TExpr, ctx, guardSite);
+          const right = this.lowerExpr(
+            e.right as TExpr,
+            withControlDep(ctx, left.untrusted),
+            guardSite,
+          );
+          const qOp = QUINT_BINOPS[opRaw];
+          return loweredShortCircuitBinop(opRaw, left, right, qBinop(qOp, left.expr, right.expr));
+        }
+        if (opRaw === "/" || opRaw === "%") {
+          const left = this.lowerExpr(e.left as TExpr, ctx, guardSite);
+          const right = this.lowerExpr(e.right as TExpr, ctx, guardSite);
+          const helperName = opRaw === "/" ? this.truncDivName : this.truncModName;
+          if (opRaw === "/") this.usesTruncDiv = true;
+          else this.usesTruncMod = true;
+          const divGuard =
+            ctx.controlDep || right.untrusted
+              ? qBinop("!=", right.expr, qInt("0"))
+              : null;
+          return loweredEager(
+            qCallGlobal(helperName, [left.expr, right.expr]),
+            [left, right],
+            divGuard,
+            false,
+          );
+        }
+        const op = Object.hasOwn(QUINT_BINOPS, opRaw) ? QUINT_BINOPS[opRaw] : undefined;
+        if (!op) {
+          throw new Error(`Unsupported binary operator '${opRaw}' in Quint contract emitter`);
+        }
+        const left = this.lowerExpr(e.left as TExpr, ctx, guardSite);
+        const right = this.lowerExpr(e.right as TExpr, ctx, guardSite);
+        return loweredEager(qBinop(op, left.expr, right.expr), [left, right]);
+      }
+      case "conditional": {
+        const cond = this.lowerExpr(e.cond as TExpr, ctx, guardSite);
+        const branchCtx = withControlDep(ctx, cond.untrusted);
+        const thenL = this.lowerExpr(e.then as TExpr, branchCtx, guardSite);
+        const elseL = this.lowerExpr(e.else as TExpr, branchCtx, guardSite);
+        return loweredConditional(cond, thenL, elseL, qIf(cond.expr, thenL.expr, elseL.expr));
+      }
+      case "index": {
+        const objExpr = e.obj as TExpr;
+        const objL = this.lowerExpr(objExpr, ctx, guardSite);
+        const idxL = this.lowerExpr(e.idx as TExpr, ctx, guardSite);
+        const boundsGuard =
+          objExpr.ty?.kind === "array" && (ctx.controlDep || objL.untrusted || idxL.untrusted)
+            ? qBinop(
+                "and",
+                qBinop("<=", qInt("0"), idxL.expr),
+                qBinop("<", idxL.expr, qMethod(objL.expr, "length", [])),
+              )
+            : null;
+        return loweredEager(qIndex(objL.expr, idxL.expr), [objL, idxL], boundsGuard, false);
+      }
       case "field": {
         const obj = e.obj as TExpr;
         const field = e.field as string;
-        const objQ = this.emitExpr(obj);
-        if (field === "length" && obj.ty?.kind === "array") return qMethod(objQ, "length", []);
-        if (field === "size" && obj.ty?.kind === "set") return qMethod(objQ, "size", []);
-        if (field === "size" && obj.ty?.kind === "map") return qMethod(qMethod(objQ, "keys", []), "size", []);
+        const objL = this.lowerExpr(obj, ctx, guardSite);
+        if (field === "length" && obj.ty?.kind === "array") {
+          return loweredEager(qMethod(objL.expr, "length", []), [objL]);
+        }
+        if (field === "size" && obj.ty?.kind === "set") {
+          return loweredEager(qMethod(objL.expr, "size", []), [objL]);
+        }
+        if (field === "size" && obj.ty?.kind === "map") {
+          return loweredEager(qMethod(qMethod(objL.expr, "keys", []), "size", []), [objL]);
+        }
         if (obj.ty?.kind === "user") {
           const meta = this.unions.get(obj.ty.name);
           if (meta && meta.fieldOwners.has(field)) {
-            return qCallGlobal(`${meta.decl.name}_${sanitizeIdent(field)}`, [objQ]);
+            return loweredEager(
+              qCallGlobal(`${meta.decl.name}_${sanitizeIdent(field)}`, [objL.expr]),
+              [objL],
+            );
           }
         }
-        return qField(objQ, field);
+        return loweredEager(qField(objL.expr, field), [objL]);
       }
       case "call": {
         const bid = (e as { builtinId?: string }).builtinId;
@@ -1187,42 +1108,98 @@ class QuintEmitter {
         const rawArgs = e.args as TExpr[];
         if (fnE.kind === "field") {
           const obj = fnE.obj as TExpr;
-          const objQ = this.emitExpr(obj);
           const method = fnE.field as string;
           if ((bid === "set.has" || (obj.ty?.kind === "set" && method === "has")) && rawArgs.length === 1) {
-            return qMethod(qParen(this.emitExpr(rawArgs[0])), "in", [objQ]);
+            const objL = this.lowerExpr(obj, ctx, guardSite);
+            const argL = this.lowerExpr(rawArgs[0], ctx, guardSite);
+            return loweredEager(qMethod(qParen(argL.expr), "in", [objL.expr]), [objL, argL]);
           }
           if ((bid === "map.has" || (obj.ty?.kind === "map" && method === "has")) && rawArgs.length === 1) {
-            return qMethod(qParen(this.emitExpr(rawArgs[0])), "in", [qMethod(objQ, "keys", [])]);
+            const objL = this.lowerExpr(obj, ctx, guardSite);
+            const argL = this.lowerExpr(rawArgs[0], ctx, guardSite);
+            return loweredEager(
+              qMethod(qParen(argL.expr), "in", [qMethod(objL.expr, "keys", [])]),
+              [objL, argL],
+            );
           }
           if ((bid === "map.get" || (obj.ty?.kind === "map" && method === "get")) && rawArgs.length === 1) {
-            return qMethod(objQ, "get", [this.emitExpr(rawArgs[0])]);
+            const objL = this.lowerExpr(obj, ctx, guardSite);
+            const argL = this.lowerExpr(rawArgs[0], ctx, guardSite);
+            const keyGuard =
+              ctx.controlDep || objL.untrusted || argL.untrusted
+                ? qMethod(qParen(argL.expr), "in", [qMethod(objL.expr, "keys", [])])
+                : null;
+            return loweredEager(qMethod(objL.expr, "get", [argL.expr]), [objL, argL], keyGuard, false);
           }
           if ((bid === "map.keys" || (obj.ty?.kind === "map" && method === "keys")) && rawArgs.length === 0) {
-            return qMethod(objQ, "keys", []);
+            const objL = this.lowerExpr(obj, ctx, guardSite);
+            return loweredEager(qMethod(objL.expr, "keys", []), [objL]);
           }
           if ((bid === "array.includes" || (obj.ty?.kind === "array" && method === "includes")) && rawArgs.length === 1) {
-            const needle = this.emitExpr(rawArgs[0]);
+            const objL = this.lowerExpr(obj, ctx, guardSite);
+            const needleL = this.lowerExpr(rawArgs[0], ctx, guardSite);
             const idxB = this.binders.create("_idx");
-            return qMethod(qMethod(objQ, "indices", []), "exists", [
-              qLambda([idxB], qBinop("==", qIndex(objQ, qVar(idxB)), needle)),
-            ]);
+            return loweredEager(
+              qMethod(qMethod(objL.expr, "indices", []), "exists", [
+                qLambda([idxB], qBinop("==", qIndex(objL.expr, qVar(idxB)), needleL.expr)),
+              ]),
+              [objL, needleL],
+            );
           }
         }
-        const args = rawArgs.map(a => this.emitExpr(a));
+        const loweredArgs = rawArgs.map(a => this.lowerExpr(a, ctx, guardSite));
+        const argExprs = loweredArgs.map(a => a.expr);
         if (fnE.kind === "var") {
           const name = String(fnE.name);
           if (this.foldCalls && this.callableDecls.has(name)) {
             this.foldCalls.add(name);
           }
-          return this.emitCall(name, args);
+          const callExpr = this.emitCall(name, argExprs);
+          const callee = this.callableDecls.get(name);
+          const extraWfs: (QExpr | null)[] = [];
+          if (callee && (ctx.controlDep || loweredArgs.some(a => a.untrusted))) {
+            // 1. Check ALL implicit `nat` parameter constraints BEFORE `callee_requires`.
+            for (let j = 0; j < Math.min(callee.params.length, loweredArgs.length); j++) {
+              extraWfs.push(
+                natGuardForExpr(loweredArgs[j].expr, callee.params[j].ty, {
+                  binders: this.binders,
+                  records: this.records,
+                  aliases: this.aliases,
+                  unions: this.unions,
+                  sanitizeIdent,
+                }),
+              );
+            }
+            // 2. Check explicit `callee_requires` with its model arguments.
+            const hasRequires =
+              callee.requires.length > 0 &&
+              (this.isScanPass || this.availableRequires.has(name));
+            if (hasRequires && guardSite) {
+              this.emittedRefs.push({
+                fn: guardSite.fnName,
+                section: "ensures",
+                callerKey: guardSite.callerKey,
+                callee: name,
+                targetKind: "requires",
+              });
+              const reqKey = `${name}_requires`;
+              const reqArgs = [...this.modelArgExprs(reqKey), ...argExprs];
+              extraWfs.push(reqArgs.length > 0 ? qCallGlobal(reqKey, reqArgs) : qGlobal(reqKey));
+            }
+          }
+          return loweredEager(callExpr, loweredArgs, combineAnd(extraWfs), false);
         }
-        return qCallExpr(this.emitExpr(fnE), args);
+        const fnL = this.lowerExpr(fnE, ctx, guardSite);
+        return loweredEager(qCallExpr(fnL.expr, argExprs), [fnL, ...loweredArgs], null, false);
       }
-      case "checkedUnwrap":
-        return this.emitExpr(e.expr as TExpr);
-      case "arrayLiteral":
-        return qList((e.elems as TExpr[]).map(x => this.emitExpr(x)));
+      case "checkedUnwrap": {
+        const inner = this.lowerExpr(e.expr as TExpr, ctx, guardSite);
+        return { ...inner, isTotal: false };
+      }
+      case "arrayLiteral": {
+        const elemLs = (e.elems as TExpr[]).map(x => this.lowerExpr(x, ctx, guardSite));
+        return loweredEager(qList(elemLs.map(x => x.expr)), elemLs);
+      }
       case "record": {
         const fields = e.fields as { name: string; value: TExpr }[];
         if (e.ty?.kind === "user") {
@@ -1233,33 +1210,45 @@ class QuintEmitter {
               const ctor = meta.ctorName.get(discField.value.value as string);
               if (ctor) {
                 const rest = fields.filter(f => f.name !== meta.discriminant);
-                if (rest.length === 0) return qGlobal(ctor);
-                return qCallGlobal(ctor, [
-                  qRecord(rest.map(f => ({ name: f.name, value: this.emitExpr(f.value) }))),
-                ]);
+                if (rest.length === 0) return loweredAtom(qGlobal(ctor));
+                const restLs = rest.map(f => ({ name: f.name, lowered: this.lowerExpr(f.value, ctx, guardSite) }));
+                return loweredEager(
+                  qCallGlobal(ctor, [
+                    qRecord(restLs.map(f => ({ name: f.name, value: f.lowered.expr }))),
+                  ]),
+                  restLs.map(f => f.lowered),
+                );
               }
             }
           }
         }
+        const fieldLs = fields.map(f => ({ name: f.name, lowered: this.lowerExpr(f.value, ctx, guardSite) }));
         if (e.spread) {
-          const baseQ = this.emitExpr(e.spread as TExpr);
-          if (fields.length === 0) return baseQ;
-          return qRecord(
-            fields.map(f => ({ name: f.name, value: this.emitExpr(f.value) })),
-            baseQ,
+          const baseL = this.lowerExpr(e.spread as TExpr, ctx, guardSite);
+          if (fieldLs.length === 0) return baseL;
+          return loweredEager(
+            qRecord(
+              fieldLs.map(f => ({ name: f.name, value: f.lowered.expr })),
+              baseL.expr,
+            ),
+            [baseL, ...fieldLs.map(f => f.lowered)],
           );
         }
-        return qRecord(fields.map(f => ({ name: f.name, value: this.emitExpr(f.value) })));
+        return loweredEager(
+          qRecord(fieldLs.map(f => ({ name: f.name, value: f.lowered.expr }))),
+          fieldLs.map(f => f.lowered),
+        );
       }
       case "forall":
-      case "exists": {
-        const factored = this.factorQuantifierGuard(e);
-        if (factored) return this.emitExpr(factored);
-        return this.emitQuantifier(e.kind, e.var as string, e.body as TExpr, e.varTy as Ty);
-      }
+      case "exists":
+        return this.lowerQuantifier(e.kind, e.var as string, e.body as TExpr, e.varTy as Ty, ctx, guardSite);
       default:
         throw new Error(`Unsupported expression kind in Quint contract emitter: ${e.kind}`);
     }
+  }
+
+  private emitExpr(e: TExpr): QExpr {
+    return this.lowerExpr(e, TRUSTED_CTX).expr;
   }
 
   private tryExtractDefinitionalSpec(fn: TypedFnInfo): TExpr | null {
@@ -1558,10 +1547,13 @@ class QuintEmitter {
     const accB = this.binders.create("_acc");
     const iB = this.binders.create("_i");
     try {
-      return qMethod(qCallGlobal("range", [qInt("0"), this.emitVar(nName)]), "foldl", [
+      const nVar = this.emitVar(nName);
+      const fold = qMethod(qCallGlobal("range", [qInt("0"), nVar]), "foldl", [
         qList([]),
         qLambda([accB, iB], qMethod(qVar(accB), "append", [this.emitExpr(elem)])),
       ]);
+      // `range(0, n)` for `n < 0` is Quint UB (and counts backwards in TS); guard `n <= 0`.
+      return qIf(qBinop("<=", nVar, qInt("0"), false), qList([]), fold);
     } catch {
       return null;
     }
@@ -1761,216 +1753,20 @@ class QuintEmitter {
   }
 
   /**
-   * Short-circuit well-formedness guard for candidate-dependent partial operations
-   * inside an enumerated `ensures` clause (partial callees, array indexing, map lookup,
-   * integer division/modulo). Tracks both data dependence (`tracked`) and control
-   * dependence (`controlDep`) on `\result`, leaving unconditional input-only
-   * subexpressions untouched.
+   * Lower `//@ ensures` clauses as one ordered conjunction with cross-clause
+   * control dependence on `\result`, unconditionally guarding speculative partial
+   * operations while preserving 1-to-1 clause layout for mutation previews.
    */
-  private candidateGuard(
-    e: TExpr,
-    tracked: Set<string>,
-    controlDep: boolean,
-    fnName: string,
-    callerKey: string,
-  ): QExpr | null {
-    if (!controlDep && !this.exprMentionsAny(e, tracked)) return null;
-
-    switch (e.kind) {
-      case "var":
-      case "num":
-      case "bigint":
-      case "bool":
-      case "str":
-      case "havoc":
-        return null;
-
-      case "unop":
-      case "checkedUnwrap":
-        return this.candidateGuard(e.expr as TExpr, tracked, controlDep, fnName, callerKey);
-
-      case "field":
-        return this.candidateGuard(e.obj as TExpr, tracked, controlDep, fnName, callerKey);
-
-      case "index": {
-        const obj = e.obj as TExpr;
-        const idx = e.idx as TExpr;
-        const wfObj = this.candidateGuard(obj, tracked, controlDep, fnName, callerKey);
-        const wfIdx = this.candidateGuard(idx, tracked, controlDep, fnName, callerKey);
-        const boundsGuard =
-          obj.ty?.kind === "array" &&
-          (controlDep || this.exprMentionsAny(obj, tracked) || this.exprMentionsAny(idx, tracked))
-            ? qBinop(
-                "and",
-                qBinop("<=", qInt("0"), this.emitExpr(idx)),
-                qBinop("<", this.emitExpr(idx), qMethod(this.emitExpr(obj), "length", [])),
-              )
-            : null;
-        return this.combineAnd([wfObj, wfIdx, boundsGuard]);
-      }
-
-      case "binop": {
-        const left = e.left as TExpr;
-        const right = e.right as TExpr;
-        const op = e.op as string;
-        const wfL = this.candidateGuard(left, tracked, controlDep, fnName, callerKey);
-        if (op === "&&" || op === "==>" || op === "||") {
-          const rControlDep = controlDep || this.exprMentionsAny(left, tracked);
-          const wfR = this.candidateGuard(right, tracked, rControlDep, fnName, callerKey);
-          if (!wfR) return wfL;
-          const joiner = op === "||" ? "or" : "implies";
-          return this.combineAnd([wfL, qBinop(joiner, this.emitExpr(left), wfR)]);
-        }
-        const wfR = this.candidateGuard(right, tracked, controlDep, fnName, callerKey);
-        if (op === "/" || op === "%") {
-          const divGuard =
-            controlDep || this.exprMentionsAny(right, tracked)
-              ? qBinop("!=", this.emitExpr(right), qInt("0"))
-              : null;
-          return this.combineAnd([wfL, wfR, divGuard]);
-        }
-        return this.combineAnd([wfL, wfR]);
-      }
-
-      case "conditional": {
-        const cond = e.cond as TExpr;
-        const thenE = e.then as TExpr;
-        const elseE = e.else as TExpr;
-        const wfC = this.candidateGuard(cond, tracked, controlDep, fnName, callerKey);
-        const branchControlDep = controlDep || this.exprMentionsAny(cond, tracked);
-        const wfT = this.candidateGuard(thenE, tracked, branchControlDep, fnName, callerKey);
-        const wfE = this.candidateGuard(elseE, tracked, branchControlDep, fnName, callerKey);
-        if (!wfT && !wfE) return wfC;
-        return this.combineAnd([wfC, qIf(this.emitExpr(cond), wfT ?? qBool(true), wfE ?? qBool(true))]);
-      }
-
-      case "arrayLiteral":
-        return this.combineAnd((e.elems as TExpr[]).map(x => this.candidateGuard(x, tracked, controlDep, fnName, callerKey)));
-
-      case "record":
-        return this.combineAnd([
-          e.spread ? this.candidateGuard(e.spread as TExpr, tracked, controlDep, fnName, callerKey) : null,
-          ...(e.fields as { name: string; value: TExpr }[]).map(f =>
-            this.candidateGuard(f.value, tracked, controlDep, fnName, callerKey),
-          ),
-        ]);
-
-      case "call": {
-        const bid = (e as { builtinId?: string }).builtinId;
-        const fnE = e.fn as TExpr;
-        const rawArgs = e.args as TExpr[];
-        if (fnE.kind === "field") {
-          const obj = fnE.obj as TExpr;
-          const method = fnE.field as string;
-          const wfObj = this.candidateGuard(obj, tracked, controlDep, fnName, callerKey);
-          const wfArgs = rawArgs.map(a => this.candidateGuard(a, tracked, controlDep, fnName, callerKey));
-          let keyGuard: QExpr | null = null;
-          if (
-            (bid === "map.get" || (obj.ty?.kind === "map" && method === "get")) &&
-            rawArgs.length === 1 &&
-            (controlDep || this.exprMentionsAny(obj, tracked) || this.exprMentionsAny(rawArgs[0], tracked))
-          ) {
-            keyGuard = qMethod(qParen(this.emitExpr(rawArgs[0])), "in", [qMethod(this.emitExpr(obj), "keys", [])]);
-          }
-          return this.combineAnd([wfObj, ...wfArgs, keyGuard]);
-        }
-        if (fnE.kind === "var") {
-          const name = String(fnE.name);
-          const wfArgs = rawArgs.map(a => this.candidateGuard(a, tracked, controlDep, fnName, callerKey));
-          const callee = this.callableDecls.get(name);
-          const hasRequires =
-            callee &&
-            callee.requires.length > 0 &&
-            (this.isScanPass || this.availableRequires.has(name));
-          if (hasRequires && (controlDep || rawArgs.some(a => this.exprMentionsAny(a, tracked)))) {
-            this.emittedRefs.push({
-              fn: fnName,
-              section: "ensures",
-              callerKey,
-              callee: name,
-              targetKind: "requires",
-            });
-            const reqKey = `${name}_requires`;
-            const reqArgs = [...this.modelArgExprs(reqKey), ...rawArgs.map(a => this.emitExpr(a))];
-            const reqGuard = reqArgs.length > 0 ? qCallGlobal(reqKey, reqArgs) : qGlobal(reqKey);
-            return this.combineAnd([...wfArgs, reqGuard]);
-          }
-          return this.combineAnd(wfArgs);
-        }
-        return this.combineAnd([
-          this.candidateGuard(fnE, tracked, controlDep, fnName, callerKey),
-          ...rawArgs.map(a => this.candidateGuard(a, tracked, controlDep, fnName, callerKey)),
-        ]);
-      }
-
-      case "forall":
-      case "exists": {
-        const factored = this.factorQuantifierGuard(e);
-        if (factored) return this.candidateGuard(factored, tracked, controlDep, fnName, callerKey);
-        const v = e.var as string;
-        const qBinder = this.binders.create(v);
-        const body = e.body as TExpr;
-        let guard: TExpr;
-        let concl: TExpr | null = null;
-        if (e.kind === "forall") {
-          if (body.kind !== "binop" || body.op !== "==>") return null;
-          guard = body.left as TExpr;
-          concl = body.right as TExpr;
-        } else {
-          guard = body;
-        }
-        const dom = this.quantifierDomain(v, guard, e.varTy as Ty);
-        if (!dom) return null;
-        const domWf = this.combineAnd(dom.domExprs.map(de => this.candidateGuard(de, tracked, controlDep, fnName, callerKey)));
-        const domMentionsTracked = dom.domExprs.some(de => this.exprMentionsAny(de, tracked));
-        const innerWf = this.withScope({ [v]: qBinder }, () => {
-          const extraTracked = new Set(tracked);
-          if (domMentionsTracked) extraTracked.add(v);
-          else extraTracked.delete(v);
-          let curControlDep = controlDep || domMentionsTracked;
-          const parts: (QExpr | null)[] = [];
-          const seenExtra: QExpr[] = [];
-          for (const ex of dom.extra) {
-            const wfEx = this.candidateGuard(ex, extraTracked, curControlDep, fnName, callerKey);
-            if (wfEx) {
-              parts.push(
-                seenExtra.length > 0
-                  ? qBinop("implies", qJoin(" and ", seenExtra, true), wfEx)
-                  : wfEx,
-              );
-            }
-            seenExtra.push(this.emitExpr(ex));
-            if (this.exprMentionsAny(ex, extraTracked)) {
-              extraTracked.add(v);
-              curControlDep = true;
-            }
-          }
-          if (concl) {
-            const wfConcl = this.candidateGuard(concl, extraTracked, curControlDep, fnName, callerKey);
-            if (wfConcl) {
-              parts.push(
-                seenExtra.length > 0
-                  ? qBinop("implies", qJoin(" and ", seenExtra, true), wfConcl)
-                  : wfConcl,
-              );
-            }
-          }
-          return this.combineAnd(parts);
-        });
-        const quantWf = innerWf ? qMethod(dom.domain, "forall", [qLambda([qBinder], innerWf)]) : null;
-        return this.combineAnd([domWf, quantWf]);
-      }
-
-      default:
-        return null;
+  private lowerEnsuresClauses(ensures: readonly TExpr[], fnName: string, callerKey: string): QExpr[] {
+    let curCtx = untrustedCtx(["\\result"]);
+    const clauses: QExpr[] = [];
+    for (const e of ensures) {
+      const lowered = this.lowerExpr(e, curCtx, { fnName, callerKey });
+      const body = qParen(lowered.expr);
+      clauses.push(lowered.wf ? qBinop("and", lowered.wf, body) : body);
+      curCtx = withControlDep(curCtx, lowered.untrusted);
     }
-  }
-
-  private emitEnsuresClause(e: TExpr, guardCandidates: boolean, fnName: string, callerKey: string): QExpr {
-    const body = qParen(this.emitExpr(e));
-    if (!guardCandidates) return body;
-    const wf = this.candidateGuard(e, new Set(["\\result"]), false, fnName, callerKey);
-    return wf ? qBinop("and", wf, body) : body;
+    return clauses;
   }
 
   private tryEmitFoldBody(fn: TypedFnInfo): QExpr | null {
@@ -1999,30 +1795,18 @@ class QuintEmitter {
     }
   }
 
-  private extractResultDomain(decl: CallableDecl): QExpr | null {
-    if (decl.returnTy.kind === "bool") return qCallGlobal("Set", [qBool(true), qBool(false)]);
-    if (decl.returnTy.kind !== "int" && decl.returnTy.kind !== "nat") return null;
-    let fallback: QExpr | null = null;
-    for (const ens of decl.ensures) {
-      const dom = this.extractIntDomain("\\result", ens);
-      if (dom) {
-        if (dom.extra.length === 0) return dom.domain;
-        if (fallback === null) fallback = dom.domain;
-      }
+  private tryPlanResultDomain(decl: CallableDecl, callerKey: string): QExpr | null {
+    const refMark = this.emittedRefs.length;
+    const plan = planResultDomain(
+      decl.returnTy,
+      decl.ensures,
+      this.enumerationOps({ fnName: decl.name, callerKey }),
+    );
+    if (!plan) {
+      this.emittedRefs.length = refMark;
+      return null;
     }
-    if (fallback !== null) return fallback;
-    if (decl.ensures.length > 1) {
-      const combined = decl.ensures.reduce((acc, e): TExpr => ({
-        kind: "binop",
-        op: "&&",
-        left: acc,
-        right: e,
-        ty: { kind: "bool" },
-      }));
-      const dom = this.extractIntDomain("\\result", combined);
-      if (dom) return dom.domain;
-    }
-    return null;
+    return plan.expr;
   }
 
   private selectDeclarations(): CallableDecl[] {
@@ -2163,11 +1947,12 @@ class QuintEmitter {
       if (ids.size > 0) this.needs.set(key, [...ids].sort());
     }
     for (const id of scan.emittedOracles) {
+      const validDeps = this.needs.get(`${id}_valid`) ?? [];
       const ensDeps = this.needs.get(`${id}_ensures`) ?? [];
       const origDeps = this.options.explainProbe?.fnName === id
         ? (this.needs.get(`__lsq_orig_ensures:${id}`) ?? [])
         : [];
-      const merged = [...new Set([...ensDeps, ...origDeps])].sort();
+      const merged = [...new Set([...validDeps, ...ensDeps, ...origDeps])].sort();
       if (merged.length > 0) this.needs.set(`${id}_valid`, merged);
     }
     for (const id of scan.emittedCandidates) {
@@ -2227,7 +2012,7 @@ class QuintEmitter {
     let hasWholeRecordEq = false;
 
     for (const ens of fn.ensures) {
-      for (const conjunct of this.splitAnd(ens)) {
+      for (const conjunct of splitAnd(ens)) {
         if (conjunct.kind !== "binop" || (conjunct.op !== "===" && conjunct.op !== "==")) continue;
         const left = conjunct.left as TExpr;
         const right = conjunct.right as TExpr;
@@ -2284,7 +2069,7 @@ class QuintEmitter {
     return fieldExprs;
   }
 
-  private collectModuleScopeNames(): Set<string> {
+  private collectModuleScopeNames(includeArith = true): Set<string> {
     const names = new Set<string>();
     for (const fn of this.mod.functions) {
       names.add(fn.name);
@@ -2320,7 +2105,59 @@ class QuintEmitter {
     for (const sym of this.emittedSymbols) {
       names.add(sym.name);
     }
+    if (includeArith) {
+      names.add(this.truncDivName);
+      names.add(this.truncModName);
+    }
     return names;
+  }
+
+  private initArithHelperNames(): void {
+    const used = new Set<string>([...this.collectModuleScopeNames(false), ...QUINT_RESERVED]);
+    for (const tok of JSON.stringify(this.mod).match(/[A-Za-z_][A-Za-z_0-9]*/g) ?? []) {
+      used.add(tok);
+    }
+    const fresh = (base: string): string => {
+      let name = base;
+      while (used.has(name)) name += "_";
+      used.add(name);
+      return name;
+    };
+    this.truncDivName = fresh("__lsq_truncDiv");
+    this.truncModName = fresh("__lsq_truncMod");
+  }
+
+  private emitArithHelpers(): string[] {
+    const out: string[] = [];
+    if (this.usesTruncDiv) {
+      const h = buildTruncDivHelper(this.truncDivName, this.binders);
+      out.push(
+        renderPureDef({
+          name: h.name,
+          params: h.params,
+          retTy: "int",
+          clauses: [h.body],
+          inlineBody: true,
+        }).code,
+      );
+      out.push("");
+      this.emittedSymbols.push({ name: h.name, kind: "arithmetic helper" });
+    }
+    if (this.usesTruncMod) {
+      const h = buildTruncModHelper(this.truncModName, this.binders);
+      out.push(
+        renderPureDef({
+          name: h.name,
+          params: h.params,
+          retTy: "int",
+          clauses: [h.body],
+          inlineBody: true,
+        }).code,
+      );
+      out.push("");
+      this.emittedSymbols.push({ name: h.name, kind: "arithmetic helper" });
+    }
+    return out;
   }
 
   private emitCandidateHelpers(
@@ -2346,6 +2183,8 @@ class QuintEmitter {
     const frozen = this.options.frozenUniverses?.get(fn.name);
     let universeCode: string;
     let localDeps: string[];
+    let universeUsesTruncDiv = false;
+    let universeUsesTruncMod = false;
 
     if (frozen) {
       if (frozen.recordName !== recordDecl.name) {
@@ -2355,6 +2194,10 @@ class QuintEmitter {
       }
       universeCode = frozen.code;
       localDeps = [...frozen.localDeps];
+      universeUsesTruncDiv = Boolean(frozen.usesTruncDiv);
+      universeUsesTruncMod = Boolean(frozen.usesTruncMod);
+      if (universeUsesTruncDiv) this.usesTruncDiv = true;
+      if (universeUsesTruncMod) this.usesTruncMod = true;
       for (const callee of localDeps) {
         this.emittedRefs.push({
           fn: fn.name,
@@ -2383,6 +2226,10 @@ class QuintEmitter {
     } else {
       const fieldExprs = this.extractCandidateFieldExprs(fn, recordDecl);
       const fields = recordDecl.fields!;
+      const prevDiv = this.usesTruncDiv;
+      const prevMod = this.usesTruncMod;
+      this.usesTruncDiv = false;
+      this.usesTruncMod = false;
 
       universeCode = this.withDefScope(universeKey, fn.params, [], ({ allBinders, paramBinders }) => {
         const localOpts = { collisionStyle: "prefix-underscore" as const, avoid: moduleScope };
@@ -2463,6 +2310,11 @@ class QuintEmitter {
         }).code;
       });
 
+      universeUsesTruncDiv = this.usesTruncDiv;
+      universeUsesTruncMod = this.usesTruncMod;
+      this.usesTruncDiv = prevDiv || universeUsesTruncDiv;
+      this.usesTruncMod = prevMod || universeUsesTruncMod;
+
       const depSet = this.recordLocalCalls(fn.name, "candidates", [...fieldExprs.values()], universeKey);
       localDeps = [...depSet];
     }
@@ -2507,6 +2359,8 @@ class QuintEmitter {
       localDeps,
       recordName: recordDecl.name,
       ...(modelParams !== undefined ? { modelParams } : {}),
+      ...(universeUsesTruncDiv ? { usesTruncDiv: true } : {}),
+      ...(universeUsesTruncMod ? { usesTruncMod: true } : {}),
     });
     this.emittedCandidates.push(fn.name);
     this.emittedSymbols.push({ name: `${fn.name}_universe`, kind: "candidate helper" });
@@ -2649,22 +2503,19 @@ class QuintEmitter {
         const resHint = this.resultName(decl);
         const ensKey = `${decl.name}_ensures`;
         try {
-          const { ensCode, hasResultDomain } = this.withDefScope(
+          const ensCode = this.withDefScope(
             ensKey,
             decl.params,
             [{ sourceName: "\\result", binder: this.binders.create(resHint, { ty: retTy, avoid: this.typeNames }) }],
             ({ allBinders }) => {
-              const resDom = this.extractResultDomain(decl);
-              const guardCandidates = resDom !== null || wantsCandidates;
-              const clauses = decl.ensures.map(e => this.emitEnsuresClause(e, guardCandidates, decl.name, ensKey));
-              const { code } = renderPureDef({
+              const clauses = this.lowerEnsuresClauses(decl.ensures, decl.name, ensKey);
+              return renderPureDef({
                 name: ensKey,
                 params: allBinders,
                 retTy: "bool",
                 clauses,
                 clauseJoiner: " and\n    ",
-              });
-              return { ensCode: code, hasResultDomain: resDom !== null };
+              }).code;
             },
           );
           out.push(ensCode);
@@ -2674,179 +2525,178 @@ class QuintEmitter {
           this.emittedSymbols.push({ name: ensKey, kind: "ensures predicate" });
           this.recordLocalCalls(decl.name, "ensures", decl.ensures);
 
-          if (hasResultDomain) {
-            const probe = this.options.explainProbe;
-            const validKey = `${decl.name}_valid`;
-            if (
-              probe &&
-              probe.fnName === decl.name &&
-              !decl.isExtern &&
-              decl.returnTy.kind === "bool" &&
-              probe.originalFn.returnTy.kind === "bool" &&
-              probe.originalFn.ensures.length > 0
-            ) {
-              const origEnsKey = `__lsq_orig_ensures:${decl.name}`;
-              const probeUsed = this.collectModuleScopeNames();
-              for (const p of decl.params) {
-                probeUsed.add(p.name);
-                probeUsed.add(sanitizeBinderHint(p.name));
-              }
-              for (const id of this.needs.get(validKey) ?? []) {
-                const mp = this.params.get(id);
-                if (mp) probeUsed.add(mp.name);
-              }
-              const origEnsName = this.freshLocalName(`__lsq_orig_${decl.name}_ensures`, probeUsed);
-              const origValidName = this.freshLocalName(`__lsq_orig_${decl.name}_valid`, probeUsed);
-              const mutValidName = this.freshLocalName(`__lsq_mut_${decl.name}_valid`, probeUsed);
-              const probeLocalOpts = { collisionStyle: "prefix-underscore" as const, avoid: probeUsed };
+          const probe = this.options.explainProbe;
+          const validKey = `${decl.name}_valid`;
+          if (
+            probe &&
+            probe.fnName === decl.name &&
+            !decl.isExtern &&
+            decl.returnTy.kind === "bool" &&
+            probe.originalFn.returnTy.kind === "bool" &&
+            probe.originalFn.ensures.length > 0
+          ) {
+            const origEnsKey = `__lsq_orig_ensures:${decl.name}`;
+            const probeUsed = this.collectModuleScopeNames();
+            for (const p of decl.params) {
+              probeUsed.add(p.name);
+              probeUsed.add(sanitizeBinderHint(p.name));
+            }
+            for (const id of this.needs.get(validKey) ?? []) {
+              const mp = this.params.get(id);
+              if (mp) probeUsed.add(mp.name);
+            }
+            const origEnsName = this.freshLocalName(`__lsq_orig_${decl.name}_ensures`, probeUsed);
+            const origValidName = this.freshLocalName(`__lsq_orig_${decl.name}_valid`, probeUsed);
+            const mutValidName = this.freshLocalName(`__lsq_mut_${decl.name}_valid`, probeUsed);
+            const probeLocalOpts = { collisionStyle: "prefix-underscore" as const, avoid: probeUsed };
 
-              const origDecl: CallableDecl = { ...decl, ensures: probe.originalFn.ensures };
-              const origResHint = this.resultName(origDecl, origEnsKey);
-              const origEnsCode = this.withDefScope(
-                origEnsKey,
-                decl.params,
-                [{ sourceName: "\\result", binder: this.binders.create(origResHint, { ty: retTy, avoid: this.typeNames }) }],
-                ({ allBinders }) =>
-                  renderPureDef({
-                    name: origEnsName,
-                    params: allBinders,
-                    retTy: "bool",
-                    clauses: probe.originalFn.ensures.map(e =>
-                      this.emitEnsuresClause(e, true, decl.name, origEnsKey),
-                    ),
-                    clauseJoiner: " and\n    ",
-                  }).code,
-              );
-              this.recordLocalCalls(decl.name, "ensures", probe.originalFn.ensures, origEnsKey);
+            const origDecl: CallableDecl = { ...decl, ensures: probe.originalFn.ensures };
+            const origResHint = this.resultName(origDecl, origEnsKey);
+            const origEnsCode = this.withDefScope(
+              origEnsKey,
+              decl.params,
+              [{ sourceName: "\\result", binder: this.binders.create(origResHint, { ty: retTy, avoid: this.typeNames }) }],
+              ({ allBinders }) =>
+                renderPureDef({
+                  name: origEnsName,
+                  params: allBinders,
+                  retTy: "bool",
+                  clauses: this.lowerEnsuresClauses(probe.originalFn.ensures, decl.name, origEnsKey),
+                  clauseJoiner: " and\n    ",
+                }).code,
+            );
+            this.recordLocalCalls(decl.name, "ensures", probe.originalFn.ensures, origEnsKey);
 
-              const origValidCode = this.withDefScope(
-                origEnsKey,
-                decl.params,
-                [],
-                ({ allBinders, paramBinders, modelBinders }) => {
-                  const resDomQ = this.extractResultDomain(decl)!;
-                  const rB = this.binders.create("_r", probeLocalOpts);
-                  const callArgs = [
-                    ...this.modelArgExprs(origEnsKey, modelBinders),
-                    ...paramBinders.map(qVar),
-                    qVar(rB),
-                  ];
-                  return renderPureDef({
-                    name: origValidName,
-                    params: allBinders,
-                    retTy: "Set[bool]",
-                    clauses: [qMethod(resDomQ, "filter", [qLambda([rB], qCallGlobal(origEnsName, callArgs))])],
-                  }).code;
-                },
-              );
+            const boolDomQ = qCallGlobal("Set", [qBool(true), qBool(false)]);
 
-              const mutValidCode = this.withDefScope(
-                ensKey,
-                decl.params,
-                [],
-                ({ allBinders, paramBinders, modelBinders }) => {
-                  const resDomQ = this.extractResultDomain(decl)!;
-                  const rB = this.binders.create("_r", probeLocalOpts);
-                  const callArgs = [
-                    ...this.modelArgExprs(ensKey, modelBinders),
-                    ...paramBinders.map(qVar),
-                    qVar(rB),
-                  ];
-                  return renderPureDef({
-                    name: mutValidName,
-                    params: allBinders,
-                    retTy: "Set[bool]",
-                    clauses: [qMethod(resDomQ, "filter", [qLambda([rB], qCallGlobal(ensKey, callArgs))])],
-                  }).code;
-                },
-              );
+            const origValidCode = this.withDefScope(
+              origEnsKey,
+              decl.params,
+              [],
+              ({ allBinders, paramBinders, modelBinders }) => {
+                const rB = this.binders.create("_r", probeLocalOpts);
+                const callArgs = [
+                  ...this.modelArgExprs(origEnsKey, modelBinders),
+                  ...paramBinders.map(qVar),
+                  qVar(rB),
+                ];
+                return renderPureDef({
+                  name: origValidName,
+                  params: allBinders,
+                  retTy: "Set[bool]",
+                  clauses: [qMethod(boolDomQ, "filter", [qLambda([rB], qCallGlobal(origEnsName, callArgs))])],
+                }).code;
+              },
+            );
 
-              const probeValidCode = this.withDefScope(
-                validKey,
-                decl.params,
-                [],
-                ({ allBinders, paramBinders, modelBinders }) => {
-                  const origB = this.binders.create("_orig", probeLocalOpts);
-                  const mutB = this.binders.create("_mut", probeLocalOpts);
-                  const origArgs = [...this.modelArgExprs(origEnsKey, modelBinders), ...paramBinders.map(qVar)];
-                  const mutArgs = [...this.modelArgExprs(ensKey, modelBinders), ...paramBinders.map(qVar)];
-                  const origCall = origArgs.length > 0 ? qCallGlobal(origValidName, origArgs) : qGlobal(origValidName);
-                  const mutCall = mutArgs.length > 0 ? qCallGlobal(mutValidName, mutArgs) : qGlobal(mutValidName);
-                  const argsExpr: QExpr =
-                    paramBinders.length === 0
-                      ? qStr("()")
-                      : paramBinders.length === 1
-                        ? qVar(paramBinders[0])
-                        : qTuple(paramBinders.map(qVar));
-                  const debugTuple = qTuple(
-                    [
-                      qCallGlobal("q::debug", [qStr(`__LSQ_ORIG_${probe.tagToken}__`), qVar(origB)]),
-                      qCallGlobal("q::debug", [qStr(`__LSQ_MUT_${probe.tagToken}__`), qVar(mutB)]),
-                      qCallGlobal("q::debug", [qStr(`__LSQ_ARGS_${probe.tagToken}__`), argsExpr]),
-                      qCallGlobal("q::debug", [qStr(`__LSQ_END_${probe.tagToken}__`), qBool(true)]),
-                    ],
-                    8,
-                  );
-                  const body = qBlock(
-                    [
-                      { binder: origB, value: origCall },
-                      { binder: mutB, value: mutCall },
-                    ],
-                    qIf(
-                      qBinop("!=", qVar(origB), qVar(mutB), false),
-                      qField(debugTuple, "_2"),
-                      qVar(mutB),
-                      false,
-                      6,
-                    ),
-                    4,
-                  );
-                  return renderPureDef({
-                    name: validKey,
-                    params: allBinders,
-                    retTy: "Set[bool]",
-                    clauses: [body],
-                    inlineBody: true,
-                  }).code;
-                },
-              );
+            const mutValidCode = this.withDefScope(
+              ensKey,
+              decl.params,
+              [],
+              ({ allBinders, paramBinders, modelBinders }) => {
+                const rB = this.binders.create("_r", probeLocalOpts);
+                const callArgs = [
+                  ...this.modelArgExprs(ensKey, modelBinders),
+                  ...paramBinders.map(qVar),
+                  qVar(rB),
+                ];
+                return renderPureDef({
+                  name: mutValidName,
+                  params: allBinders,
+                  retTy: "Set[bool]",
+                  clauses: [qMethod(boolDomQ, "filter", [qLambda([rB], qCallGlobal(ensKey, callArgs))])],
+                }).code;
+              },
+            );
 
-              out.push(origEnsCode);
-              out.push("");
-              out.push(origValidCode);
-              out.push("");
-              out.push(mutValidCode);
-              out.push("");
-              out.push(`  // Explain probe: compares original vs mutated ${decl.name}_valid answers`);
-              out.push(probeValidCode);
-              out.push("");
-              this.emittedOracles.push(decl.name);
-              this.emittedSymbols.push({ name: validKey, kind: "oracle" });
-            } else {
-              const validCode = this.withDefScope(
-                validKey,
-                decl.params,
-                [],
-                ({ allBinders, paramBinders, modelBinders }) => {
-                  const resDomQ = this.extractResultDomain(decl)!;
-                  const rB = this.binders.create("_r");
-                  const callArgs = [
-                    ...this.modelArgExprs(ensKey, modelBinders),
-                    ...paramBinders.map(qVar),
-                    qVar(rB),
-                  ];
-                  const ensCall = qCallGlobal(ensKey, callArgs);
-                  const filterBody = decl.returnTy.kind === "nat"
-                    ? qBinop("and", qBinop("<=", qInt("0"), qVar(rB)), ensCall, false)
-                    : ensCall;
-                  return renderPureDef({
-                    name: validKey,
-                    params: allBinders,
-                    retTy: `Set[${retTy}]`,
-                    clauses: [qMethod(resDomQ, "filter", [qLambda([rB], filterBody)])],
-                  }).code;
-                },
-              );
+            const probeValidCode = this.withDefScope(
+              validKey,
+              decl.params,
+              [],
+              ({ allBinders, paramBinders, modelBinders }) => {
+                const origB = this.binders.create("_orig", probeLocalOpts);
+                const mutB = this.binders.create("_mut", probeLocalOpts);
+                const origArgs = [...this.modelArgExprs(origEnsKey, modelBinders), ...paramBinders.map(qVar)];
+                const mutArgs = [...this.modelArgExprs(ensKey, modelBinders), ...paramBinders.map(qVar)];
+                const origCall = origArgs.length > 0 ? qCallGlobal(origValidName, origArgs) : qGlobal(origValidName);
+                const mutCall = mutArgs.length > 0 ? qCallGlobal(mutValidName, mutArgs) : qGlobal(mutValidName);
+                const argsExpr: QExpr =
+                  paramBinders.length === 0
+                    ? qStr("()")
+                    : paramBinders.length === 1
+                      ? qVar(paramBinders[0])
+                      : qTuple(paramBinders.map(qVar));
+                const debugTuple = qTuple(
+                  [
+                    qCallGlobal("q::debug", [qStr(`__LSQ_ORIG_${probe.tagToken}__`), qVar(origB)]),
+                    qCallGlobal("q::debug", [qStr(`__LSQ_MUT_${probe.tagToken}__`), qVar(mutB)]),
+                    qCallGlobal("q::debug", [qStr(`__LSQ_ARGS_${probe.tagToken}__`), argsExpr]),
+                    qCallGlobal("q::debug", [qStr(`__LSQ_END_${probe.tagToken}__`), qBool(true)]),
+                  ],
+                  8,
+                );
+                const body = qBlock(
+                  [
+                    { binder: origB, value: origCall },
+                    { binder: mutB, value: mutCall },
+                  ],
+                  qIf(
+                    qBinop("!=", qVar(origB), qVar(mutB), false),
+                    qField(debugTuple, "_2"),
+                    qVar(mutB),
+                    false,
+                    6,
+                  ),
+                  4,
+                );
+                return renderPureDef({
+                  name: validKey,
+                  params: allBinders,
+                  retTy: "Set[bool]",
+                  clauses: [body],
+                  inlineBody: true,
+                }).code;
+              },
+            );
+
+            out.push(origEnsCode);
+            out.push("");
+            out.push(origValidCode);
+            out.push("");
+            out.push(mutValidCode);
+            out.push("");
+            out.push(`  // Explain probe: compares original vs mutated ${decl.name}_valid answers`);
+            out.push(probeValidCode);
+            out.push("");
+            this.emittedOracles.push(decl.name);
+            this.emittedSymbols.push({ name: validKey, kind: "oracle" });
+          } else {
+            const validCode = this.withDefScope(
+              validKey,
+              decl.params,
+              [],
+              ({ allBinders, paramBinders, modelBinders }) => {
+                const resDomQ = this.tryPlanResultDomain(decl, validKey);
+                if (!resDomQ) return null;
+                const rB = this.binders.create("_r");
+                const callArgs = [
+                  ...this.modelArgExprs(ensKey, modelBinders),
+                  ...paramBinders.map(qVar),
+                  qVar(rB),
+                ];
+                const ensCall = qCallGlobal(ensKey, callArgs);
+                const filterBody = decl.returnTy.kind === "nat"
+                  ? qBinop("and", qBinop("<=", qInt("0"), qVar(rB)), ensCall, false)
+                  : ensCall;
+                return renderPureDef({
+                  name: validKey,
+                  params: allBinders,
+                  retTy: `Set[${retTy}]`,
+                  clauses: [qMethod(resDomQ, "filter", [qLambda([rB], filterBody)])],
+                }).code;
+              },
+            );
+            if (validCode !== null) {
               out.push(`  // Nondeterministic oracle: ALL return values permitted by ${decl.name}'s LemmaScript contract`);
               out.push(validCode);
               out.push("");
@@ -2926,13 +2776,18 @@ class QuintEmitter {
     const base = path.basename(sourceName, ".ts");
     const modName = this.options.moduleName ?? `${sanitizeIdent(base)}_contracts`;
     this.planParameters();
+    this.initArithHelperNames();
+    const typeLines = this.emitTypeDecls();
+    const fnLines = this.emitFunctions();
+    const arithLines = this.emitArithHelpers();
     const lines: string[] = [
       `// Generated by lemmascript-quint from ${sourceName}`,
       `// Regenerate with: lemmascript-quint emit ${sourceName}`,
       `module ${modName} {`,
       "",
-      ...this.emitTypeDecls(),
-      ...this.emitFunctions(),
+      ...typeLines,
+      ...arithLines,
+      ...fnLines,
       "}",
       "",
     ];
