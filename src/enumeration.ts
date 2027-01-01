@@ -267,9 +267,7 @@ function arrayLengthOwner(e: TExpr, typeOf: (e: TExpr) => Ty | undefined): TExpr
 }
 
 interface InternalDomainPlan extends DomainPlan {
-  /** True for points, collection membership, `arr.indices()`, and unions of tight branches. */
-  readonly tight: boolean;
-  /** True when evaluating the domain cannot trigger Rust i64 arithmetic overflow. */
+  /** A point, collection, indices, or union that needs no speculative arithmetic. */
   readonly overflowFree: boolean;
 }
 
@@ -345,7 +343,7 @@ function extractConjunctionDomain(
   mode: EnumerationMode,
   ctx: LowerContext,
   ops: EnumerationOps,
-  trustedFirst = false,
+  initial = false,
 ): Omit<InternalDomainPlan, "prefix"> | null {
   const ty = ops.resolveTy?.(vTy) ?? vTy;
   const typeOf = ops.inferExprTy ?? ((e: TExpr) => ops.resolveTy?.(e.ty) ?? e.ty);
@@ -356,7 +354,7 @@ function extractConjunctionDomain(
   // clause 0 (`controlDep: false`), so lower it under TRUSTED_CTX to match
   // `_ensures` and avoid masking precondition violations.
   const lowerAt = (e: TExpr, idx: number) =>
-    ops.lower(e, trustedFirst && idx === 0 ? TRUSTED_CTX : ctx);
+    ops.lower(e, mode === "result" && initial && idx === 0 ? TRUSTED_CTX : ctx);
 
   // A partial expression may cross only a single total, satisfiable
   // one-sided bound. An upper bound alone may exclude every natural.
@@ -378,14 +376,9 @@ function extractConjunctionDomain(
   const isIndicesHi = (b: Bound | null): boolean =>
     !!b && b.strict && !b.offset && !!arrayLengthOwner(b.value, typeOf);
 
-  const guardRangeRefinement = (
-    dom: LoweredExpr,
-    overflowFree: boolean,
-  ): LoweredExpr | null => {
-    const hasRange = !!hi && (!!lo || ty.kind === "nat");
-    if (!hasRange || overflowFree) return dom;
-    if (hi!.offset) return null;
-    if (!total(hi!.value) || (lo && !total(lo.value))) return dom;
+  // A computed point directly following the bounds is reached iff the range
+  // is nonempty. Do not use this argument for a union or across other guards.
+  const guardPoint = (dom: LoweredExpr): LoweredExpr => {
     const loStrict = lo?.strict ?? false;
     const lStatic = lo ? staticIntValue(lo.value) : 0n;
     const rStatic = staticIntValue(hi!.value);
@@ -416,8 +409,17 @@ function extractConjunctionDomain(
 
     const hasRange = !!hi && (!!lo || ty.kind === "nat");
     const hasIndices = hasRange && isZeroLo(lo) && isIndicesHi(hi);
-    const canRefineWith = (overflowFree: boolean): boolean =>
-      !hasRange || overflowFree || !hi!.offset;
+    const point = c.kind === "binop" && (c.op === "===" || c.op === "==")
+      ? otherOperand(v, c.left as TExpr, c.right as TExpr, ops) : null;
+    if (hasRange) {
+      // Only the selected bounds may precede a refinement. An intervening
+      // predicate could exclude every candidate or trap on an extra one.
+      if (idx !== (lo ? 2 : 1) || !total(hi!.value) || (lo && !total(lo.value))) break;
+      // Filtering extra candidates by v + k may overflow. For a shifted cap
+      // keep the interval, except for a single safe nat point (checked below)
+      // or an explicit lower endpoint for an upper-only nat bound.
+      if (hi!.offset && (ty.kind !== "nat" || !total(hi!.offset))) break;
+    }
 
     const bound = matchBound(c, v, ops);
     if (bound) {
@@ -435,7 +437,7 @@ function extractConjunctionDomain(
         }
         // Upgrade a numeric upper bound on `[0, ...]` to `arr.indices()`.
         if (
-          bound.side === "hi" && !partialBound && !hasIndices && isZeroLo(lo) && isIndicesHi(bound) &&
+          bound.side === "hi" && !hi!.offset && !partialBound && !hasIndices && isZeroLo(lo) && isIndicesHi(bound) &&
           total(bound.value) && isOverflowFreeExpr(arrayLengthOwner(bound.value, typeOf)!)
         ) {
           hi = bound;
@@ -457,48 +459,44 @@ function extractConjunctionDomain(
     }
 
     if (partialBound) continue;
+    if (hasRange && hi!.offset && (!point || !isOverflowFreeExpr(point))) break;
     const residual = () => rest.filter((_, i) => i !== idx);
 
     if (c.kind === "binop" && c.op === "||") {
       if (hasIndices) continue;
       const plan = planDisjunction(v, ty, c, mode, ctx, ops);
       if (!plan) continue;
-      if (hasRange) {
-        if (!plan.tight || !plan.domain.isTotal || !canRefineWith(plan.overflowFree)) continue;
-        const domain = guardRangeRefinement(plan.domain, plan.overflowFree);
-        if (!domain) continue;
-        return {
-          domain,
-          nonNegativeGuaranteed: plan.nonNegativeGuaranteed,
-          residual: rest.flatMap((r, j) => j === idx ? plan.residual : [r]),
-          tight: true,
-          overflowFree: plan.overflowFree,
-        };
-      }
+      // Every branch set is constructed eagerly, including skipped alternatives.
+      if (hasRange && (!plan.overflowFree || !plan.domain.isTotal)) break;
       if (plan.domain.isTotal || canHoistPartial(idx)) {
         return {
           domain: plan.domain,
           nonNegativeGuaranteed: plan.nonNegativeGuaranteed,
           residual: rest.flatMap((r, j) => j === idx ? plan.residual : [r]),
-          tight: plan.tight,
           overflowFree: plan.overflowFree,
         };
       }
       continue;
     }
 
-    const point = c.kind === "binop" && (c.op === "===" || c.op === "==")
-      ? otherOperand(v, c.left as TExpr, c.right as TExpr, ops) : null;
-    if (point && (hasRange ? total(point) : (total(point) || canHoistPartial(idx)))) {
-      const overflowFree = isOverflowFreeExpr(point);
-      if (!canRefineWith(overflowFree)) continue;
+    if (point && (total(point) || (!hasRange && canHoistPartial(idx)))) {
+      let overflowFree = isOverflowFreeExpr(point);
+      // A surrounding disjunction or a factored prefix can skip this equality.
+      if (hasRange && !overflowFree && !initial) break;
       const value = lowerAt(point, idx);
-      const rawDomain = loweredEager(qCallGlobal("Set", [value.expr]), [value]);
-      const domain = guardRangeRefinement(rawDomain, overflowFree);
-      if (domain) {
-        return { domain, residual: residual(), nonNegativeGuaranteed: false, tight: true, overflowFree };
+      const set = loweredEager(qCallGlobal("Set", [value.expr]), [value]);
+      let domain = hasRange && !overflowFree ? guardPoint(set) : set;
+      if (hasRange && hi!.offset && staticIntValue(point) !== 0n) {
+        // For v >= 0, v + k is safe if k < 0. Otherwise, screen the
+        // singleton against the cap before evaluating v + k in the filter.
+        const k = lower(hi!.offset), n = lower(hi!.value);
+        const within = qBinop(hi!.strict ? "<" : "<=", value.expr, qBinop("-", n.expr, k.expr));
+        const safe = qBinop("or", qBinop("<", k.expr, qInt("0")),
+          qBinop("and", qBinop(">=", n.expr, qInt("0")), within));
+        domain = loweredGuardedSet(loweredEager(safe, [k, n, value]), set);
+        overflowFree = false;
       }
-      continue;
+      return { domain, residual: residual(), nonNegativeGuaranteed: false, overflowFree };
     }
 
     const member = matchMembership(c, v, ops, typeOf);
@@ -506,7 +504,7 @@ function extractConjunctionDomain(
       continue;
     }
     const overflowFree = isOverflowFreeExpr(member.obj);
-    if (!canRefineWith(overflowFree)) continue;
+    if (hasRange && !overflowFree) break;
     const source = lowerAt(member.obj, idx);
     let rawDomain = source;
     if (member.kind === "map") {
@@ -519,10 +517,7 @@ function extractConjunctionDomain(
         qCallGlobal("Set", []), qLambda([acc, el], insert),
       ]), [source]);
     }
-    const domain = guardRangeRefinement(rawDomain, overflowFree);
-    if (domain) {
-      return { domain, residual: residual(), nonNegativeGuaranteed: false, tight: true, overflowFree };
-    }
+    return { domain: rawDomain, residual: residual(), nonNegativeGuaranteed: false, overflowFree };
   }
 
   if (!hi || (!lo && ty.kind !== "nat")) return null;
@@ -536,7 +531,7 @@ function extractConjunctionDomain(
     return {
       domain: loweredEager(qMethod(arr.expr, "indices", []), [l, arr]),
       residual, nonNegativeGuaranteed: true, indicesOf: arr.expr,
-      tight: true, overflowFree: isOverflowFreeExpr(arrOwner),
+      overflowFree: isOverflowFreeExpr(arrOwner),
     };
   }
 
@@ -548,7 +543,7 @@ function extractConjunctionDomain(
   return {
     domain: loweredEager(range, k ? [l, r, k] : [l, r]),
     residual, nonNegativeGuaranteed: zero,
-    tight: false, overflowFree: false,
+    overflowFree: false,
   };
 }
 
@@ -559,21 +554,21 @@ function planConjunction(
   mode: EnumerationMode,
   ctx: LowerContext,
   ops: EnumerationOps,
-  allowTrustedFirst = false,
+  topLevel = false,
 ): InternalDomainPlan | null {
   const { prefixExprs, rest } = factorPrefix(v, conjuncts, ops.mentionsVar, ops.resolveTy, ops.inferExprTy);
 
   if (mode === "result") {
     // In result mode under FULL_WF_CTX, controlDep is already true, so we only
     // lower `prefixExprs` if the extracted domain is non-total and needs guarding.
-    const res = extractConjunctionDomain(v, vTy, rest, mode, ctx, ops, allowTrustedFirst && prefixExprs.length === 0);
+    const res = extractConjunctionDomain(v, vTy, rest, mode, ctx, ops, topLevel && prefixExprs.length === 0);
     if (!res) return null;
     const prefix = res.domain.isTotal ? [] : lowerPrefixSeq(prefixExprs, ctx, ops).lowered;
     return { prefix, ...res };
   }
 
   const { lowered: prefix, afterCtx } = lowerPrefixSeq(prefixExprs, ctx, ops);
-  const res = extractConjunctionDomain(v, vTy, rest, mode, afterCtx, ops);
+  const res = extractConjunctionDomain(v, vTy, rest, mode, afterCtx, ops, topLevel && prefix.length === 0);
   return res ? { prefix, ...res } : null;
 }
 
@@ -604,7 +599,6 @@ function planDisjunction(
   const branchDomains: LoweredExpr[] = [];
   let allExact = true;
   let allNonNeg = true;
-  let allTight = true;
   let allOverflowFree = true;
 
   for (const branch of branches) {
@@ -639,7 +633,6 @@ function planDisjunction(
     }
 
     if (!bp.nonNegativeGuaranteed) allNonNeg = false;
-    if (!bp.tight) allTight = false;
     if (!bp.overflowFree || bp.prefix.length > 0) allOverflowFree = false;
   }
 
@@ -659,7 +652,6 @@ function planDisjunction(
     domain: acc,
     residual: allExact ? [] : [expr],
     nonNegativeGuaranteed: allNonNeg,
-    tight: allTight,
     overflowFree: allOverflowFree,
   };
 }
@@ -677,7 +669,7 @@ export function planQuantifierDomain(
   if (guard.kind === "binop" && guard.op === "||") {
     return planDisjunction(v, vTy, guard, "quantifier", ctx, ops);
   }
-  return planConjunction(v, vTy, splitAnd(guard), "quantifier", ctx, ops);
+  return planConjunction(v, vTy, splitAnd(guard), "quantifier", ctx, ops, true);
 }
 
 /**

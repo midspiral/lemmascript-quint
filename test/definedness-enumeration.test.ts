@@ -1577,3 +1577,55 @@ export function divExact(a: bigint, b: bigint): bigint {
     }
   }
 });
+
+test("range replacement preserves skipped arithmetic and does not overflow shifted guards", t => {
+  runQuintCheck(
+    t,
+    String.raw`
+export function shortOr(k: number): boolean {
+  //@ ensures \result === exists(i, 0 <= i && i <= 0 && (i === 0 || i === k * k))
+  return true;
+}
+export function shortAnd(k: number): boolean {
+  //@ ensures \result === exists(i, 0 <= i && i <= 0 && i > 0 && i === k * k)
+  return false;
+}
+export function shortIndices(k: number, xs: number[]): boolean {
+  //@ ensures \result === exists(i: nat, 0 <= i && i < 0 && i < xs.length && i === k * k)
+  return false;
+}
+export function shortResult(k: number): number {
+  //@ ensures 0 <= \result && \result <= 0
+  //@ ensures \result === 0 || \result === k * k
+  return 0;
+}
+export function shiftedResult(k: bigint): bigint {
+  //@ ensures 0n <= \result && \result + 1n <= 1n
+  //@ ensures \result === 0n || \result === k
+  return 0n;
+}
+export function shiftedPoint(k: number, n: number, j: number): boolean {
+  //@ ensures \result === exists(i: nat, i + k <= n && i === j)
+  return j >= 0 && j + k <= n;
+}
+export function lastIndex(n: number): boolean {
+  //@ ensures \result === exists(i: nat, i < n && i === n - 1)
+  return n > 0;
+}
+`,
+    `
+  run refinementOrderTest = and(
+    shortOr_valid(4000000000) == Set(true),
+    shortAnd_valid(4000000000) == Set(false),
+    shortIndices_valid(4000000000, [1]) == Set(false),
+    shortResult_valid(4000000000) == Set(0),
+    shiftedResult_valid(9223372036854775807) == Set(0),
+    shiftedPoint_valid(-1, 9223372036854775807, 0) == Set(true),
+    shiftedPoint_valid(1, 1, 9223372036854775807) == Set(false),
+    lastIndex_valid(100000) == Set(true),
+    lastIndex_valid(-9223372036854775807 - 1) == Set(false)
+  )
+`,
+    { backends: ["typescript", "rust"] },
+  );
+});

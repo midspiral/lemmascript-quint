@@ -179,13 +179,15 @@ export interface DomainPlan {
    - **Other types:** scan the remaining conjuncts `r_0, ..., r_{p-1}`
      left-to-right for a point equality (`v === E`), collection membership
      (`v in C` / `.has` / `.includes`), a finite disjunction cover, or a
-     `[lo, hi]` interval. Completing a numeric interval (explicit `[lo, hi]` or
-     an upper-only `nat` bound `[0, hi]`) does not immediately stop the scan:
-     provided no partial bound or unchosen partial conjunct blocks progress,
-     the scan continues for a strictly **tighter** total domain — a point
-     equality, collection membership, `arr.indices()`, or a tight disjunction
-     (every branch is a point, membership, or `arr.indices()`, excluding
-     general/shifted intervals such as `onlyZero`'s `(n <= r && r + k <= n)`).
+     `[lo, hi]` interval. After completing a range, consider replacing it
+     only when the selected bounds account for all earlier unfactored tests
+     and have total endpoints. Keep the original comparisons as filters.
+     A replacement can contain candidates outside the original range.
+     For example, filtering `Set(0, k)` by `v + 1 <= 1` can overflow at
+     `k = i64::MAX`. Keep shifted intervals except for simple natural
+     number points. For `v + k <= n`, adding a negative shift to a natural
+     number is safe. For nonnegative shifts, screen a nonzero point with
+     `n >= 0 && v <= n - k` before filtering. Use `<` for strict bounds.
 3. **Intrinsic `nat` zero, overflow-safe bounds & recursive `nat` filtering:**
    match bounds lazily on raw AST expressions before lowering so discarded
    tentative bounds never emit unused references (and prune unused
@@ -196,8 +198,16 @@ export interface DomainPlan {
    `k >= 0`) so empty ranges at `i64::MIN` or `i64::MAX` never overflow in Rust.
    For `v: nat` (including aliases), an upper bound gives a finite fallback
    range from zero, which a later overflow-free total lower bound can narrow
-   (`r <= n && n <= r` → `n.to(n)`). When a later tighter total domain refines
-   an earlier range, emit it directly if it is overflow-free (e.g. `i + k <= n && i === 0` → `Set(0)`, `i <= N && s.has(i)` → `s`, `-1 <= r <= 1000000 && (r === -1 || (0 <= r && r < xs.length))` → `Set((-1)).union(xs.indices())`) or if static literal bounds are already non-empty (e.g. `0 <= r <= 1000000 && r === a + b` → `Set(a + b)`). For computed arithmetic refinements over a symbolic unshifted range (e.g. `i < n && (i === k * k || i === 1)`), guard the set with the overflow-safe non-emptiness test of the earlier range (`lo <= hi`, `lo < hi`, or `(lo < hi) and ((lo + 1) < hi)`, plus `0 <= hi` for `nat`), and skip computed refinements over shifted ranges so an empty range never forces Rust overflow. Intersect
+   (`r <= n && n <= r` → `n.to(n)`).
+   A point, membership, array indices or a union of such sets may replace a
+   range if constructing the set requires no speculative arithmetic.
+   For an unconditional, unshifted interval followed immediately by a
+   computed equality, test that the interval is nonempty before constructing
+   the point. Thus `i: nat, i < n && i === n - 1` uses
+   `if (0 < n) Set(n - 1) else Set()`. A nonempty interval alone cannot
+   justify computing a later disjunct. For `0 <= i && i <= 0 &&
+   (i === 0 || i === k * k)`, keep the interval so the first alternative
+   short-circuits before the multiplication. Intersect
    every quantifier domain with `v`'s recursive `nat` type invariant (including
    nested `nat` elements in arrays, sets, maps, records, tuples, unions, and
    aliases; eliding the scalar filter when `nonNegativeGuaranteed` is true).
@@ -341,9 +351,9 @@ A union evaluates every operand, whereas `||` may short-circuit an entire branch
    upper-only `nat` bounds (including `v + k <= hi` with negative `k`),
    `i: nat` in `i < n && xs[0] <= i` at `n = 0` on `[]`, capped ranges refined
    by later exact values (`0 <= r <= 1000000` + `r === a + b`), collection
-   membership (`i: nat, i <= N && s.has(i)`), `arr.indices()`, and tight
-   disjunctions (`r === -1 || (0 <= r && r < xs.length)`), guarded computed
-   refinements (`emptySearch`), nested `nat` aliases/collections,
+   membership (`i: nat, i <= N && s.has(i)`), `arr.indices()`, and safe unions
+   (`r === -1 || (0 <= r && r < xs.length)`), guarded computed points
+   (`lastIndex`), skipped arithmetic in disjunctions, nested `nat` aliases/collections,
    `i64::MIN`/`MAX` shifted and strict bound matrix, and discarded tentative
    bounds not leaking `model_*` interpretation parameters.
 5. **Cross-backend `/` and `%`:** all sign combinations (`±5 / ±2`, `±5 % ±2`,
