@@ -542,6 +542,10 @@ function buildShiftedRange(lo: QExpr, loStrict: boolean, hi: QExpr, offset: QExp
   return qBlock(inputs, qIf(qBinop("<", k, zero), negative, qIf(safe, nonnegative, qCallGlobal("Set", []))), 6);
 }
 
+function needsFullPrefix(plan: RawPlan, env: PlanEnv, total: boolean): boolean {
+  return env.mode === "quantifier" ? plan.residual.length === 0 : !total;
+}
+
 /** True iff constructing this domain evaluates no speculative Rust i64 arithmetic. */
 function isDomainConstructionOverflowFree(d: RawDomain, env: PlanEnv): boolean {
   switch (d.kind) {
@@ -553,19 +557,34 @@ function isDomainConstructionOverflowFree(d: RawDomain, env: PlanEnv): boolean {
         (!d.lo || isOverflowFreeExpr(d.lo.value)) &&
         isOverflowFreeExpr(d.hi.value);
     case "union":
+      // Once a child is safe to construct, only a required prefix can add
+      // work. Calling prefixToGuard here would traverse the child twice.
       return d.branches.every(b =>
         isDomainConstructionOverflowFree(b.domain, env) &&
-        prefixToGuard(b, env, isRawDomainTotal(b.domain, env)).length === 0);
+        (!b.prefix.length || !needsFullPrefix(b, env, isRawDomainTotal(b.domain, env))));
   }
 }
 
-function prefixToGuard(plan: RawPlan, env: PlanEnv, emittedTotal: boolean): readonly TExpr[] {
-  if (plan.prefix.length === 0) return [];
-  // Semantically required guards (exact quantifier branch, or partial `_valid`
-  // domain) use the full factored prefix; otherwise guard non-overflow-free
-  // domain construction only with leading conjuncts that preceded the domain.
-  if (env.mode === "quantifier" ? plan.residual.length === 0 : !emittedTotal) return plan.prefix;
-  return isDomainConstructionOverflowFree(plan.domain, env) ? [] : plan.prefix.slice(0, plan.leadingPrefixLen);
+// A later branch may never run. Only speculate simple tests whose operands
+// need no arithmetic. FULL_WF_CTX checks bounds on speculative result reads.
+function safeGuard(e: TExpr): boolean {
+  if (e.kind === "binop" &&
+      ["===", "!==", "==", "!=", "<", "<=", ">", ">=", "&&", "||", "==>", "<==>"].includes(String(e.op))) {
+    return safeGuard(e.left as TExpr) && safeGuard(e.right as TExpr);
+  }
+  if (e.kind === "unop" && e.op === "!") return safeGuard(e.expr as TExpr);
+  if (e.kind === "index") return safeGuard(e.obj as TExpr) && safeGuard(e.idx as TExpr);
+  return isOverflowFreeExpr(e);
+}
+
+function prefixToGuard(plan: RawPlan, env: PlanEnv, emittedTotal: boolean, atStart = false): readonly TExpr[] {
+  if (!plan.prefix.length || needsFullPrefix(plan, env, emittedTotal)) return plan.prefix;
+  if (!plan.leadingPrefixLen || isDomainConstructionOverflowFree(plan.domain, env)) return [];
+  // Preserve short-circuit order. Leave the first unsafe test and everything
+  // after it in the original predicate. The initial result prefix is unconditional.
+  let count = 0;
+  while (count < plan.leadingPrefixLen && (atStart || safeGuard(plan.prefix[count]))) count++;
+  return plan.prefix.slice(0, count);
 }
 
 function emitPlan(plan: RawPlan, ctx: LowerContext, env: PlanEnv, atStart = true): DomainPlan {
@@ -575,7 +594,7 @@ function emitPlan(plan: RawPlan, ctx: LowerContext, env: PlanEnv, atStart = true
     // A leading prefix on a total domain at the start of `_ensures` stays under
     // TRUSTED_CTX so it matches `_ensures` without leaking `model_*` parameters.
     const emitted = emitDomain(plan.domain, plan.initial, ctx, env, atStart);
-    const guardPrefix = prefixToGuard(plan, env, emitted.domain.isTotal);
+    const guardPrefix = prefixToGuard(plan, env, emitted.domain.isTotal, atStart);
     const prefixCtx = !emitted.domain.isTotal || !atStart ? ctx : TRUSTED_CTX;
     const prefix = guardPrefix.length > 0 ? lowerPrefixSeq(guardPrefix, prefixCtx, env.ops).lowered : [];
     return { prefix, ...emitted, residual: plan.residual };

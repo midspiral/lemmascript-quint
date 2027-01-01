@@ -269,6 +269,15 @@ wf            = wf(P) and (P implies (wf(D) and D.forall(v => wf(B(v)))))
 
 A union evaluates every operand, whereas `||` may short-circuit an entire branch.
 
+For optional guards, `P_lead` contains only the initial sequence of binder-free
+tests safe to evaluate before earlier alternatives. Stop at the first test
+that could overflow or call an opaque helper. The initial result prefix already
+runs unconditionally in the source. Preserve required guards in full.
+
+For example, in `r === 0 || (k * k > 0 && r === n + 1)` with `n = -1`, both
+branches contribute only `0`. Testing `k * k` while building the second set
+could overflow even though filtering `0` skips that branch.
+
 - **Results (`_valid`):**
   - Prefer an unconditional total cover whenever a branch's domain `D` is both
     total and overflow-free to construct (leaving unnecessary branch tests in

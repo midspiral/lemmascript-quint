@@ -1987,6 +1987,29 @@ export function nestedNonExact(flag: boolean, k: number): boolean {
   //@ ensures \result === exists(i, (flag && ((i === k * k && i > 0) || i === 1)) || i === 0)
   return true;
 }
+// The first branch already covers the second branch's candidate when n = -1.
+// Domain construction must not force the skipped multiplication.
+export function skippedGuard(k: number, n: number): number {
+  //@ ensures \result === 0 || (k * k > 0 && \result === n + 1)
+  return 0;
+}
+export function skippedQuantGuard(k: number, n: number): boolean {
+  //@ ensures \result === exists(i, i === 0 || (k * k > 0 && i === n + 1 && i >= 0))
+  return true;
+}
+export function skippedForallGuard(k: number, n: number): boolean {
+  //@ ensures \result === forall(i, (i === 0 || (k * k > 0 && i === n + 1 && i >= 0)) ==> i >= 0)
+  return true;
+}
+export function onlyZeroGuard(k: number, n: number): number {
+  //@ ensures !(\result < 0) && \result <= 0
+  //@ ensures \result === 0 || (k * k > 0 && \result === n + 1)
+  return 0;
+}
+export function safeFirst(flag: boolean, k: number, n: number): number {
+  //@ ensures \result === 0 || (flag && k * k > 0 && \result === n + 1)
+  return 0;
+}
 export function overflowFreeNonExact(k: number): boolean {
   //@ ensures \result === exists(i, i === 0 || (k * k > 0 && i === 1 && i > 0))
   return true;
@@ -2092,6 +2115,18 @@ export function resultLaterArithPrefix(n: number, k: number): number {
     O::nonExactForall_valid(false, 4000000000) == Set(true),
     R::nestedNonExact_valid(false, 4000000000) == Set(true),
     O::nestedNonExact_valid(false, 4000000000) == Set(true),
+    R::skippedGuard_valid(4000000000, -1) == Set(0),
+    O::skippedGuard_valid(4000000000, -1) == Set(0),
+    R::skippedQuantGuard_valid(4000000000, -1) == Set(true),
+    O::skippedQuantGuard_valid(4000000000, -1) == Set(true),
+    R::skippedForallGuard_valid(4000000000, -1) == Set(true),
+    O::skippedForallGuard_valid(4000000000, -1) == Set(true),
+    R::onlyZeroGuard_valid(4000000000, 2) == Set(0),
+    O::onlyZeroGuard_valid(4000000000, 2) == Set(0),
+    O::skippedGuard_valid(1, 2) == Set(0, 3),
+    O::skippedGuard_valid(0, 2) == Set(0),
+    O::safeFirst_valid(false, 4000000000, 9223372036854775807) == Set(0),
+    O::safeFirst_valid(true, 4000000000, -1) == Set(0),
     O::overflowFreeNonExact_valid(4000000000) == Set(true),
     O::overflowFreeRangeNonExact_valid(4000000000) == Set(true),
     O::overflowFreeResultRange_valid(4000000000) == Set(0),
@@ -2141,4 +2176,20 @@ export function resultLaterArithPrefix(n: number, k: number): number {
     }
     assert.equal(res.status, 0, `disj_probe (${backend}) failed:\n${res.stdout}\n${res.stderr}`);
   }
+});
+
+test("nested guarded unions avoid exponential traversal", t => {
+  let guard = "i === 1";
+  for (let n = 0; n < 22; n++) guard = `(flag && (${guard}) && i >= 0) || i === 0`;
+  const { src } = fixture(t, String.raw`
+export function nested(flag: boolean): boolean {
+  //@ ensures \result === exists(i, ${guard})
+  return true;
+}
+`);
+  const typed = loadTypedInfo(src, { bodies: true });
+  const start = performance.now();
+  emitQuintFile(typed, "item.ts");
+  const elapsed = performance.now() - start;
+  assert.ok(elapsed < 1500, `22 nested unions took ${elapsed.toFixed(0)}ms to emit`);
 });
