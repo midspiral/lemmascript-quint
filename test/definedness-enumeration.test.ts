@@ -1711,17 +1711,18 @@ test("reference translation (optimizeDomains: false) and Stage 2 optimizations a
   assert.equal(loweredNodes.filter(n => n === badLo).length, 0, "discarded bound must never be lowered");
   assert.equal(loweredNodes.filter(n => n === xVar).length, 1);
 
-  // 2. Acceptance parity on rejected Obligation 2 quantifiers.
+  // 2. Acceptance parity on unsafe quantifiers and unsupported expressions.
   const rejectedCases = [
     `export function bad(xs: number[]): boolean {\n  //@ ensures \\result ==> forall(i, xs[i] > 0 && 0 <= i && i < xs.length ==> xs[i] < 10)\n  return false;\n}\n`,
     `export function bad(xs: number[]): boolean {\n  //@ ensures \\result ==> forall(i, (xs.length > 0 && i === xs[0]) || i === 5 ==> i >= 0)\n  return false;\n}\n`,
-    `export function bad(xs: number[], n: number): boolean {\n  //@ ensures \\result ==> forall(i: nat, i < n && xs[0] <= i ==> i >= 0)\n  return true;\n}\n`,
+    `export function bad(): boolean {\n  //@ ensures \\result === exists(i, 0 <= i && i < 0 && i === 1.5)\n  return false;\n}\n`,
   ];
   for (const srcText of rejectedCases) {
     const { src } = fixture(t, srcText);
     const typed = loadTypedInfo(src, { bodies: true });
     const refRes = emitQuintWithMetadata(typed, "item.ts", { optimizeDomains: false });
     const optRes = emitQuintWithMetadata(typed, "item.ts", { optimizeDomains: true });
+    assert.ok(refRes.diagnostics.some(d => d.severity === "error"), srcText);
     assert.deepEqual(
       refRes.diagnostics.map(d => ({ severity: d.severity, fn: d.fn })),
       optRes.diagnostics.map(d => ({ severity: d.severity, fn: d.fn })),
@@ -1731,6 +1732,22 @@ test("reference translation (optimizeDomains: false) and Stage 2 optimizations a
 
   // 3. Small-input semantic equivalence across every Stage 2 optimization (O1-O5) on TS + Rust.
   const diffSrc = String.raw`
+export function afterUnion(): boolean {
+  //@ ensures \result === exists(i, (i === 0 || i === 1) && i > 1)
+  return false;
+}
+export function beforeUnion(): boolean {
+  //@ ensures \result === forall(i, i > 0 && (i === 0 || i === 1) ==> i > 0)
+  return true;
+}
+export function narrowedUnion(n: number): boolean {
+  //@ ensures \result === exists(i: nat, ((i <= n && n <= i) || i === 0) && i > 0)
+  return n > 0;
+}
+export function partialAfterBound(xs: number[], n: number): boolean {
+  //@ ensures \result ==> forall(i: nat, i < n && xs[0] <= i ==> i >= 0)
+  return false;
+}
 export function helperPlus(x: number): number {
   //@ ensures \result === x + 1
   return x + 1;
@@ -1875,7 +1892,11 @@ export function intCapArrayMembership(xs: number[]): boolean {
   pure val SETS = Set(Set(), Set(-3, -1), Set(-1, 0, 2, 7))
 
   run diffRefVsOptTest = and(
+    R::afterUnion_valid == Set(false) and O::afterUnion_valid == Set(false),
+    R::beforeUnion_valid == Set(true) and O::beforeUnion_valid == Set(true),
     SMALL.forall(n =>
+      R::narrowedUnion_valid(n) == O::narrowedUnion_valid(n) and
+      R::partialAfterBound_valid([], n) == O::partialAfterBound_valid([], n) and
       R::exactNat_valid(n) == O::exactNat_valid(n) and
       R::exactNatQuant_valid(n) == O::exactNatQuant_valid(n) and
       R::lastIndex_valid(n) == O::lastIndex_valid(n) and

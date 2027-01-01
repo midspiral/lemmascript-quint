@@ -237,11 +237,11 @@ interface RawRange {
 }
 
 type RawDomain =
-  | { readonly kind: "empty" }
+  | { readonly kind: "empty"; readonly point: TExpr }
   | { readonly kind: "point"; readonly expr: TExpr; readonly srcIdx: number; readonly guard?: PointGuard }
   | { readonly kind: "membership"; readonly obj: TExpr; readonly collKind: "set" | "map" | "array"; readonly srcIdx: number }
   | RawRange
-  | { readonly kind: "union"; readonly branches: readonly RawPlan[]; readonly expr: TExpr };
+  | { readonly kind: "union"; readonly branches: readonly RawPlan[]; readonly srcIdx: number };
 
 interface RawPlan {
   readonly prefix: readonly TExpr[];
@@ -285,10 +285,14 @@ function isRawDomainOverflowFree(d: RawDomain, env: PlanEnv): boolean {
   }
 }
 
-function unionResidual(branches: readonly RawPlan[], expr: TExpr, env: PlanEnv): readonly TExpr[] {
+// Exactness discharges only this disjunction. Keep every sibling in source order.
+function unionCover(rest: readonly TExpr[], srcIdx: number, branches: readonly RawPlan[], env: PlanEnv): Pick<RawPlan, "domain" | "residual"> {
   const exact = branches.every(bp =>
     bp.residual.length === 0 && (env.mode === "quantifier" || !isRawDomainTotal(bp.domain, env) || bp.prefix.length === 0));
-  return exact ? [] : [expr];
+  return {
+    domain: { kind: "union", branches, srcIdx },
+    residual: exact ? rest.filter((_, i) => i !== srcIdx) : rest,
+  };
 }
 
 // ── Stage 1: Reference translation (first safe cover) ───────
@@ -338,8 +342,8 @@ function extractFirstCover(rest: readonly TExpr[], env: PlanEnv): { domain: RawD
     const residual = () => rest.filter((_, i) => i !== idx);
 
     if (c.kind === "binop" && c.op === "||") {
-      const union = translateDisjunction(c, env);
-      if (union) return { domain: union.domain, residual: rest.flatMap((r, j) => (j === idx ? union.residual : [r])) };
+      const union = translateDisjunction(rest, idx, env);
+      if (union) return { domain: union.domain, residual: union.residual };
       continue;
     }
 
@@ -356,8 +360,8 @@ function extractFirstCover(rest: readonly TExpr[], env: PlanEnv): { domain: RawD
   return null;
 }
 
-function translateDisjunction(expr: TExpr, env: PlanEnv): RawPlan | null {
-  const parts = splitOr(expr);
+function translateDisjunction(rest: readonly TExpr[], idx: number, env: PlanEnv): RawPlan | null {
+  const parts = splitOr(rest[idx]);
   if (parts.length < 2) return null;
   const branches: RawPlan[] = [];
   for (const part of parts) {
@@ -369,7 +373,7 @@ function translateDisjunction(expr: TExpr, env: PlanEnv): RawPlan | null {
     }
     branches.push(bp);
   }
-  return { prefix: [], rest: [expr], domain: { kind: "union", branches, expr }, residual: unionResidual(branches, expr, env), initial: false };
+  return { prefix: [], rest, ...unionCover(rest, idx, branches, env), initial: false };
 }
 
 // ── Stage 2: Domain optimization (cheaper equivalent domain) ─
@@ -395,7 +399,7 @@ function checkStaticRangeNonEmpty(lo: Bound | null, hi: Bound, ty: Ty): boolean 
 function optimizePlan(plan: RawPlan, env: PlanEnv): RawPlan {
   if (plan.domain.kind === "union") {
     const branches = plan.domain.branches.map(b => optimizePlan(b, env));
-    return { ...plan, domain: { kind: "union", branches, expr: plan.domain.expr }, residual: unionResidual(branches, plan.domain.expr, env) };
+    return { ...plan, ...unionCover(plan.rest, plan.domain.srcIdx, branches, env) };
   }
   if (plan.domain.kind !== "range") return plan;
 
@@ -420,7 +424,7 @@ function optimizePlan(plan: RawPlan, env: PlanEnv): RawPlan {
   if (nextIdx >= cur.rest.length) return cur;
   const next = cur.rest[nextIdx];
   const hasIndices = !!rangeIndicesOwner(range, env);
-  const replaceNext = (domain: RawDomain, residual = cur.rest.filter((_, i) => i !== nextIdx)): RawPlan =>
+  const replaceNext = (domain: RawDomain, residual: readonly TExpr[] = cur.rest.filter((_, i) => i !== nextIdx)): RawPlan =>
     ({ ...cur, domain, residual });
 
   // O2: Upgrade unshifted numeric cap on `[0, ...]` to adjacent `v < arr.length` (`arr.indices()`).
@@ -448,7 +452,7 @@ function optimizePlan(plan: RawPlan, env: PlanEnv): RawPlan {
     if (!overflowFree) {
       if (!cur.initial) return cur;
       const nonEmpty = checkStaticRangeNonEmpty(range.lo, range.hi, env.ty);
-      if (nonEmpty === false) return replaceNext({ kind: "empty" });
+      if (nonEmpty === false) return replaceNext({ kind: "empty", point });
       const guard: PointGuard | undefined = nonEmpty === true ? undefined : { kind: "rangeNonEmpty", lo: range.lo, hi: range.hi };
       return replaceNext({ kind: "point", expr: point, srcIdx: nextIdx, guard });
     }
@@ -460,11 +464,11 @@ function optimizePlan(plan: RawPlan, env: PlanEnv): RawPlan {
 
   // O4: Replace numeric cap with adjacent total, overflow-free union.
   if (next.kind === "binop" && next.op === "||") {
-    const rawUnion = translateDisjunction(next, env);
+    const rawUnion = translateDisjunction(cur.rest, nextIdx, env);
     if (!rawUnion) return cur;
     const optUnion = optimizePlan(rawUnion, env);
     if (!isRawDomainOverflowFree(optUnion.domain, env) || !isRawDomainTotal(optUnion.domain, env)) return cur;
-    return replaceNext(optUnion.domain, cur.rest.flatMap((r, j) => (j === nextIdx ? optUnion.residual : [r])));
+    return replaceNext(optUnion.domain, optUnion.residual);
   }
 
   // O5: Replace numeric cap with adjacent overflow-free collection membership.
@@ -553,6 +557,9 @@ function emitDomain(domain: RawDomain, initial: boolean, ctx: LowerContext, env:
 
   switch (domain.kind) {
     case "empty":
+      // The quantifier consumed this equality. Still validate its source even
+      // when no point will be evaluated. Result domains have _ensures for that.
+      if (mode === "quantifier") lower(domain.point);
       return { domain: loweredAtom(qCallGlobal("Set", [])), nonNegativeGuaranteed: false };
 
     case "point": {
@@ -655,7 +662,7 @@ function finalizePlan(raw: RawPlan | null, ctx: LowerContext, env: PlanEnv): Dom
 export function planQuantifierDomain(v: string, vTy: Ty, guard: TExpr, ctx: LowerContext, ops: EnumerationOps): DomainPlan | null {
   const env = makePlanEnv(v, vTy, "quantifier", ops);
   const raw = guard.kind === "binop" && guard.op === "||"
-    ? translateDisjunction(guard, env)
+    ? translateDisjunction([guard], 0, env)
     : translateConjunction(splitAnd(guard), env, true);
   return finalizePlan(raw, ctx, env);
 }
