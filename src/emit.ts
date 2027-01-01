@@ -128,6 +128,8 @@ export interface InternalQuintEmitOptions extends QuintEmitOptions {
   frozenUniverses?: Map<string, FrozenCandidateUniverse>;
   /** Optional probe instrumentation comparing original vs mutated Boolean `_valid` answers. */
   explainProbe?: BooleanOracleExplainProbe;
+  /** Disable Stage 2 finite-domain optimizations for differential testing (default `true`). */
+  optimizeDomains?: boolean;
 }
 
 export interface QuintEmitMetadata {
@@ -916,6 +918,7 @@ class QuintEmitter {
       mentionsVar: (expr, v) => this.mentionsVar(expr, v),
       resolveTy: ty => this.resolveTy(ty),
       inferExprTy: expr => this.inferExprTy(expr),
+      optimizeDomains: this.options.optimizeDomains,
       binders: this.binders,
     };
   }

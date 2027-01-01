@@ -5,6 +5,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { emitQuint, emitQuintFile, loadTypedInfo, mutateContracts, QuintEmitError } from "../src/index.js";
+import { emitQuintWithMetadata } from "../src/emit.js";
 import { isQuintViolationOutput } from "../src/mutate.js";
 import { TRUSTED_CTX, loweredAtom } from "../src/definedness.js";
 import { factorPrefix, planQuantifierDomain, planResultDomain, type EnumerationOps } from "../src/enumeration.js";
@@ -1674,5 +1675,286 @@ export function symbolicRangeMod(lo: number, hi: number, a: number, b: number): 
     const def = qnt.match(new RegExp(`pure def ${name}[\\s\\S]*?(?=\\n\\n|\\n\\})`))?.[0] ?? "";
     assert.ok(def.length > 0, `missing ${name}`);
     assert.doesNotMatch(def, /\.to\(/, `${name} should not widen to an integer range:\n${def}`);
+  }
+});
+
+// ── 7. Three-stage reference vs optimized differential tests ─
+
+test("reference translation (optimizeDomains: false) and Stage 2 optimizations agree on acceptance and small-input semantics", t => {
+  // 1. Discarded tentative bounds are never lowered before Stage 3.
+  const binders = new BinderFactory();
+  const loweredNodes: TExpr[] = [];
+  const xVar: TExpr = { kind: "var", name: "x", ty: { kind: "int" } };
+  const badLo: TExpr = { kind: "var", name: "tentativeLo", ty: { kind: "int" } };
+  const resVar: TExpr = { kind: "var", name: "\\result", ty: { kind: "int" } };
+  const mentionsVar = (e: TExpr, v: string): boolean =>
+    e.kind === "var" ? e.name === v
+      : e.kind === "binop" ? mentionsVar(e.left as TExpr, v) || mentionsVar(e.right as TExpr, v)
+        : false;
+  const mockOps: EnumerationOps = {
+    lower: (e: TExpr) => {
+      loweredNodes.push(e);
+      return loweredAtom(qGlobal(String(e.name)));
+    },
+    mentionsVar,
+    binders,
+  };
+  const discDom = planResultDomain(
+    { kind: "int" },
+    [
+      { kind: "binop", op: "<=", left: badLo, right: resVar, ty: { kind: "bool" } },
+      { kind: "binop", op: "===", left: resVar, right: xVar, ty: { kind: "bool" } },
+    ],
+    mockOps,
+  );
+  assert.ok(discDom);
+  assert.equal(loweredNodes.filter(n => n === badLo).length, 0, "discarded bound must never be lowered");
+  assert.equal(loweredNodes.filter(n => n === xVar).length, 1);
+
+  // 2. Acceptance parity on unsafe quantifiers and unsupported expressions.
+  const rejectedCases = [
+    `export function bad(xs: number[]): boolean {\n  //@ ensures \\result ==> forall(i, xs[i] > 0 && 0 <= i && i < xs.length ==> xs[i] < 10)\n  return false;\n}\n`,
+    `export function bad(xs: number[]): boolean {\n  //@ ensures \\result ==> forall(i, (xs.length > 0 && i === xs[0]) || i === 5 ==> i >= 0)\n  return false;\n}\n`,
+    `export function bad(): boolean {\n  //@ ensures \\result === exists(i, 0 <= i && i < 0 && i === 1.5)\n  return false;\n}\n`,
+  ];
+  for (const srcText of rejectedCases) {
+    const { src } = fixture(t, srcText);
+    const typed = loadTypedInfo(src, { bodies: true });
+    const refRes = emitQuintWithMetadata(typed, "item.ts", { optimizeDomains: false });
+    const optRes = emitQuintWithMetadata(typed, "item.ts", { optimizeDomains: true });
+    assert.ok(refRes.diagnostics.some(d => d.severity === "error"), srcText);
+    assert.deepEqual(
+      refRes.diagnostics.map(d => ({ severity: d.severity, fn: d.fn })),
+      optRes.diagnostics.map(d => ({ severity: d.severity, fn: d.fn })),
+    );
+    assert.deepEqual(refRes.emitted.oracles, optRes.emitted.oracles);
+  }
+
+  // 3. Small-input semantic equivalence across every Stage 2 optimization (O1-O5) on TS + Rust.
+  const diffSrc = String.raw`
+export function afterUnion(): boolean {
+  //@ ensures \result === exists(i, (i === 0 || i === 1) && i > 1)
+  return false;
+}
+export function beforeUnion(): boolean {
+  //@ ensures \result === forall(i, i > 0 && (i === 0 || i === 1) ==> i > 0)
+  return true;
+}
+export function narrowedUnion(n: number): boolean {
+  //@ ensures \result === exists(i: nat, ((i <= n && n <= i) || i === 0) && i > 0)
+  return n > 0;
+}
+export function partialAfterBound(xs: number[], n: number): boolean {
+  //@ ensures \result ==> forall(i: nat, i < n && xs[0] <= i ==> i >= 0)
+  return false;
+}
+export function helperPlus(x: number): number {
+  //@ ensures \result === x + 1
+  return x + 1;
+}
+export function exactNat(n: number): number {
+  //@ type \result nat
+  //@ ensures \result <= n && n <= \result
+  return n;
+}
+export function exactNatQuant(n: number): boolean {
+  //@ ensures \result === exists(i: nat, i <= n && n <= i && i > 0)
+  return n > 0;
+}
+export function shiftedExactNat(k: number, n: number, m: number): boolean {
+  //@ ensures \result === exists(i: nat, i + k <= n && m <= i && i >= 0)
+  return false;
+}
+export function cappedIndices(xs: number[]): number {
+  //@ ensures 0 <= \result && \result <= 6
+  //@ ensures \result < xs.length
+  return 0;
+}
+export function natCappedIndices(xs: number[]): number {
+  //@ type \result nat
+  //@ ensures \result <= 6
+  //@ ensures \result < xs.length
+  return 0;
+}
+export function cappedVar(x: number): number {
+  //@ ensures 0 <= \result && \result <= 6
+  //@ ensures \result === x
+  return x;
+}
+export function shiftedNatZero(k: number, n: number): boolean {
+  //@ ensures \result === exists(i: nat, i + k <= n && i === 0)
+  return k <= n;
+}
+export function shiftedNatVar(k: number, n: number, j: number): boolean {
+  //@ ensures \result === exists(i: nat, i + k <= n && i === j)
+  return j >= 0 && j + k <= n;
+}
+export function cappedSum(a: number, b: number): number {
+  //@ ensures 0 <= \result && \result <= 6
+  //@ ensures \result === a + b
+  return a + b;
+}
+export function symbolicRangeSum(lo: number, hi: number, a: number, b: number): number {
+  //@ ensures lo <= \result && \result <= hi
+  //@ ensures \result === a + b
+  return a + b;
+}
+export function strictSymbolicSum(lo: number, hi: number, a: number, b: number): number {
+  //@ ensures lo < \result && \result < hi
+  //@ ensures \result === a + b
+  return a + b;
+}
+export function lastIndex(n: number): boolean {
+  //@ ensures \result === exists(i: nat, i < n && i === n - 1)
+  return n > 0;
+}
+export function natNegLoSquare(m: number, n: number, k: number): boolean {
+  //@ ensures \result === exists(i: nat, m <= i && i <= n && i === k * k)
+  return false;
+}
+export function staticEmptyPoint(a: number, b: number): number {
+  //@ ensures 0 <= \result && \result < 0
+  //@ ensures \result === a + b
+  return 0;
+}
+export function cappedHelper(x: number): number {
+  //@ ensures 0 <= \result && \result <= 6
+  //@ ensures \result === helperPlus(x)
+  return helperPlus(x);
+}
+export function cappedMod(a: number, b: number): number {
+  //@ ensures 0 <= \result && \result <= 6
+  //@ ensures \result === a % b
+  return a % b;
+}
+export function cappedIndex(xs: number[]): number {
+  //@ ensures 0 <= \result && \result <= 6
+  //@ ensures \result === xs[0]
+  return xs[0];
+}
+export function symbolicRangeMod(lo: number, hi: number, a: number, b: number): number {
+  //@ ensures lo <= \result && \result <= hi
+  //@ ensures \result === a % b
+  return a % b;
+}
+export function cappedDisj(xs: number[]): number {
+  //@ ensures -1 <= \result && \result <= 6
+  //@ ensures \result === -1 || (0 <= \result && \result < xs.length)
+  return -1;
+}
+export function nestedDisjExactNat(flag: boolean, n: number): boolean {
+  //@ ensures \result === exists(i: nat, (flag && i <= n && n <= i) || i === 0)
+  return true;
+}
+export function natCapMembership(n: number, s: ReadonlySet<number>): boolean {
+  //@ ensures \result === forall(i: nat, i <= n && s.has(i) ==> i >= 0)
+  return true;
+}
+export function intCapArrayMembership(xs: number[]): boolean {
+  //@ ensures \result === exists(i, -2 <= i && i <= 4 && xs.includes(i) && i > 0)
+  return false;
+}
+`;
+  const { cwd, src } = fixture(t, diffSrc);
+  const typed = loadTypedInfo(src, { bodies: true });
+  const refEmit = emitQuintWithMetadata(typed, "item.ts", { moduleName: "ref_contracts", optimizeDomains: false });
+  const optEmit = emitQuintWithMetadata(typed, "item.ts", { moduleName: "opt_contracts", optimizeDomains: true });
+
+  assert.deepEqual(refEmit.diagnostics, []);
+  assert.deepEqual(optEmit.diagnostics, []);
+  assert.deepEqual(refEmit.emitted.oracles, optEmit.emitted.oracles);
+
+  // Confirm Stage 2 actually changed domains between reference and optimized output.
+  const defOf = (code: string, name: string) =>
+    code.match(new RegExp(`pure def ${name}[\\s\\S]*?(?=\\n\\n|\\n\\})`))?.[0] ?? "";
+  for (const name of ["exactNat_valid", "cappedIndices_valid", "cappedSum_valid", "cappedMod_valid", "cappedDisj_valid"]) {
+    assert.notEqual(defOf(refEmit.code, name), defOf(optEmit.code, name), `expected Stage 2 to refine ${name}`);
+  }
+  assert.match(defOf(refEmit.code, "cappedSum_valid"), /0\.to\(6\)/);
+  assert.match(defOf(optEmit.code, "cappedSum_valid"), /Set\(\(a \+ b\)\)/);
+  assert.match(defOf(refEmit.code, "natCapMembership_ensures"), /0\.to\(n\)/);
+  assert.doesNotMatch(defOf(optEmit.code, "natCapMembership_ensures"), /\.to\(/);
+
+  if (!hasQuint()) {
+    t.skip("Quint unavailable");
+    return;
+  }
+  writeFileSync(path.join(cwd, "ref_contracts.qnt"), refEmit.code);
+  writeFileSync(path.join(cwd, "opt_contracts.qnt"), optEmit.code);
+  writeFileSync(
+    path.join(cwd, "diff_probe.qnt"),
+    `module diff_probe {
+  import ref_contracts as R from "./ref_contracts"
+  import opt_contracts as O from "./opt_contracts"
+
+  pure val SMALL = Set(-2, -1, 0, 1, 2, 3, 5)
+  pure val LISTS = Set([], [-1], [0, 2], [3, -2, 7], [1, 2, 3, 4, 5, 6, 7, 8])
+  pure val SETS = Set(Set(), Set(-3, -1), Set(-1, 0, 2, 7))
+
+  run diffRefVsOptTest = and(
+    R::afterUnion_valid == Set(false) and O::afterUnion_valid == Set(false),
+    R::beforeUnion_valid == Set(true) and O::beforeUnion_valid == Set(true),
+    SMALL.forall(n =>
+      R::narrowedUnion_valid(n) == O::narrowedUnion_valid(n) and
+      R::partialAfterBound_valid([], n) == O::partialAfterBound_valid([], n) and
+      R::exactNat_valid(n) == O::exactNat_valid(n) and
+      R::exactNatQuant_valid(n) == O::exactNatQuant_valid(n) and
+      R::lastIndex_valid(n) == O::lastIndex_valid(n) and
+      R::cappedVar_valid(n) == O::cappedVar_valid(n) and
+      R::cappedHelper_valid(n) == O::cappedHelper_valid(n) and
+      Set(false, true).forall(f => R::nestedDisjExactNat_valid(f, n) == O::nestedDisjExactNat_valid(f, n))
+    ),
+    LISTS.forall(xs =>
+      R::cappedIndices_valid(xs) == O::cappedIndices_valid(xs) and
+      R::natCappedIndices_valid(xs) == O::natCappedIndices_valid(xs) and
+      R::cappedIndex_valid(xs) == O::cappedIndex_valid(xs) and
+      R::cappedDisj_valid(xs) == O::cappedDisj_valid(xs) and
+      R::intCapArrayMembership_valid(xs) == O::intCapArrayMembership_valid(xs)
+    ),
+    Set(-2, 0, 1, 3).forall(k =>
+      Set(-2, 0, 2, 4).forall(n =>
+        R::shiftedNatZero_valid(k, n) == O::shiftedNatZero_valid(k, n) and
+        Set(-2, 0, 2, 5).forall(j =>
+          R::shiftedNatVar_valid(k, n, j) == O::shiftedNatVar_valid(k, n, j) and
+          R::shiftedExactNat_valid(k, n, j) == O::shiftedExactNat_valid(k, n, j)
+        )
+      )
+    ),
+    Set(-2, 0, 3, 5).forall(a =>
+      Set(-2, 0, 2, 4).forall(b =>
+        R::cappedSum_valid(a, b) == O::cappedSum_valid(a, b) and
+        R::staticEmptyPoint_valid(a, b) == O::staticEmptyPoint_valid(a, b) and
+        R::cappedMod_valid(a, b) == O::cappedMod_valid(a, b) and
+        Set(-1, 0, 3).forall(lo =>
+          Set(-1, 1, 4).forall(hi =>
+            R::symbolicRangeSum_valid(lo, hi, a, b) == O::symbolicRangeSum_valid(lo, hi, a, b) and
+            R::strictSymbolicSum_valid(lo, hi, a, b) == O::strictSymbolicSum_valid(lo, hi, a, b) and
+            R::symbolicRangeMod_valid(lo, hi, a, b) == O::symbolicRangeMod_valid(lo, hi, a, b)
+          )
+        )
+      )
+    ),
+    Set(-2, 0, 2).forall(m =>
+      Set(-1, 0, 4).forall(n =>
+        Set(-2, 0, 2).forall(k => R::natNegLoSquare_valid(m, n, k) == O::natNegLoSquare_valid(m, n, k))
+      )
+    ),
+    Set(-1, 0, 3).forall(n =>
+      SETS.forall(s => R::natCapMembership_valid(n, s) == O::natCapMembership_valid(n, s))
+    )
+  )
+}
+`,
+  );
+
+  for (const backend of ["typescript", "rust"] as const) {
+    const res = spawnSync("quint", ["test", "diff_probe.qnt", `--backend=${backend}`, "--seed=0x42"], {
+      cwd,
+      encoding: "utf8",
+    });
+    if (backend === "rust" && res.status !== 0 && isBackendUnavailable(res.stdout, res.stderr)) {
+      continue;
+    }
+    assert.equal(res.status, 0, `differential ref vs opt (${backend}) failed:\n${res.stdout}\n${res.stderr}`);
   }
 });
