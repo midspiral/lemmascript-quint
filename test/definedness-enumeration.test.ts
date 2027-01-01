@@ -1115,3 +1115,198 @@ export function adjacentMatch(xs: number[]): number[] {
   const adjDef = qnt.match(/pure def adjacentMatch_ensures[\s\S]*?(?=\n\})/)?.[0] ?? "";
   assert.match(adjDef, /\(i \+ 1\) < res\.length\(\)/);
 });
+
+test("nested array, map, and record aliases preserve bounds/key guards and method lowering", t => {
+  runQuintCheck(
+    t,
+    String.raw`
+export type Row = number[];
+export type Matrix = Row[];
+//@ type nat[]
+export type NatRow = number[];
+//@ type NatRow[]
+export type NatMatrix = NatRow[];
+export type Dict = Map<number, Row>;
+export type Dicts = Dict[];
+
+export function safeMatrix(xs: Matrix[]): boolean {
+  //@ ensures \result ==> forall(m: Matrix, xs.includes(m) ==> m[0][0] > 0)
+  return false;
+}
+
+export function safeNatMatrix(xs: NatMatrix[]): boolean {
+  //@ ensures \result ==> forall(m: NatMatrix, xs.includes(m) ==> m[0].length > 0 && m[0][0] >= 0)
+  return false;
+}
+
+export function safeMatrixNested(xs: Matrix[]): boolean {
+  //@ ensures \result ==> forall(m: Matrix, xs.includes(m) ==> forall(r: Row, m.includes(r) ==> r[0] > 0))
+  return false;
+}
+
+export function safeDicts(xs: Dicts[], k: number): boolean {
+  //@ ensures \result ==> forall(ds: Dicts, xs.includes(ds) ==> ds[0].has(k) && ds[0].get(k)[0] > 0)
+  return false;
+}
+`,
+    `
+  run nestedAliasGuardsTest =
+    // [[[]]] has m = [[]], m[0] = [] — must NOT crash with QNT510 on either backend!
+    safeMatrix_valid([[[]]]) == Set(false) and
+    safeMatrix_valid([[]]) == Set(false) and
+    safeMatrix_valid([[[5]]]) == Set(true, false) and
+    safeMatrix_valid([[[-1]]]) == Set(false) and
+    // NatMatrix: m[0].length lowers cleanly and negative nested elements are filtered by nat invariant
+    safeNatMatrix_valid([[[]]]) == Set(false) and
+    safeNatMatrix_valid([[[-1]]]) == Set(true, false) and
+    safeNatMatrix_valid([[[0]]]) == Set(true, false) and
+    // Nested Matrix -> Row alias quantifier also preserves bounds on r[0]
+    safeMatrixNested_valid([[[]]]) == Set(false) and
+    safeMatrixNested_valid([[[5]]]) == Set(true, false) and
+    // Nested Map alias inside Array alias: .has, .get, and [0] all lower and guard cleanly
+    safeDicts_valid([[Map(1 -> [])]], 1) == Set(false) and
+    safeDicts_valid([[Map()]], 1) == Set(false) and
+    safeDicts_valid([[Map(1 -> [7])]], 1) == Set(true, false)
+`,
+    { backends: ["typescript", "rust"] },
+  );
+});
+
+test("shifted nat and int bounds avoid i64 overflow across extreme MIN/MAX combinations", t => {
+  runQuintCheck(
+    t,
+    String.raw`
+export function natShiftLt(k: number, n: number): boolean {
+  //@ ensures \result === forall(i: nat, i + k < n ==> false)
+  return false;
+}
+export function natShiftLe(k: number, n: number): boolean {
+  //@ ensures \result === forall(i: nat, i + k <= n ==> false)
+  return false;
+}
+export function natShiftLit1(n: number): boolean {
+  //@ ensures \result === forall(i: nat, i + 1 < n ==> false)
+  return false;
+}
+export function natShiftLitNeg1(n: number): boolean {
+  //@ ensures \result === forall(i: nat, i + (-1) < n ==> false)
+  return false;
+}
+export function natShiftLitNeg2(n: number): boolean {
+  //@ ensures \result === forall(i: nat, i + (-2) < n ==> false)
+  return false;
+}
+export function intShiftLeLt(lo: number, k: number, n: number): boolean {
+  //@ ensures \result === forall(i, lo <= i && i + k < n ==> false)
+  return false;
+}
+export function intShiftLeLe(lo: number, k: number, n: number): boolean {
+  //@ ensures \result === forall(i, lo <= i && i + k <= n ==> false)
+  return false;
+}
+export function intShiftLtLt(lo: number, k: number, n: number): boolean {
+  //@ ensures \result === forall(i, lo < i && i + k < n ==> false)
+  return false;
+}
+export function intShiftLtLe(lo: number, k: number, n: number): boolean {
+  //@ ensures \result === forall(i, lo < i && i + k <= n ==> false)
+  return false;
+}
+export function natShiftCompound(xs: number[], ys: number[]): boolean {
+  //@ ensures \result ==> (xs.length > 0 && ys.length > 0 && forall(i: nat, i + xs[0] < ys[0] ==> false))
+  return false;
+}
+`,
+    `
+  pure val MIN = -9223372036854775807 - 1
+  pure val MAX = 9223372036854775807
+
+  run shiftedBoundsTest =
+    // Reviewer counterexample: n = MIN, k = 1 must not overflow in Rust!
+    natShiftLt_valid(1, MIN) == Set(true) and
+    natShiftLe_valid(1, MIN) == Set(true) and
+    natShiftLit1_valid(MIN) == Set(true) and
+    natShiftLit1_valid(0) == Set(true) and
+    natShiftLit1_valid(1) == Set(true) and
+    natShiftLit1_valid(2) == Set(false) and
+    natShiftLitNeg1_valid(MIN) == Set(true) and
+    natShiftLitNeg1_valid(-1) == Set(true) and
+    natShiftLitNeg1_valid(0) == Set(false) and
+    natShiftLitNeg2_valid(MIN) == Set(true) and
+    natShiftLitNeg2_valid(-2) == Set(true) and
+    natShiftLitNeg2_valid(-1) == Set(false) and
+    natShiftLitNeg2_valid(0) == Set(false) and
+    // Extreme nat shifted bounds (empty and singleton domains)
+    natShiftLt_valid(MAX, MIN) == Set(true) and
+    natShiftLe_valid(MAX, MIN) == Set(true) and
+    natShiftLt_valid(MAX, 0) == Set(true) and
+    natShiftLe_valid(MAX, 0) == Set(true) and
+    natShiftLt_valid(MAX, MAX) == Set(true) and
+    natShiftLe_valid(MAX, MAX) == Set(false) and
+    natShiftLt_valid(0, MIN) == Set(true) and
+    natShiftLe_valid(0, MIN) == Set(true) and
+    natShiftLt_valid(-1, MIN) == Set(true) and
+    natShiftLe_valid(-1, MIN) == Set(true) and
+    natShiftLt_valid(MIN, MIN) == Set(true) and
+    natShiftLe_valid(MIN, MIN) == Set(false) and
+    // Extreme int shifted bounds across all 4 strictness combinations
+    intShiftLeLt_valid(MIN, 1, MIN) == Set(true) and
+    intShiftLeLe_valid(MIN, 1, MIN) == Set(true) and
+    intShiftLeLt_valid(MIN, 1, MIN + 1) == Set(true) and
+    intShiftLeLe_valid(MIN, 1, MIN + 1) == Set(false) and
+    intShiftLeLt_valid(MIN, 1, MIN + 2) == Set(false) and
+    intShiftLeLe_valid(MIN, MAX, -1) == Set(false) and
+    intShiftLeLt_valid(MIN, MAX, -1) == Set(true) and
+    intShiftLtLe_valid(MIN, MAX, -1) == Set(true) and
+    intShiftLeLt_valid(MIN, MAX, 0) == Set(false) and
+    intShiftLeLe_valid(MIN, MAX, MIN) == Set(true) and
+    intShiftLeLt_valid(MAX, -1, MAX) == Set(false) and
+    intShiftLtLt_valid(MAX, -1, MAX) == Set(true) and
+    intShiftLtLt_valid(MAX - 1, -1, MAX) == Set(false) and
+    intShiftLeLt_valid(MAX, MIN, 0) == Set(false) and
+    intShiftLtLt_valid(MAX, MIN, 0) == Set(true) and
+    intShiftLeLt_valid(MAX, 0, MAX) == Set(true) and
+    intShiftLtLe_valid(MAX, 0, MAX) == Set(true) and
+    intShiftLtLt_valid(MAX, 0, MAX) == Set(true) and
+    intShiftLeLe_valid(MAX, 0, MAX) == Set(false) and
+    // Compound non-atomic shifted endpoints (bound via val _hi / _off)
+    natShiftCompound_valid([1], [MIN]) == Set(true, false) and
+    natShiftCompound_valid([1], [2]) == Set(false) and
+    natShiftCompound_valid([], []) == Set(false) and
+    // Exhaustive grid of empty/small shifted int & nat cases (200+ combinations)
+    Set(MIN, MIN + 1, -2, -1, 0, 1, 2, MAX - 1, MAX).forall(n =>
+      Set(1, 2, MAX).forall(k =>
+        (n <= 0 implies (natShiftLt(k, n) and natShiftLe(k, n))) and
+        (n <= MIN + 1 implies (intShiftLeLt(MIN, k, n) and intShiftLtLt(MIN, k, n) and intShiftLtLe(MIN, k, n)))
+      )
+    ) and
+    Set(-3, -2, -1, 0, 1, 2, 3).forall(lo =>
+      Set(-2, -1, 0, 1, 2).forall(k =>
+        Set(-3, -2, -1, 0, 1, 2, 3).forall(n =>
+          (intShiftLeLt(lo, k, n) == (lo + k >= n)) and
+          (intShiftLeLe(lo, k, n) == (lo + k > n)) and
+          (intShiftLtLt(lo, k, n) == (lo + 1 + k >= n)) and
+          (intShiftLtLe(lo, k, n) == (lo + 1 + k > n))
+        )
+      )
+    )
+`,
+    { backends: ["typescript", "rust"] },
+  );
+});
+
+test("guard deduplication stays fast on 200-conjunct contracts", t => {
+  const distinct = Array.from({ length: 200 }, (_, i) => `xs[${i}] > ${i}`).join(" && ");
+  const repeated = Array.from({ length: 200 }, (_, i) => `\\result[0] > ${i}`).join(" && ");
+  const { src } = fixture(
+    t,
+    `export function distinct200(xs: number[]): boolean {\n  //@ ensures \\result ==> (${distinct})\n  return false;\n}\nexport function repeated200(xs: number[]): number[] {\n  //@ ensures \\result.length >= 0 ==> (${repeated})\n  return xs;\n}\n`,
+  );
+  const info = loadTypedInfo(src, { bodies: true });
+  const t0 = performance.now();
+  const qnt = emitQuintFile(info, "item.ts");
+  const elapsedMs = performance.now() - t0;
+  assert.ok(elapsedMs < 1500, `200-conjunct emission took ${elapsedMs.toFixed(1)}ms (expected <1500ms)`);
+  const repDef = qnt.match(/pure def repeated200_ensures[\s\S]*?(?=\n\})/)?.[0] ?? "";
+  assert.equal((repDef.match(/0 < res\.length\(\)/g) ?? []).length, 1, "repeated200 should check bounds once");
+});

@@ -589,7 +589,7 @@ class QuintEmitter {
     const check = (lhs: TExpr, rhs: TExpr): LoweredExpr | null => {
       if (lhs.kind === "field" && rhs.kind === "str") {
         const obj = lhs.obj as TExpr;
-        const objTy = this.resolveTy(obj.ty);
+        const objTy = this.inferExprTy(obj);
         if (objTy?.kind === "user") {
           const meta = this.unions.get(objTy.name);
           if (meta && lhs.field === meta.discriminant && meta.variantByName.has(rhs.value as string)) {
@@ -821,6 +821,80 @@ class QuintEmitter {
     return cur;
   }
 
+  /**
+   * Resolve the type of a `TExpr`, structurally inferring through indexing,
+   * field projections, map lookups, calls, conditionals, and unwraps when `lsc`
+   * leaves nested alias-derived subexpressions typed as `unknown`.
+   */
+  private inferExprTy(e: TExpr): Ty | undefined {
+    if (e.ty && e.ty.kind !== "unknown") {
+      return this.resolveTy(e.ty);
+    }
+    switch (e.kind) {
+      case "index": {
+        const objTy = this.inferExprTy(e.obj as TExpr);
+        if (objTy?.kind === "array") return this.resolveTy(objTy.elem);
+        const idxExpr = e.idx as TExpr;
+        if (
+          objTy?.kind === "tuple" &&
+          idxExpr.kind === "num" &&
+          typeof idxExpr.value === "number" &&
+          Number.isInteger(idxExpr.value)
+        ) {
+          return this.resolveTy(objTy.elems[idxExpr.value]);
+        }
+        return undefined;
+      }
+      case "field": {
+        const objTy = this.inferExprTy(e.obj as TExpr);
+        const field = e.field as string;
+        if (field === "length" && objTy?.kind === "array") return { kind: "nat" };
+        if (field === "size" && (objTy?.kind === "set" || objTy?.kind === "map")) return { kind: "nat" };
+        if (objTy?.kind === "user") {
+          const rec = this.records.get(objTy.name);
+          const recField = rec?.fields?.find(f => f.name === field);
+          if (recField?.type) return this.resolveTy(recField.type);
+          const owners = this.unions.get(objTy.name)?.fieldOwners.get(field);
+          if (owners && owners.length > 0) return this.resolveTy(owners[0].ty);
+        }
+        return undefined;
+      }
+      case "call": {
+        const fnE = e.fn as TExpr;
+        if (fnE.kind === "field") {
+          const objTy = this.inferExprTy(fnE.obj as TExpr);
+          const method = fnE.field as string;
+          if (method === "get" && objTy?.kind === "map") return this.resolveTy(objTy.value);
+          if (method === "keys" && objTy?.kind === "map") return { kind: "set", elem: objTy.key };
+          if (
+            (method === "has" && (objTy?.kind === "set" || objTy?.kind === "map")) ||
+            (method === "includes" && objTy?.kind === "array")
+          ) {
+            return { kind: "bool" };
+          }
+        } else if (fnE.kind === "var") {
+          const decl = this.callableDecls.get(String(fnE.name));
+          if (decl) return this.resolveTy(decl.returnTy);
+        }
+        return undefined;
+      }
+      case "conditional":
+        return this.inferExprTy(e.then as TExpr) ?? this.inferExprTy(e.else as TExpr);
+      case "checkedUnwrap":
+        return this.inferExprTy(e.expr as TExpr);
+      case "arrayLiteral": {
+        const elems = e.elems as TExpr[];
+        if (elems.length > 0) {
+          const elemTy = this.inferExprTy(elems[0]);
+          if (elemTy) return { kind: "array", elem: elemTy };
+        }
+        return undefined;
+      }
+      default:
+        return this.resolveTy(e.ty);
+    }
+  }
+
   private pruneUnusedRequiresRefs(
     refMark: number,
     usedExprs: readonly (QExpr | null | undefined)[],
@@ -843,6 +917,7 @@ class QuintEmitter {
       lower: (expr, ctx) => this.lowerExpr(expr, ctx, guardSite),
       mentionsVar: (expr, v) => this.mentionsVar(expr, v),
       resolveTy: ty => this.resolveTy(ty),
+      inferExprTy: expr => this.inferExprTy(expr),
       binders: this.binders,
     };
   }
@@ -1056,7 +1131,7 @@ class QuintEmitter {
   }
 
   private lowerExpr(e: TExpr, ctx: LowerContext, guardSite?: GuardSite): LoweredExpr {
-    if (this.resolveTy(e.ty)?.kind === "real") {
+    if (this.inferExprTy(e)?.kind === "real") {
       throw new Error("Real-valued expression is not supported in Quint contracts (Quint only supports exact integers)");
     }
     switch (e.kind) {
@@ -1094,7 +1169,7 @@ class QuintEmitter {
           const left = this.lowerExpr(e.left as TExpr, ctx, guardSite);
           const rightExpr = e.right as TExpr;
           const right = this.lowerExpr(rightExpr, ctx, guardSite);
-          const rightTy = this.resolveTy(rightExpr.ty);
+          const rightTy = this.inferExprTy(rightExpr);
           if (rightTy?.kind === "set") {
             return loweredEager(qMethod(left.expr, "in", [right.expr]), [left, right]);
           }
@@ -1158,8 +1233,10 @@ class QuintEmitter {
         const objExpr = e.obj as TExpr;
         const objL = this.lowerExpr(objExpr, ctx, guardSite);
         const idxL = this.lowerExpr(e.idx as TExpr, ctx, guardSite);
+        const objTy = this.inferExprTy(objExpr);
+        const isArrayIndex = objTy?.kind === "array" || !objTy || objTy.kind === "unknown";
         const boundsGuard =
-          this.resolveTy(objExpr.ty)?.kind === "array" &&
+          isArrayIndex &&
           (ctx.controlDep || objL.untrusted || idxL.untrusted) &&
           !isKnownInBounds(ctx, idxL.expr, objL.expr)
             ? qBinop(
@@ -1174,7 +1251,7 @@ class QuintEmitter {
         const obj = e.obj as TExpr;
         const field = e.field as string;
         const objL = this.lowerExpr(obj, ctx, guardSite);
-        const objTy = this.resolveTy(obj.ty);
+        const objTy = this.inferExprTy(obj);
         if (field === "length" && objTy?.kind === "array") {
           return loweredEager(qMethod(objL.expr, "length", []), [objL]);
         }
@@ -1201,7 +1278,7 @@ class QuintEmitter {
         const rawArgs = e.args as TExpr[];
         if (fnE.kind === "field") {
           const obj = fnE.obj as TExpr;
-          const objTy = this.resolveTy(obj.ty);
+          const objTy = this.inferExprTy(obj);
           const method = fnE.field as string;
           if ((bid === "set.has" || (objTy?.kind === "set" && method === "has")) && rawArgs.length === 1) {
             const objL = this.lowerExpr(obj, ctx, guardSite);
@@ -1296,7 +1373,7 @@ class QuintEmitter {
       }
       case "record": {
         const fields = e.fields as { name: string; value: TExpr }[];
-        const eTy = this.resolveTy(e.ty);
+        const eTy = this.inferExprTy(e);
         if (eTy?.kind === "user") {
           const meta = this.unions.get(eTy.name);
           if (meta) {
@@ -2351,18 +2428,19 @@ class QuintEmitter {
         let unionChain: QExpr | null = null;
         for (let idx = 0; idx < fields.length; idx++) {
           const f = fields[idx];
+          const fTy = this.resolveTy(f.type) ?? f.type;
           const inputVals = sameTypeBinders.map(pb => qField(qVar(pb), f.name));
           let trialSet: QExpr;
-          if (f.type!.kind === "bool") {
+          if (fTy!.kind === "bool") {
             trialSet = qCallGlobal("Set", [qBool(false), qBool(true)]);
-          } else if (f.type!.kind === "int" || f.type!.kind === "nat") {
+          } else if (fTy!.kind === "int" || fTy!.kind === "nat") {
             trialSet = qCallGlobal("Set", [
               ...inputVals,
               qInt("0"),
               qBinop("-", qField(qVar(baseB), f.name), qInt("1"), false),
               qBinop("+", qField(qVar(baseB), f.name), qInt("1"), false),
             ]);
-            if (f.type!.kind === "nat") {
+            if (fTy!.kind === "nat") {
               const natB = this.binders.create("_nat", localOpts);
               trialSet = qMethod(trialSet, "filter", [
                 qLambda([natB], qBinop(">=", qVar(natB), qInt("0"), false)),

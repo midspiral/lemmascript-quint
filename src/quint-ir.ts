@@ -202,6 +202,89 @@ export function unwrapQParen(e: QExpr): QExpr {
   return cur;
 }
 
+const exprKeyCache = new WeakMap<QExpr, string>();
+let nextOpaqueExprKeyId = 1;
+
+/**
+ * Memoized canonical structural key for `QExpr` trees (up to outer `paren`
+ * wrappers). Local variables key by unique `Binder.id` (immune to shadowing).
+ * `lambda` and `block` receive unique per-instance keys so equality stays
+ * conservative (`false`) on distinct binder-introducing nodes.
+ */
+export function qExprKey(raw: QExpr): string {
+  const e = unwrapQParen(raw);
+  const cached = exprKeyCache.get(e);
+  if (cached !== undefined) return cached;
+  let key: string;
+  switch (e.kind) {
+    case "var":
+      key = `v:${e.binder.id}`;
+      break;
+    case "global":
+      key = `g:${JSON.stringify(e.name)}`;
+      break;
+    case "bool":
+      key = e.value ? "b:1" : "b:0";
+      break;
+    case "int":
+      key = `i:${e.value}`;
+      break;
+    case "str":
+      key = `s:${JSON.stringify(e.value)}`;
+      break;
+    case "unop":
+      key = `u(${e.op},${qExprKey(e.expr)})`;
+      break;
+    case "binop":
+      key = `o(${JSON.stringify(e.op)},${qExprKey(e.left)},${qExprKey(e.right)})`;
+      break;
+    case "join":
+      key = `j(${JSON.stringify(e.op)},[${e.parts.map(qExprKey).join(",")}])`;
+      break;
+    case "if":
+      key = `if(${qExprKey(e.cond)},${qExprKey(e.then)},${qExprKey(e.else)})`;
+      break;
+    case "index":
+      key = `idx(${qExprKey(e.obj)},${qExprKey(e.idx)})`;
+      break;
+    case "field":
+      key = `f(${qExprKey(e.obj)},${JSON.stringify(e.field)})`;
+      break;
+    case "call": {
+      const calleeKey =
+        e.callee.kind === "global"
+          ? `cg:${JSON.stringify(e.callee.name)}`
+          : e.callee.kind === "binder"
+            ? `cb:${e.callee.binder.id}`
+            : `ce:${qExprKey(e.callee.expr)}`;
+      key = `c(${calleeKey},[${e.args.map(qExprKey).join(",")}])`;
+      break;
+    }
+    case "method":
+      key = `m(${qExprKey(e.receiver)},${JSON.stringify(e.method)},[${e.args.map(qExprKey).join(",")}])`;
+      break;
+    case "list":
+      key = `l([${e.elems.map(qExprKey).join(",")}])`;
+      break;
+    case "tuple":
+      key = `t([${e.elems.map(qExprKey).join(",")}])`;
+      break;
+    case "record": {
+      const sp = e.spread ? qExprKey(e.spread) : "";
+      const fs = e.fields.map(f => `${JSON.stringify(f.name)}:${qExprKey(f.value)}`).join(",");
+      key = `r(${sp},{${fs}})`;
+      break;
+    }
+    case "paren":
+    case "lambda":
+    case "block":
+      key = `opaque:${nextOpaqueExprKeyId++}`;
+      break;
+  }
+  exprKeyCache.set(e, key);
+  return key;
+}
+
 /**
  * Structural equality on `QExpr` trees (up to outer `paren` wrappers).
  * Local variables compare by unique `Binder.id`, so equality is immune to
@@ -212,85 +295,8 @@ export function qExprEqual(rawA: QExpr, rawB: QExpr): boolean {
   const b = unwrapQParen(rawB);
   if (a === b) return true;
   if (a.kind !== b.kind) return false;
-  switch (a.kind) {
-    case "var":
-      return a.binder.id === (b as typeof a).binder.id;
-    case "global":
-      return a.name === (b as typeof a).name;
-    case "bool":
-      return a.value === (b as typeof a).value;
-    case "int":
-      return a.value === (b as typeof a).value;
-    case "str":
-      return a.value === (b as typeof a).value;
-    case "unop": {
-      const bb = b as typeof a;
-      return a.op === bb.op && qExprEqual(a.expr, bb.expr);
-    }
-    case "binop": {
-      const bb = b as typeof a;
-      return a.op === bb.op && qExprEqual(a.left, bb.left) && qExprEqual(a.right, bb.right);
-    }
-    case "join": {
-      const bb = b as typeof a;
-      return (
-        a.op === bb.op &&
-        a.parts.length === bb.parts.length &&
-        a.parts.every((p, i) => qExprEqual(p, bb.parts[i]))
-      );
-    }
-    case "if": {
-      const bb = b as typeof a;
-      return qExprEqual(a.cond, bb.cond) && qExprEqual(a.then, bb.then) && qExprEqual(a.else, bb.else);
-    }
-    case "index": {
-      const bb = b as typeof a;
-      return qExprEqual(a.obj, bb.obj) && qExprEqual(a.idx, bb.idx);
-    }
-    case "field": {
-      const bb = b as typeof a;
-      return a.field === bb.field && qExprEqual(a.obj, bb.obj);
-    }
-    case "call": {
-      const bb = b as typeof a;
-      if (a.args.length !== bb.args.length || a.callee.kind !== bb.callee.kind) return false;
-      if (a.callee.kind === "global") {
-        if (a.callee.name !== (bb.callee as typeof a.callee).name) return false;
-      } else if (a.callee.kind === "binder") {
-        if (a.callee.binder.id !== (bb.callee as typeof a.callee).binder.id) return false;
-      } else if (!qExprEqual(a.callee.expr, (bb.callee as typeof a.callee).expr)) {
-        return false;
-      }
-      return a.args.every((arg, i) => qExprEqual(arg, bb.args[i]));
-    }
-    case "method": {
-      const bb = b as typeof a;
-      return (
-        a.method === bb.method &&
-        a.args.length === bb.args.length &&
-        qExprEqual(a.receiver, bb.receiver) &&
-        a.args.every((arg, i) => qExprEqual(arg, bb.args[i]))
-      );
-    }
-    case "list":
-    case "tuple": {
-      const bb = b as typeof a;
-      return a.elems.length === bb.elems.length && a.elems.every((el, i) => qExprEqual(el, bb.elems[i]));
-    }
-    case "record": {
-      const bb = b as typeof a;
-      if (Boolean(a.spread) !== Boolean(bb.spread)) return false;
-      if (a.spread && bb.spread && !qExprEqual(a.spread, bb.spread)) return false;
-      return (
-        a.fields.length === bb.fields.length &&
-        a.fields.every((f, i) => f.name === bb.fields[i].name && qExprEqual(f.value, bb.fields[i].value))
-      );
-    }
-    case "paren":
-    case "lambda":
-    case "block":
-      return false;
-  }
+  if (a.kind === "lambda" || a.kind === "block" || a.kind === "paren") return false;
+  return qExprKey(a) === qExprKey(b);
 }
 
 /** Collect every module-level symbol name referenced anywhere in `exprs`. */
