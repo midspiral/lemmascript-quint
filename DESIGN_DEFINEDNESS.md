@@ -179,7 +179,13 @@ export interface DomainPlan {
    - **Other types:** scan the remaining conjuncts `r_0, ..., r_{p-1}`
      left-to-right for a point equality (`v === E`), collection membership
      (`v in C` / `.has` / `.includes`), a finite disjunction cover, or a
-     complete `[lo, hi]` interval, stopping at the first safe cover.
+     `[lo, hi]` interval. Completing a numeric interval (explicit `[lo, hi]` or
+     an upper-only `nat` bound `[0, hi]`) does not immediately stop the scan:
+     provided no partial bound or unchosen partial conjunct blocks progress,
+     the scan continues for a strictly **tighter** total domain — a point
+     equality, collection membership, `arr.indices()`, or a tight disjunction
+     (every branch is a point, membership, or `arr.indices()`, excluding
+     general/shifted intervals such as `onlyZero`'s `(n <= r && r + k <= n)`).
 3. **Intrinsic `nat` zero, overflow-safe bounds & recursive `nat` filtering:**
    match bounds lazily on raw AST expressions before lowering so discarded
    tentative bounds never emit unused references (and prune unused
@@ -188,13 +194,10 @@ export interface DomainPlan {
    shifted upper bounds (`v + k <= hi` / `v + k < hi`: folding strictness into
    `k` when `k < 0`, and checking `hi >= 0 || (lo < 0 && k <= hi - lo)` when
    `k >= 0`) so empty ranges at `i64::MIN` or `i64::MAX` never overflow in Rust.
-   For `v: nat` (including aliases), an upper bound gives a finite range
-   from zero. A later lower bound or equality can refine that range when its
-   value is a variable or integer literal. This keeps `Set(0)` for
-   `i + k <= n && i === 0` and `n.to(n)` for `r <= n && n <= r`.
-   Keep computed points, membership and disjunctions in the ordered guard.
-   Even an empty range could otherwise force arithmetic such as `k * k`
-   while constructing a set in the Rust evaluator. Intersect
+   For `v: nat` (including aliases), an upper bound gives a finite fallback
+   range from zero, which a later overflow-free total lower bound can narrow
+   (`r <= n && n <= r` → `n.to(n)`). When a later tighter total domain refines
+   an earlier range, emit it directly if it is overflow-free (e.g. `i + k <= n && i === 0` → `Set(0)`, `i <= N && s.has(i)` → `s`, `-1 <= r <= 1000000 && (r === -1 || (0 <= r && r < xs.length))` → `Set((-1)).union(xs.indices())`) or if static literal bounds are already non-empty (e.g. `0 <= r <= 1000000 && r === a + b` → `Set(a + b)`). For computed arithmetic refinements over a symbolic unshifted range (e.g. `i < n && (i === k * k || i === 1)`), guard the set with the overflow-safe non-emptiness test of the earlier range (`lo <= hi`, `lo < hi`, or `(lo < hi) and ((lo + 1) < hi)`, plus `0 <= hi` for `nat`), and skip computed refinements over shifted ranges so an empty range never forces Rust overflow. Intersect
    every quantifier domain with `v`'s recursive `nat` type invariant (including
    nested `nat` elements in arrays, sets, maps, records, tuples, unions, and
    aliases; eliding the scalar filter when `nonNegativeGuaranteed` is true).
@@ -246,13 +249,20 @@ A union evaluates every operand, whereas `||` may short-circuit an entire branch
     (leaving unnecessary branch tests in `_ensures`).
     *Example:* `r === 0 || (xs[0] > 0 && r === 1)` uses `{0, 1}` and lets the
     ordered `_ensures` filter return `{0}` on `[]`.
-  - Guard **every** accepted partial `_valid` domain — both conjunctions (even
-    when `P` is empty, treated as `true`, e.g. `0 <= r && r === xs[0]` → `Set()`
-    on `[]`) and guarded disjunction branches (non-empty `P`) — under full
-    definedness (`controlDep: true`) as `if (wf(P) and P and wf(D)) D else Set()`
-    in that order. On failure, only that branch contributes `Set()`.
+  - Guard every **preceded or conditional** partial `_valid` domain — both
+    conjunctions with a non-empty prefix `P` or earlier conjunct (e.g.
+    `0 <= r && r === xs[0]` at index 1 → `Set()` on `[]`) and guarded
+    disjunction branches (non-empty `P`) — under full definedness
+    (`controlDep: true`) as `if (wf(P) and P and wf(D)) D else Set()` in that
+    order. On failure, only that branch contributes `Set()`.
     *Example:* `r === 0 || (flag && r === xs[0])` returns `{0}` on `([], true)`
     without crashing.
+  - Leave an **unconditional** first-clause `_valid` domain (`P` empty,
+    non-disjunction, partial source at index 0, e.g. `requires xs.length > 0;
+    ensures \result === xs[0]`) unguarded under `TRUSTED_CTX`: every candidate
+    in `_ensures` clause 0 evaluates it unconditionally under `controlDep: false`,
+    so keeping `_valid` unguarded matches `_ensures` and surfaces precondition
+    violations rather than silently disabling `oneOf()` with `Set()`.
   - Keep declining unguarded partial disjunction branches (`P` empty inside
     `||`) when no independent safe cover is available (omit `_valid`).
 - **Quantifiers:**
@@ -310,7 +320,9 @@ A union evaluates every operand, whereas `||` may short-circuit an entire branch
    non-total branch prefix `i === 5 || (xs[0] > 0 && 0 <= i && i < xs.length)`
    all fail closed.
 2. **Obligation 1 vs. 2, booleans, and disjunctions:** multi-clause guarded
-   `_valid`, empty-prefix partial `0 <= r && r === xs[0]` → `Set()` on `[]`,
+   `_valid`, preceded empty-prefix partial `0 <= r && r === xs[0]` → `Set()` on
+   `[]`, unconditional first-clause `requires xs.length > 0; ensures \result === xs[0]`
+   raising a runtime error on `[]` (not masked as `Set()`),
    `r === 0 || (flag && r === xs[0])` on `([], true)` → `Set(0)`,
    `r === 0 || (xs[0] > 0 && r === 1)` on `[]` → `Set(0)`,
    `guardedChoice_valid`, `exists(b: boolean, flags.has(b) || (flag && b === xs[0]))`
@@ -325,11 +337,15 @@ A union evaluates every operand, whereas `||` may short-circuit an entire branch
    `forall(i, \result && i === 0 ==> xs[0] > 0)` and
    `forall(i, 0 <= i && i < \result ==> xs[0] > 0)` on `[]` avoid reading `xs`;
    `repeatVal(-1, v) == []`.
-4. **Intrinsic `nat` & overflow-safe bounds:** upper-only `nat` bounds (including
-   `v + k <= hi` with negative `k`), `i: nat` in `i < n && xs[0] <= i` at
-   `n = 0` on `[]`, nested `nat` aliases/collections, `i64::MIN`/`MAX` shifted
-   and strict bound matrix, and discarded tentative bounds not leaking
-   `model_*` interpretation parameters.
+4. **Intrinsic `nat`, capped-range refinement & overflow-safe bounds:**
+   upper-only `nat` bounds (including `v + k <= hi` with negative `k`),
+   `i: nat` in `i < n && xs[0] <= i` at `n = 0` on `[]`, capped ranges refined
+   by later exact values (`0 <= r <= 1000000` + `r === a + b`), collection
+   membership (`i: nat, i <= N && s.has(i)`), `arr.indices()`, and tight
+   disjunctions (`r === -1 || (0 <= r && r < xs.length)`), guarded computed
+   refinements (`emptySearch`), nested `nat` aliases/collections,
+   `i64::MIN`/`MAX` shifted and strict bound matrix, and discarded tentative
+   bounds not leaking `model_*` interpretation parameters.
 5. **Cross-backend `/` and `%`:** all sign combinations (`±5 / ±2`, `±5 % ±2`,
    `i64::MIN` boundaries, `0 / 0` and `0 % 0` mutation runtime-error
    preservation, plus frozen `--candidates` universe stability across

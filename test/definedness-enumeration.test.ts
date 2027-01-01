@@ -33,7 +33,7 @@ function isBackendUnavailable(stdout: string, stderr: string): boolean {
   ) {
     return false;
   }
-  return /spawn\s+(?:EPERM|ENOENT|EACCES)|failed to download|ENOTFOUND|ECONNREFUSED|ETIMEDOUT|unable to locate a java runtime|no java runtime|java:.*not found|not installed/i.test(
+  return /spawn\s+(?:EPERM|ENOENT|EACCES)|failed to download|failed to fetch|ENOTFOUND|ECONNREFUSED|ETIMEDOUT|unable to locate a java runtime|no java runtime|java:.*not found|not installed/i.test(
     combined,
   );
 }
@@ -742,6 +742,18 @@ export function truncBigMod(a: bigint, b: bigint): bigint {
   //@ ensures \result === a % b
   return a % b;
 }
+
+export function guardedDiv(a: bigint, b: bigint): bigint {
+  //@ ensures b !== 0n
+  //@ ensures \result === a / b
+  return a / b;
+}
+
+export function guardedMod(a: number, b: number): number {
+  //@ ensures b !== 0
+  //@ ensures \result === a % b
+  return a % b;
+}
 `,
   );
 
@@ -810,6 +822,7 @@ export function truncBigMod(a: bigint, b: bigint): bigint {
     false,
   );
   assert.equal(isBackendUnavailable("", "Error: spawn EPERM\n  at apalache.js"), true);
+  assert.equal(isBackendUnavailable("", "Failed to fetch from GitHub: Forbidden"), true);
 
   writeFileSync(
     path.join(cwd, "arith_probe.qnt"),
@@ -818,10 +831,10 @@ export function truncBigMod(a: bigint, b: bigint): bigint {
   var done: bool
   var zeroDiv: int
   action init = all { done' = AllSignsMatch, zeroDiv' = 0 }
-  action step = all { done' = (truncDiv_valid(5, zeroDiv) == Set() and truncMod_valid(5, zeroDiv) == Set()), zeroDiv' = zeroDiv }
+  action step = all { done' = (guardedDiv_valid(5, zeroDiv) == Set() and guardedMod_valid(5, zeroDiv) == Set()), zeroDiv' = zeroDiv }
   ${cases}
   val Inv = done and AllSignsMatch
-  run allSignsTest = AllSignsMatch and truncDiv_valid(5, 0) == Set() and truncMod_valid(5, 0) == Set()
+  run allSignsTest = AllSignsMatch and guardedDiv_valid(5, 0) == Set() and guardedMod_valid(5, 0) == Set()
 }
 `,
   );
@@ -1373,6 +1386,7 @@ export function natUpperThenPartial(xs: number[], n: number): boolean {
       hasZeroUnderShift_valid(0, 200000) == Set(true),
       hasZeroUnderShift_valid(5, 3) == Set(false),
       emptySearch_valid(0, 4000000000) == Set(false),
+      emptySearch_valid(200000, 3) == Set(true),
       onlyZero_valid(maxI64, -1) == Set(0),
       natUpperThenPartial_valid([], 0) == Set(false, true),
       natUpperThenPartial_valid([5], 1) == Set(false, true),
@@ -1385,4 +1399,181 @@ export function natUpperThenPartial(xs: number[], n: number): boolean {
   const shiftFn = qnt.match(/pure def hasZeroUnderShift_ensures[\s\S]*?(?=\n\n)/)?.[0] ?? "";
   assert.match(shiftFn, /Set\(0\)/, "exists(i: nat, i + k <= n && i === 0) should enumerate Set(0)");
   assert.doesNotMatch(shiftFn, /\.to\(/, "should not prematurely commit to 0.to(n - k)");
+});
+
+test("capped ranges refine to later exact values, membership, indices, and tight disjunctions without Rust overflow", t => {
+  const qnt = runQuintCheck(
+    t,
+    String.raw`
+export function cappedSum(a: number, b: number): number {
+  //@ ensures 0 <= \result && \result <= 1000000
+  //@ ensures \result === a + b
+  return a + b;
+}
+
+export function cappedNatSum(a: number, b: number): number {
+  //@ type \result nat
+  //@ ensures \result <= 4294967295
+  //@ ensures \result === a + b
+  return a + b;
+}
+
+export function cappedDisj(xs: number[]): number {
+  //@ ensures -1 <= \result && \result <= 1000000
+  //@ ensures \result === -1 || (0 <= \result && \result < xs.length)
+  return -1;
+}
+
+export function cappedIndices(xs: number[]): number {
+  //@ ensures 0 <= \result && \result <= 1000000
+  //@ ensures \result < xs.length
+  return 0;
+}
+
+export function natCapMembership(n: number, s: ReadonlySet<number>): boolean {
+  //@ ensures \result === forall(i: nat, i <= n && s.has(i) ==> i >= 0)
+  return true;
+}
+
+export function symbolicRangeSum(lo: number, hi: number, a: number, b: number): number {
+  //@ ensures lo <= \result && \result <= hi
+  //@ ensures \result === a + b
+  return a + b;
+}
+
+export function strictSymbolicRangeSum(lo: number, hi: number, a: number, b: number): number {
+  //@ ensures lo < \result && \result < hi
+  //@ ensures \result === a + b
+  return a + b;
+}
+
+export function natNegLoEmptySquare(m: number, n: number, k: number): boolean {
+  //@ ensures \result === exists(i: nat, m <= i && i <= n && i === k * k)
+  return false;
+}
+`,
+    `
+  pure val MAX = 9223372036854775807
+
+  run cappedRangeRefinementTest =
+    cappedSum_valid(3, 4) == Set(7) and
+    cappedSum_valid(-1, 0) == Set() and
+    cappedNatSum_valid(10, 20) == Set(30) and
+    cappedNatSum_valid(-5, 1) == Set() and
+    cappedDisj_valid([10, 20]) == Set(-1, 0, 1) and
+    cappedDisj_valid([]) == Set(-1) and
+    cappedIndices_valid([10, 20]) == Set(0, 1) and
+    cappedIndices_valid([]) == Set() and
+    natCapMembership_valid(200000, Set(-5, 1, 2)) == Set(true) and
+    // Empty symbolic ranges must guard arithmetic refinements against Rust overflow.
+    symbolicRangeSum_valid(10, 5, MAX, 1) == Set() and
+    symbolicRangeSum_valid(0, 1000000, 3, 4) == Set(7) and
+    strictSymbolicRangeSum_valid(MAX, MAX, MAX, 1) == Set() and
+    strictSymbolicRangeSum_valid(0, 1, MAX, 1) == Set() and
+    strictSymbolicRangeSum_valid(0, 2, 1, 0) == Set(1) and
+    natNegLoEmptySquare_valid(-5, -1, 4000000000) == Set(false) and
+    natNegLoEmptySquare_valid(-5, 10, 3) == Set(true)
+`,
+    { backends: ["typescript", "rust"] },
+  );
+
+  for (const name of ["cappedSum_valid", "cappedNatSum_valid", "cappedDisj_valid", "cappedIndices_valid"]) {
+    const def = qnt.match(new RegExp(`pure def ${name}[\\s\\S]*?(?=\\n\\n|\\n\\})`))?.[0] ?? "";
+    assert.ok(def.length > 0, `missing ${name}`);
+    assert.doesNotMatch(def, /\.to\(/, `${name} should not widen to an integer range:\n${def}`);
+  }
+  const cappedSumDef = qnt.match(/pure def cappedSum_valid[\s\S]*?(?=\n\n)/)?.[0] ?? "";
+  assert.match(cappedSumDef, /Set\(\(a \+ b\)\)\.filter\(/, cappedSumDef);
+  const cappedNatDef = qnt.match(/pure def cappedNatSum_valid[\s\S]*?(?=\n\n)/)?.[0] ?? "";
+  assert.match(cappedNatDef, /Set\(\(a \+ b\)\)\.filter\(/, cappedNatDef);
+  const cappedDisjDef = qnt.match(/pure def cappedDisj_valid[\s\S]*?(?=\n\n)/)?.[0] ?? "";
+  assert.match(cappedDisjDef, /Set\(\(-1\)\)\.union\(xs\.indices\(\)\)/, cappedDisjDef);
+  const natMemDef = qnt.match(/pure def natCapMembership_ensures[\s\S]*?(?=\n\n)/)?.[0] ?? "";
+  assert.doesNotMatch(natMemDef, /\.to\(/, natMemDef);
+});
+
+test("unconditional first-clause _valid domains do not mask precondition violations or leak model params", t => {
+  const { cwd, src } = fixture(
+    t,
+    String.raw`
+export function threshold(): number {
+  //@ ensures 1 <= \result && \result <= 3
+  return 1;
+}
+export function low(x: number): number {
+  //@ requires x >= threshold()
+  //@ ensures \result === x
+  return x;
+}
+export function wrapLow(x: number): number {
+  //@ requires x >= threshold()
+  //@ ensures \result === low(x)
+  return low(x);
+}
+export function firstOf(xs: number[]): number {
+  //@ requires xs.length > 0
+  //@ ensures \result === xs[0]
+  return xs[0];
+}
+export function divExact(a: bigint, b: bigint): bigint {
+  //@ requires b !== 0n
+  //@ ensures \result === a / b
+  return a / b;
+}
+`,
+  );
+
+  const res = emitQuint(loadTypedInfo(src, { bodies: true }), "item.ts");
+  assert.deepEqual(res.diagnostics, []);
+  // Unconditional clause-0 call must not leak `model_threshold` into `wrapLow_valid`.
+  assert.equal(res.emitted.parameters.wrapLow_ensures, undefined);
+  assert.equal(res.emitted.parameters.wrapLow_valid, undefined);
+  assert.match(res.code, /pure def firstOf_valid\(xs: List\[int\]\): Set\[int\] =\s+Set\(xs\[0\]\)\.filter\(/);
+
+  if (!hasQuint()) {
+    t.skip("Quint unavailable");
+    return;
+  }
+
+  writeFileSync(path.join(cwd, "item.contracts.qnt"), res.code);
+  writeFileSync(
+    path.join(cwd, "ok_probe.qnt"),
+    `module ok_probe {
+  import item_contracts.* from "./item.contracts"
+  run okTest =
+    firstOf_valid([7]) == Set(7) and
+    wrapLow_valid(5) == Set(5) and
+    divExact_valid(-5, 2) == Set(-2)
+}
+`,
+  );
+  execFileSync("quint", ["test", "ok_probe.qnt", "--backend=typescript", "--seed=0x42"], {
+    cwd,
+    stdio: "pipe",
+  });
+
+  // Calling firstOf_valid([]) or divExact_valid(5, 0) violates requires and must error rather than returning Set().
+  for (const [probeName, expr] of [
+    ["oob_probe.qnt", "firstOf_valid([]) == Set()"],
+    ["div0_probe.qnt", "divExact_valid(5, 0) == Set()"],
+  ] as const) {
+    writeFileSync(
+      path.join(cwd, probeName),
+      `module probe {\n  import item_contracts.* from "./item.contracts"\n  run badCallTest = ${expr}\n}\n`,
+    );
+    for (const backend of ["typescript", "rust"] as const) {
+      const r = spawnSync("quint", ["test", probeName, `--backend=${backend}`, "--seed=0x42"], {
+        cwd,
+        encoding: "utf8",
+      });
+      if (backend === "rust" && r.status !== 0 && isBackendUnavailable(r.stdout, r.stderr)) {
+        continue;
+      }
+      assert.notEqual(
+        r.status,
+        0,
+        `${probeName} (${backend}) should raise a runtime error on precondition violation instead of returning Set()`,
+      );
+    }
+  }
 });
