@@ -188,10 +188,11 @@ export interface DomainPlan {
    shifted upper bounds (`v + k <= hi` / `v + k < hi`: folding strictness into
    `k` when `k < 0`, and checking `hi >= 0 || (lo < 0 && k <= hi - lo)` when
    `k >= 0`) so empty ranges at `i64::MIN` or `i64::MAX` never overflow in Rust.
-   For `v: nat` (including aliases resolving to `nat`), the first upper bound
-   completes `[0, hi']` if no lower bound has been seen yet — unless the
-   immediately following conjunct is a total lower bound (preserving `n.to(n)`
-   for `r <= n && n <= r`), while partial lower bounds stay residual. Intersect
+   For `v: nat` (including aliases resolving to `nat`), intrinsic `0` acts as a
+   fallback lower bound if no explicit lower bound, point equality, membership,
+   or disjunction domain is selected later in the scan (preserving `Set(0)` for
+   `i + k <= n && i === 0` and `n.to(n)` for `r <= n && n <= r`, while leaving
+   partial lower bounds residual). Intersect
    every quantifier domain with `v`'s recursive `nat` type invariant (including
    nested `nat` elements in arrays, sets, maps, records, tuples, unions, and
    aliases; eliding the scalar filter when `nonNegativeGuaranteed` is true).

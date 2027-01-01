@@ -277,7 +277,7 @@ function extractConjunctionDomain(
     // A quantifier must account for every earlier partial conjunct. An
     // already selected endpoint may only be used with its matching bound.
     if (mode === "quantifier" && idx > 0 && !total(rest[idx - 1])) {
-      if (idx - 1 !== loIdx && idx - 1 !== hiIdx) return null;
+      if (idx - 1 !== loIdx && idx - 1 !== hiIdx) break;
       partialBound = true;
     }
 
@@ -293,11 +293,6 @@ function extractConjunctionDomain(
         hiIdx = idx;
       }
       if (lo && hi) break;
-      if (hi && ty.kind === "nat") {
-        // Use the intrinsic zero unless the very next lower bound is total.
-        const next = idx + 1 < rest.length ? matchBound(rest[idx + 1], v, ops) : null;
-        if (next?.side !== "lo" || !total(next.value)) break;
-      }
       continue;
     }
 

@@ -1338,3 +1338,37 @@ export function bumpEntry(e: Entry): Entry {
   );
   assert.doesNotMatch(qnt, /__other__/);
 });
+
+test("intrinsic nat zero stays a fallback behind later safe singletons and bounds", t => {
+  const qnt = runQuintCheck(
+    t,
+    String.raw`
+export function hasZeroUnderShift(k: number, n: number): boolean {
+  //@ ensures \result === exists(i: nat, i + k <= n && i === 0)
+  return k <= n;
+}
+
+export function natUpperThenPartial(xs: number[], n: number): boolean {
+  //@ ensures \result ==> forall(i: nat, i < n && xs[i] > 0 && i === 0 ==> xs[i] < 10)
+  return false;
+}
+`,
+    `
+  run natFallbackSingletonTest = {
+    val maxI64 = 9223372036854775807
+    and(
+      hasZeroUnderShift_valid(-1, maxI64) == Set(true),
+      hasZeroUnderShift_valid(0, 200000) == Set(true),
+      hasZeroUnderShift_valid(5, 3) == Set(false),
+      natUpperThenPartial_valid([], 0) == Set(false, true),
+      natUpperThenPartial_valid([5], 1) == Set(false, true),
+      natUpperThenPartial_valid([20], 1) == Set(false)
+    )
+  }
+`,
+    { backends: ["typescript", "rust"] },
+  );
+  const shiftFn = qnt.match(/pure def hasZeroUnderShift_ensures[\s\S]*?(?=\n\n)/)?.[0] ?? "";
+  assert.match(shiftFn, /Set\(0\)/, "exists(i: nat, i + k <= n && i === 0) should enumerate Set(0)");
+  assert.doesNotMatch(shiftFn, /\.to\(/, "should not prematurely commit to 0.to(n - k)");
+});
