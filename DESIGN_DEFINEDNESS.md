@@ -170,6 +170,12 @@ export interface DomainPlan {
 `src/enumeration.ts` separates finite-domain planning into three explicit stages
 over a pure AST intermediate plan (`RawPlan`, with zero lowering before Stage 3):
 
+```text
+TExprs ──► Stage 1: translate() ──► RawPlan ──► Stage 2: optimizePlan() ──► RawPlan ──► Stage 3: emitPlan() ──► DomainPlan
+            (pure AST, stops on        │         (optional, total: O1–O5)     │          (single ops.lower
+             first safe cover)         └─────── optimizeDomains: false ───────┘           pass -> QExpr)
+```
+
 1. **Stage 1 — Reference translation (`translateConjunction` / `translateDisjunction`):**
    - **Prefix factoring:** leading `v`-free conjuncts move to `prefix` in order
      (even if partial, since they cross nothing). Once any conjunct stays
