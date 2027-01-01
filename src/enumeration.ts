@@ -282,6 +282,15 @@ function extractConjunctionDomain(
     }
 
     const bound = matchBound(c, v, ops);
+    const point = c.kind === "binop" && (c.op === "===" || c.op === "==")
+      ? otherOperand(v, c.left as TExpr, c.right as TExpr, ops) : null;
+    // A nat upper bound already gives a finite range. Refine it only with
+    // an existing value. Constructing a later set or computing an endpoint
+    // can overflow in Rust even when the original range is empty.
+    if (hi && ty.kind === "nat") {
+      const value = bound?.value ?? point;
+      if (value?.kind !== "var" && value?.kind !== "num" && value?.kind !== "bigint") continue;
+    }
     if (bound) {
       if (bound.side === "lo" ? lo : hi) continue;
       if ((!total(bound.value) || (bound.offset && !total(bound.offset))) && !canHoistPartial(idx)) continue;
@@ -310,14 +319,10 @@ function extractConjunctionDomain(
       continue;
     }
 
-    if (c.kind === "binop" && (c.op === "===" || c.op === "==")) {
-      const point = otherOperand(v, c.left as TExpr, c.right as TExpr, ops);
-      if (point && (total(point) || canHoistPartial(idx))) {
-        const value = lower(point);
-        const domain = loweredEager(qCallGlobal("Set", [value.expr]), [value]);
-        return { domain, residual: residual(), nonNegativeGuaranteed: false };
-      }
-      continue;
+    if (point && (total(point) || canHoistPartial(idx))) {
+      const value = lower(point);
+      const domain = loweredEager(qCallGlobal("Set", [value.expr]), [value]);
+      return { domain, residual: residual(), nonNegativeGuaranteed: false };
     }
 
     const member = matchMembership(c, v, ops, typeOf);

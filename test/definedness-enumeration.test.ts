@@ -1348,6 +1348,18 @@ export function hasZeroUnderShift(k: number, n: number): boolean {
   return k <= n;
 }
 
+export function emptySearch(n: number, k: number): boolean {
+  //@ requires n <= 0
+  //@ ensures \result === exists(i: nat, i < n && (i === k * k || i === 1) && 0 <= i)
+  return false;
+}
+
+export function onlyZero(n: bigint, k: bigint): bigint {
+  //@ type \result nat
+  //@ ensures \result < 1n && (\result === 0n || (n <= \result && \result + k <= n)) && 0n <= \result
+  return 0n;
+}
+
 export function natUpperThenPartial(xs: number[], n: number): boolean {
   //@ ensures \result ==> forall(i: nat, i < n && xs[i] > 0 && i === 0 ==> xs[i] < 10)
   return false;
@@ -1360,6 +1372,8 @@ export function natUpperThenPartial(xs: number[], n: number): boolean {
       hasZeroUnderShift_valid(-1, maxI64) == Set(true),
       hasZeroUnderShift_valid(0, 200000) == Set(true),
       hasZeroUnderShift_valid(5, 3) == Set(false),
+      emptySearch_valid(0, 4000000000) == Set(false),
+      onlyZero_valid(maxI64, -1) == Set(0),
       natUpperThenPartial_valid([], 0) == Set(false, true),
       natUpperThenPartial_valid([5], 1) == Set(false, true),
       natUpperThenPartial_valid([20], 1) == Set(false)
