@@ -91,7 +91,7 @@ In both cases, constructing `D` itself must never crash whenever it is evaluated
 ## 1. Definedness algebra (`src/definedness.ts`)
 
 Lower each `TExpr` **once** per lexical scope and evaluation context
-`ctx = { untrusted: ReadonlySet<string>, controlDep: boolean }`, returning a
+`ctx = { untrusted: ReadonlySet<string>, controlDep: boolean, knownInBounds?: ReadonlyMap<number, QExpr> }`, returning a
 `LoweredExpr` that is reused for the value, its definedness guard, and any
 extracted domain (keeping binder identities distinct between `_ensures` and
 `_valid`):
@@ -120,12 +120,15 @@ The same lowering pass runs in three contexts:
   - Short-circuit binary ops (`&&`, `==>`, `||`): lower `left` under `ctx`,
     then `right` under `controlDep || left.untrusted`. Guard `right.wf` by
     `left.expr implies right.wf` (for `&&`, `==>`) or `left.expr or right.wf`
-    (for `||`).
+    (for `||`), eliding `right.wf` when it matches `left.wf` (or `left.expr`
+    for `&&`/`==>`) by exact IR equality.
   - Conditional (`c ? t : e`): lower `t`, `e` under `controlDep || c.untrusted`;
-    guard by `if (c.expr) (t.wf ?? true) else (e.wf ?? true)`.
+    guard by `if (c.expr) (t.wf ?? true) else (e.wf ?? true)` (or `t.wf` directly
+    when both branches have identical `wf`).
 - **Partial operations** (all set `isTotal = false`; guard fires iff
   `ctx.controlDep` or an operand is `untrusted`):
-  - `arr[i]` → `(0 <= i) and (i < arr.length())`
+  - `arr[i]` → `(0 <= i) and (i < arr.length())` (elided when `i` is a binder
+    recorded in `ctx.knownInBounds` for an exact IR match on `arr`)
   - `m.get(k)` → `(k).in(m.keys())`
   - `a / b`, `a % b` → `b != 0`
   - `callee(a_1, ..., a_k)` → once the call is speculative
@@ -158,6 +161,7 @@ export interface DomainPlan {
   readonly domain: LoweredExpr;            // finite Set[T] for v, safe under `prefix`
   readonly residual: readonly TExpr[];     // unabsorbed conjuncts in original relative order
   readonly nonNegativeGuaranteed: boolean; // true for `xs.indices()` or `0.to(...)`
+  readonly indicesOf?: QExpr;              // `arr` when domain is `arr.indices()`, feeds `knownInBounds`
 }
 ```
 
@@ -176,15 +180,18 @@ export interface DomainPlan {
      left-to-right for a point equality (`v === E`), collection membership
      (`v in C` / `.has` / `.includes`), a finite disjunction cover, or a
      complete `[lo, hi]` interval, stopping at the first safe cover.
-3. **Intrinsic `nat` zero & recursive `nat` filtering:** normalize every upper
-   bound first (`v < hi` → `hi - 1`, `v <= hi` → `hi`, `v + k <= hi` → `hi - k`,
-   `v + k < hi` → `hi - k - 1`) to obtain `hi'`, comparing raw endpoints
-   (`if (lo < hi) ... else Set()`) before `+ 1` / `- 1` on strict bounds so
-   empty domains at `i64::MIN` or `i64::MAX` never overflow in Rust. For `v: nat`
-   (including aliases resolving to `nat`), the first upper bound completes
-   `[0, hi']` if no lower bound has been seen yet — unless the immediately
-   following conjunct is a total lower bound (preserving `n.to(n)` for
-   `r <= n && n <= r`), while partial lower bounds stay residual. Intersect
+3. **Intrinsic `nat` zero, overflow-safe bounds & recursive `nat` filtering:**
+   match bounds lazily on raw AST expressions before lowering so discarded
+   tentative bounds never emit unused references (and prune unused
+   `callee_requires` refs from rejected plans). Compare raw endpoints before
+   `+ 1` / `- 1` on strict bounds (`if (lo < hi) ... else Set()`) and guard
+   shifted upper bounds (`v + k <= hi` / `v + k < hi`: folding strictness into
+   `k` when `k < 0`, and checking `hi >= 0 || (lo < 0 && k <= hi - lo)` when
+   `k >= 0`) so empty ranges at `i64::MIN` or `i64::MAX` never overflow in Rust.
+   For `v: nat` (including aliases resolving to `nat`), the first upper bound
+   completes `[0, hi']` if no lower bound has been seen yet — unless the
+   immediately following conjunct is a total lower bound (preserving `n.to(n)`
+   for `r <= n && n <= r`), while partial lower bounds stay residual. Intersect
    every quantifier domain with `v`'s recursive `nat` type invariant (including
    nested `nat` elements in arrays, sets, maps, records, tuples, unions, and
    aliases; eliding the scalar filter when `nonNegativeGuaranteed` is true).
@@ -315,13 +322,15 @@ A union evaluates every operand, whereas `||` may short-circuit an entire branch
    `forall(i, \result && i === 0 ==> xs[0] > 0)` and
    `forall(i, 0 <= i && i < \result ==> xs[0] > 0)` on `[]` avoid reading `xs`;
    `repeatVal(-1, v) == []`.
-4. **Intrinsic `nat` bounds:** upper-only `nat` bounds (including `v + k <= hi`
-   with negative `k`) in quantifiers and `_valid`, plus `i: nat` in
-   `i < n && xs[0] <= i` at `n = 0` on `[]`.
+4. **Intrinsic `nat` & overflow-safe bounds:** upper-only `nat` bounds (including
+   `v + k <= hi` with negative `k`), `i: nat` in `i < n && xs[0] <= i` at
+   `n = 0` on `[]`, nested `nat` aliases/collections, `i64::MIN`/`MAX` shifted
+   and strict bound matrix, and discarded tentative bounds not leaking
+   `model_*` interpretation parameters.
 5. **Cross-backend `/` and `%`:** all sign combinations (`±5 / ±2`, `±5 % ±2`,
-   `0`, plus frozen `--candidates` universe using `%`) verified on TypeScript,
-   Rust, TLC, and Apalache.
+   `i64::MIN` boundaries, `0 / 0` and `0 % 0` mutation runtime-error
+   preservation, plus frozen `--candidates` universe stability across
+   string-literal mutations) verified on TypeScript, Rust, TLC, and Apalache.
 6. **Existing suite + case studies:** differential, hygiene, interpretation,
-   candidate, mutation, and Folio / Quintet / Baton / Runoff pass cleanly
-   (updating obsolete rejection assertions where guarded disjunctions are now
-   intentionally supported).
+   candidate (including primitive-alias record fields), mutation, and
+   Folio / Quintet / Baton / Runoff + extra case studies pass cleanly.
