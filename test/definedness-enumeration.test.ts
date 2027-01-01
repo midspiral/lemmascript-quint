@@ -1579,7 +1579,7 @@ export function divExact(a: bigint, b: bigint): bigint {
 });
 
 test("range replacement preserves skipped arithmetic and does not overflow shifted guards", t => {
-  runQuintCheck(
+  const qnt = runQuintCheck(
     t,
     String.raw`
 export function shortOr(k: number): boolean {
@@ -1612,6 +1612,36 @@ export function lastIndex(n: number): boolean {
   //@ ensures \result === exists(i: nat, i < n && i === n - 1)
   return n > 0;
 }
+export function helperPlus(x: number): number {
+  //@ ensures \result === x + 1
+  return x + 1;
+}
+export function cappedHelper(x: number): number {
+  //@ ensures 0 <= \result && \result <= 1000000
+  //@ ensures \result === helperPlus(x)
+  return helperPlus(x);
+}
+export function cappedMod(a: number, b: number): number {
+  //@ ensures 0 <= \result && \result <= 1000000
+  //@ ensures \result === a % b
+  return a % b;
+}
+export function cappedIndex(xs: number[]): number {
+  //@ ensures 0 <= \result && \result <= 1000000
+  //@ ensures \result === xs[0]
+  return xs[0];
+}
+export function cappedNatMod(a: number, b: number): number {
+  //@ type \result nat
+  //@ ensures \result <= 4294967295
+  //@ ensures \result === a % b
+  return a % b;
+}
+export function symbolicRangeMod(lo: number, hi: number, a: number, b: number): number {
+  //@ ensures lo <= \result && \result <= hi
+  //@ ensures \result === a % b
+  return a % b;
+}
 `,
     `
   run refinementOrderTest = and(
@@ -1623,9 +1653,26 @@ export function lastIndex(n: number): boolean {
     shiftedPoint_valid(-1, 9223372036854775807, 0) == Set(true),
     shiftedPoint_valid(1, 1, 9223372036854775807) == Set(false),
     lastIndex_valid(100000) == Set(true),
-    lastIndex_valid(-9223372036854775807 - 1) == Set(false)
+    lastIndex_valid(-9223372036854775807 - 1) == Set(false),
+    cappedHelper_valid(4) == Set(5),
+    cappedHelper_valid(-5) == Set(),
+    cappedMod_valid(5, 2) == Set(1),
+    cappedMod_valid(5, 0) == Set(),
+    cappedMod_valid(-5, 2) == Set(),
+    cappedIndex_valid([42]) == Set(42),
+    cappedIndex_valid([]) == Set(),
+    cappedNatMod_valid(5, 2) == Set(1),
+    cappedNatMod_valid(5, 0) == Set(),
+    symbolicRangeMod_valid(10, 5, 5, 0) == Set(),
+    symbolicRangeMod_valid(0, 1000000, 5, 0) == Set(),
+    symbolicRangeMod_valid(0, 1000000, 5, 2) == Set(1)
   )
 `,
     { backends: ["typescript", "rust"] },
   );
+  for (const name of ["cappedHelper_valid", "cappedMod_valid", "cappedIndex_valid", "cappedNatMod_valid", "symbolicRangeMod_valid"]) {
+    const def = qnt.match(new RegExp(`pure def ${name}[\\s\\S]*?(?=\\n\\n|\\n\\})`))?.[0] ?? "";
+    assert.ok(def.length > 0, `missing ${name}`);
+    assert.doesNotMatch(def, /\.to\(/, `${name} should not widen to an integer range:\n${def}`);
+  }
 });

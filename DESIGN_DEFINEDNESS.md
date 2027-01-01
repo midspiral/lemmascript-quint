@@ -204,7 +204,9 @@ export interface DomainPlan {
    For an unconditional, unshifted interval followed immediately by a
    computed equality, test that the interval is nonempty before constructing
    the point. Thus `i: nat, i < n && i === n - 1` uses
-   `if (0 < n) Set(n - 1) else Set()`. A nonempty interval alone cannot
+   `if (0 < n) Set(n - 1) else Set()`. In `_valid`, this immediate point
+   refinement also accepts partial expressions (such as `helper(x)`, `a % b`,
+   or `xs[0]`), guarded by full definedness under the non-emptiness test. A nonempty interval alone cannot
    justify computing a later disjunct. For `0 <= i && i <= 0 &&
    (i === 0 || i === k * k)`, keep the interval so the first alternative
    short-circuits before the multiplication. Intersect

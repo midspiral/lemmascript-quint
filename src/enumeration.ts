@@ -479,7 +479,7 @@ function extractConjunctionDomain(
       continue;
     }
 
-    if (point && (total(point) || (!hasRange && canHoistPartial(idx)))) {
+    if (point && (total(point) || (!hasRange && canHoistPartial(idx)) || (hasRange && mode === "result" && initial && !hi!.offset))) {
       let overflowFree = isOverflowFreeExpr(point);
       // A surrounding disjunction or a factored prefix can skip this equality.
       if (hasRange && !overflowFree && !initial) break;
