@@ -165,54 +165,61 @@ export interface DomainPlan {
 }
 ```
 
-### Prefix factoring and scanning
+### Three-stage pipeline
 
-1. **Prefix factoring:** leading `v`-free conjuncts move to `prefix` in order
-   (even if partial, since they cross nothing). Once any conjunct stays
-   unfactored, a later `v`-free conjunct moves to `prefix` only if both it and
-   **every** unfactored conjunct crossed so far are syntactically total.
-2. **Domain scan:**
-   - **Boolean quantifier binders (`v: boolean`):** enumerate directly over
-     `Set(true, false)` (total and exact, keeping the full guard/body in place;
-     avoids losing valid results on `exists(b: boolean, flags.has(b) || (flag && b === xs[0]))`
-     when `flags = {false, true}`).
-   - **Other types:** scan the remaining conjuncts `r_0, ..., r_{p-1}`
-     left-to-right for a point equality (`v === E`), collection membership
-     (`v in C` / `.has` / `.includes`), a finite disjunction cover, or a
-     `[lo, hi]` interval. After completing a range, consider replacing it
-     only when the selected bounds account for all earlier unfactored tests
-     and have total endpoints. Keep the original comparisons as filters.
-     A replacement can contain candidates outside the original range.
-     For example, filtering `Set(0, k)` by `v + 1 <= 1` can overflow at
-     `k = i64::MAX`. Keep shifted intervals except for simple natural
-     number points. For `v + k <= n`, adding a negative shift to a natural
-     number is safe. For nonnegative shifts, screen a nonzero point with
-     `n >= 0 && v <= n - k` before filtering. Use `<` for strict bounds.
-3. **Intrinsic `nat` zero, overflow-safe bounds & recursive `nat` filtering:**
-   match bounds lazily on raw AST expressions before lowering so discarded
-   tentative bounds never emit unused references (and prune unused
-   `callee_requires` refs from rejected plans). Compare raw endpoints before
-   `+ 1` / `- 1` on strict bounds (`if (lo < hi) ... else Set()`) and guard
-   shifted upper bounds (`v + k <= hi` / `v + k < hi`: folding strictness into
-   `k` when `k < 0`, and checking `hi >= 0 || (lo < 0 && k <= hi - lo)` when
-   `k >= 0`) so empty ranges at `i64::MIN` or `i64::MAX` never overflow in Rust.
-   For `v: nat` (including aliases), an upper bound gives a finite fallback
-   range from zero, which a later overflow-free total lower bound can narrow
-   (`r <= n && n <= r` → `n.to(n)`).
-   A point, membership, array indices or a union of such sets may replace a
-   range if constructing the set requires no speculative arithmetic.
-   For an unconditional, unshifted interval followed immediately by a
-   computed equality, test that the interval is nonempty before constructing
-   the point. Thus `i: nat, i < n && i === n - 1` uses
-   `if (0 < n) Set(n - 1) else Set()`. In `_valid`, this immediate point
-   refinement also accepts partial expressions (such as `helper(x)`, `a % b`,
-   or `xs[0]`), guarded by full definedness under the non-emptiness test. A nonempty interval alone cannot
-   justify computing a later disjunct. For `0 <= i && i <= 0 &&
-   (i === 0 || i === k * k)`, keep the interval so the first alternative
-   short-circuits before the multiplication. Intersect
-   every quantifier domain with `v`'s recursive `nat` type invariant (including
-   nested `nat` elements in arrays, sets, maps, records, tuples, unions, and
-   aliases; eliding the scalar filter when `nonNegativeGuaranteed` is true).
+`src/enumeration.ts` separates finite-domain planning into three explicit stages
+over a pure AST intermediate plan (`RawPlan`, with zero lowering before Stage 3):
+
+1. **Stage 1 — Reference translation (`translateConjunction` / `translateDisjunction`):**
+   - **Prefix factoring:** leading `v`-free conjuncts move to `prefix` in order
+     (even if partial, since they cross nothing). Once any conjunct stays
+     unfactored, a later `v`-free conjunct moves to `prefix` only if both it and
+     **every** unfactored conjunct crossed so far are syntactically total.
+   - **Boolean quantifier binders (`v: boolean`):** handled directly in
+     `src/emit.ts` over `Set(true, false)` (total and exact, keeping the full
+     guard/body in place; avoids losing valid results on
+     `exists(b: boolean, flags.has(b) || (flag && b === xs[0]))` when
+     `flags = {false, true}`).
+   - **First-cover scan:** scan `r_0, ..., r_{p-1}` left-to-right, enforcing
+     Obligation 2 and partial-hoisting safety, and **stop immediately** upon
+     finding the first safe finite cover — a point equality (`v === E`),
+     collection membership (`v in C` / `.has` / `.includes`), a valid
+     disjunction cover (including exact-prefix tracking), or a `[lo, hi]`
+     interval (`lo && hi`, or `hi` alone for `v: nat` via intrinsic zero).
+2. **Stage 2 — Domain optimization (`optimizePlan`, pure `RawPlan -> RawPlan`, toggleable internally via `optimizeDomains`):**
+   Exclusively replaces an already-correct finite `range` with a cheaper
+   equivalent domain when the selected bounds account for all earlier unfactored
+   tests (`r_0` or `r_0, r_1`) and have total endpoints, keeping the original
+   comparisons as residual filters whenever the domain changes shape:
+   - **O1 (narrow implicit `nat` lower bound):** `r <= n && n <= r` → `n.to(n)`
+     when the lower endpoint is total and overflow-free (unless already
+     `arr.indices()`).
+   - **O2 (upgrade numeric cap to `arr.indices()`):** unshifted `[0, cap]` +
+     adjacent `v < arr.length` → `arr.indices()`.
+   - **O3 (range → adjacent point):** overflow-free total point; shifted `nat`
+     overflow-free point (leaving `0` unscreened and screening nonzero points
+     with `k < 0 || (n >= 0 && v <= n - k)` so residual `v + k` cannot overflow
+     at `i64::MAX`); or for an unconditional, unshifted range, a computed total
+     point (or partial `_valid` point such as `helper(x)`, `a % b`, `xs[0]`)
+     guarded by the overflow-safe non-emptiness test (e.g.
+     `i: nat, i < n && i === n - 1` → `if (0 < n) Set(n - 1) else Set()`).
+   - **O4 / O5 (range → adjacent overflow-free union or membership):** unshifted
+     non-indices numeric cap + adjacent total overflow-free union or collection
+     membership (`i: nat, i <= N && s.has(i)` → `s`). Skips speculative
+     arithmetic inside unions so `0 <= i && i <= 0 && (i === 0 || i === k * k)`
+     keeps the interval and short-circuits before `k * k`.
+3. **Stage 3 — Emission (`emitPlan`, single lowering pass):**
+   Lowers the selected `RawPlan` once into `DomainPlan`: canonical
+   `arr.indices()` (with `indicesOf`) for `[0, arr.length)`, `nonNegativeGuaranteed`
+   derived from the final domain, overflow-safe strict and shifted range IR
+   (`if (lo < hi) ... else Set()`; folding strictness into negative offsets and
+   checking `hi >= 0 || (lo < 0 && k <= hi - lo)` for nonnegative offsets so
+   empty ranges at `i64::MIN`/`MAX` never overflow in Rust), exact-prefix
+   quantifier disjunction guards, and `TRUSTED_CTX` vs. `FULL_WF_CTX` `_valid`
+   guarding. Because Stages 1–2 never call `ops.lower`, discarded tentative
+   bounds never emit unused references. Intersect every quantifier domain with
+   `v`'s recursive `nat` type invariant (eliding the scalar filter when
+   `nonNegativeGuaranteed` is true).
 
 ### Two separate positional checks
 
