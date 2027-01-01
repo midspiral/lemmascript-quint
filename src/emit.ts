@@ -21,14 +21,12 @@ import {
   buildTruncModHelper,
   chainLoweredAnd,
   combineAnd,
-  flattenAnd,
   isKnownInBounds,
   loweredAtom,
   loweredConditional,
   loweredEager,
   loweredShortCircuitBinop,
   natGuardForExpr,
-  subtractWf,
   TRUSTED_CTX,
   untrustedCtx,
   withControlDep,
@@ -939,11 +937,7 @@ class QuintEmitter {
       const domExpr = qCallGlobal("Set", [qBool(true), qBool(false)]);
       const innerUntrusted = new Set(ctx.untrusted);
       innerUntrusted.delete(v);
-      const innerCtx: LowerContext = {
-        untrusted: innerUntrusted,
-        controlDep: ctx.controlDep,
-        ...(ctx.knownInBounds ? { knownInBounds: ctx.knownInBounds } : {}),
-      };
+      const innerCtx: LowerContext = { ...ctx, untrusted: innerUntrusted };
       const bodyL = this.withScope({ [v]: qBinder }, () =>
         this.lowerExpr(body, innerCtx, guardSite),
       );
@@ -1007,127 +1001,44 @@ class QuintEmitter {
     const bodyControl = domainControl || plan.domain.untrusted;
     const qBinder = this.binders.create(v);
 
-    const { bodyExpr, innerWf, bodyUntrusted } = this.withScope({ [v]: qBinder }, () => {
-      const innerUntrusted = new Set(ctx.untrusted);
-      if (plan.domain.untrusted) innerUntrusted.add(v);
-      else innerUntrusted.delete(v);
+    const bodyL = this.withScope({ [v]: qBinder }, () => {
+      const untrusted = new Set(ctx.untrusted);
+      if (plan.domain.untrusted) untrusted.add(v);
+      else untrusted.delete(v);
+      const knownInBounds = plan.indicesOf
+        ? new Map(ctx.knownInBounds).set(qBinder.id, plan.indicesOf)
+        : ctx.knownInBounds;
 
-      let innerKnownInBounds = ctx.knownInBounds;
-      if (plan.indicesOf) {
-        const nextMap = new Map(ctx.knownInBounds);
-        nextMap.set(qBinder.id, plan.indicesOf);
-        innerKnownInBounds = nextMap;
+      // Reuse the ordinary short-circuit rules for the residual guard and conclusion.
+      let innerCtx: LowerContext = { untrusted, knownInBounds, controlDep: bodyControl };
+      const residuals: LoweredExpr[] = [];
+      for (const r of plan.residual) {
+        const part = this.lowerExpr(r, innerCtx, guardSite);
+        residuals.push(part);
+        innerCtx = withControlDep(innerCtx, part.untrusted);
       }
-
-      let curControlDep = bodyControl;
-      const residualLowered: LoweredExpr[] = [];
-      const seenResidualExprs: QExpr[] = [];
-      const establishedWf: QExpr[] = [];
-      const wfParts: (QExpr | null)[] = [];
-
-      for (const rExpr of plan.residual) {
-        const rL = this.lowerExpr(
-          rExpr,
-          {
-            untrusted: innerUntrusted,
-            controlDep: curControlDep,
-            ...(innerKnownInBounds ? { knownInBounds: innerKnownInBounds } : {}),
-          },
-          guardSite,
-        );
-        residualLowered.push(rL);
-        const rKnown =
-          seenResidualExprs.length > 0
-            ? [...establishedWf, ...seenResidualExprs.flatMap(flattenAnd)]
-            : establishedWf;
-        const remWf = subtractWf(rL.wf, rKnown);
-        if (remWf) {
-          if (seenResidualExprs.length > 0) {
-            wfParts.push(qBinop("implies", qJoin(" and ", seenResidualExprs, true), remWf));
-          } else {
-            wfParts.push(remWf);
-            establishedWf.push(...flattenAnd(remWf));
-          }
-        }
-        seenResidualExprs.push(rL.expr);
-        if (rL.untrusted) {
-          innerUntrusted.add(v);
-          curControlDep = true;
-        }
-      }
-
-      if (kind === "forall") {
-        const conclL = this.lowerExpr(
-          concl!,
-          {
-            untrusted: innerUntrusted,
-            controlDep: curControlDep,
-            ...(innerKnownInBounds ? { knownInBounds: innerKnownInBounds } : {}),
-          },
-          guardSite,
-        );
-        const conclKnown =
-          seenResidualExprs.length > 0
-            ? [...establishedWf, ...seenResidualExprs.flatMap(flattenAnd)]
-            : establishedWf;
-        const remConclWf = subtractWf(conclL.wf, conclKnown);
-        if (remConclWf) {
-          wfParts.push(
-            seenResidualExprs.length > 0
-              ? qBinop("implies", qJoin(" and ", seenResidualExprs, true), remConclWf)
-              : remConclWf,
-          );
-        }
-        const rhs =
-          residualLowered.length === 0
-            ? conclL.expr
-            : qBinop(
-                "implies",
-                qJoin(" and ", residualLowered.map(r => qParen(r.expr)), true),
-                qParen(conclL.expr),
-              );
-        return {
-          bodyExpr: rhs,
-          innerWf: combineAnd(wfParts),
-          bodyUntrusted: residualLowered.some(r => r.untrusted) || conclL.untrusted,
-        };
-      }
-
-      const pred =
-        residualLowered.length === 0
-          ? qBool(true)
-          : qJoin(" and ", residualLowered.map(r => qParen(r.expr)), false);
-      return {
-        bodyExpr: pred,
-        innerWf: combineAnd(wfParts),
-        bodyUntrusted: residualLowered.some(r => r.untrusted),
-      };
+      const conclusion = concl ? this.lowerExpr(concl, innerCtx, guardSite) : null;
+      if (!residuals.length) return conclusion ?? loweredAtom(qBool(true));
+      const guard = chainLoweredAnd(residuals);
+      const pred = qJoin(" and ", residuals.map(r => qParen(r.expr)), !!conclusion);
+      if (!conclusion) return { ...guard, expr: pred };
+      return loweredShortCircuitBinop(
+        "==>", guard, conclusion, qBinop("implies", pred, qParen(conclusion.expr)),
+      );
     });
 
-    const quantWf = innerWf ? qMethod(domExpr, "forall", [qLambda([qBinder], innerWf)]) : null;
+    const quantWf = bodyL.wf ? qMethod(domExpr, "forall", [qLambda([qBinder], bodyL.wf)]) : null;
     const quantLowered: LoweredExpr = {
-      expr: qMethod(domExpr, kind, [qLambda([qBinder], bodyExpr)]),
+      expr: qMethod(domExpr, kind, [qLambda([qBinder], bodyL.expr)]),
       wf: combineAnd([plan.domain.wf, quantWf]),
       isTotal: false,
-      untrusted: plan.domain.untrusted || bodyUntrusted,
+      untrusted: plan.domain.untrusted || bodyL.untrusted,
     };
 
     if (plan.prefix.length === 0) return quantLowered;
-    const prefixChain = chainLoweredAnd(plan.prefix);
-    if (kind === "forall") {
-      return loweredShortCircuitBinop(
-        "==>",
-        prefixChain,
-        quantLowered,
-        qBinop("implies", prefixChain.expr, quantLowered.expr),
-      );
-    }
-    return loweredShortCircuitBinop(
-      "&&",
-      prefixChain,
-      quantLowered,
-      qBinop("and", prefixChain.expr, quantLowered.expr),
-    );
+    const prefix = chainLoweredAnd(plan.prefix);
+    const op = kind === "forall" ? "==>" : "&&";
+    return loweredShortCircuitBinop(op, prefix, quantLowered, qBinop(QUINT_BINOPS[op], prefix.expr, quantLowered.expr));
   }
 
   private lowerExpr(e: TExpr, ctx: LowerContext, guardSite?: GuardSite): LoweredExpr {

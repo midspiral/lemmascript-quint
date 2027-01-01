@@ -25,6 +25,7 @@ import {
   combineAnd,
   FULL_WF_CTX,
   isTotalExpr,
+  loweredAtom,
   loweredEager,
   loweredGuardedSet,
   loweredGuardedValidSet,
@@ -40,11 +41,9 @@ import {
   qInt,
   qLambda,
   qMethod,
-  qUnop,
   qVar,
   type BinderFactory,
   type QExpr,
-  type QLet,
 } from "./quint-ir.js";
 import type { TExpr, Ty } from "./typed-info.js";
 
@@ -89,51 +88,38 @@ function isVarNamed(e: TExpr, v: string): boolean {
   return e.kind === "var" && e.name === v;
 }
 
-function isTotalLowerBound(
-  c: TExpr,
-  v: string,
-  mentionsVar: (e: TExpr, name: string) => boolean,
-  resolveTy?: (ty: Ty | undefined) => Ty | undefined,
-  inferExprTy?: (e: TExpr) => Ty | undefined,
-): boolean {
-  if (c.kind !== "binop") return false;
-  const op = c.op as string;
-  const left = c.left as TExpr;
-  const right = c.right as TExpr;
-  return (
-    ((op === "<=" || op === "<") && isVarNamed(right, v) && !mentionsVar(left, v) && isTotalExpr(left, resolveTy, inferExprTy)) ||
-    ((op === ">=" || op === ">") && isVarNamed(left, v) && !mentionsVar(right, v) && isTotalExpr(right, resolveTy, inferExprTy))
-  );
+/** Match a symmetric pair such as v === E or v + E, in either order. */
+function otherOperand(v: string, a: TExpr, b: TExpr, ops: EnumerationOps): TExpr | null {
+  if (isVarNamed(a, v) && !ops.mentionsVar(b, v)) return b;
+  if (isVarNamed(b, v) && !ops.mentionsVar(a, v)) return a;
+  return null;
 }
 
-/**
- * True iff `c` is a single total one-sided integer bound on `v` that is
- * provably satisfiable over `vTy` (`lo <= v` / `lo < v` for `int`/`nat`,
- * and `v <= hi` / `v < hi` for `int`).
- */
-function isProvablySatisfiableSingleBound(
-  c: TExpr,
-  v: string,
-  vTy: Ty,
-  mentionsVar: (e: TExpr, name: string) => boolean,
-  resolveTy?: (ty: Ty | undefined) => Ty | undefined,
-  inferExprTy?: (e: TExpr) => Ty | undefined,
-): boolean {
-  if (c.kind !== "binop") return false;
-  if (isTotalLowerBound(c, v, mentionsVar, resolveTy, inferExprTy)) return true;
+interface Bound {
+  side: "lo" | "hi";
+  value: TExpr;
+  strict: boolean;
+  offset?: TExpr;
+}
 
-  if (vTy.kind === "nat") {
-    // An upper bound like `i < 0` can be unsatisfiable over `nat`.
-    return false;
+// Orient every comparison as a < b or a <= b. Keep the source expressions
+// until the domain is selected, so tentative bounds cannot emit references.
+function matchBound(c: TExpr, v: string, ops: EnumerationOps): Bound | null {
+  if (c.kind !== "binop") return null;
+  const { op } = c;
+  if (op !== "<" && op !== "<=" && op !== ">" && op !== ">=") return null;
+  const reverse = op === ">" || op === ">=";
+  const a = (reverse ? c.right : c.left) as TExpr;
+  const b = (reverse ? c.left : c.right) as TExpr;
+  const strict = op === "<" || op === ">";
+  if (isVarNamed(b, v) && !ops.mentionsVar(a, v)) return { side: "lo", value: a, strict };
+  if (ops.mentionsVar(b, v)) return null;
+  if (isVarNamed(a, v)) return { side: "hi", value: b, strict };
+  if (a.kind === "binop" && a.op === "+") {
+    const offset = otherOperand(v, a.left as TExpr, a.right as TExpr, ops);
+    if (offset) return { side: "hi", value: b, strict, offset };
   }
-
-  const op = c.op as string;
-  const left = c.left as TExpr;
-  const right = c.right as TExpr;
-  const isUpper =
-    ((op === "<" || op === "<=") && isVarNamed(left, v) && !mentionsVar(right, v) && isTotalExpr(right, resolveTy, inferExprTy)) ||
-    ((op === ">" || op === ">=") && isVarNamed(right, v) && !mentionsVar(left, v) && isTotalExpr(left, resolveTy, inferExprTy));
-  return isUpper;
+  return null;
 }
 
 /**
@@ -190,229 +176,73 @@ function lowerPrefixSeq(
   return { lowered, afterCtx: curCtx };
 }
 
-function canHoistNonTotalDomain(
-  v: string,
-  vTy: Ty,
-  rest: readonly TExpr[],
-  targetIdx: number,
-  mentionsVar: (e: TExpr, name: string) => boolean,
-  resolveTy?: (ty: Ty | undefined) => Ty | undefined,
-  inferExprTy?: (e: TExpr) => Ty | undefined,
-): boolean {
-  if (targetIdx === 0) return true;
-  if (targetIdx === 1 && isProvablySatisfiableSingleBound(rest[0], v, vTy, mentionsVar, resolveTy, inferExprTy)) {
-    return true;
-  }
-  return false;
+function isLength(e: QExpr): boolean {
+  return e.kind === "method" && e.method === "length" && e.args.length === 0;
 }
 
-function crossedAllTotal(
-  rest: readonly TExpr[],
-  maxIdx: number,
-  chosen: ReadonlySet<number>,
-  resolveTy?: (ty: Ty | undefined) => Ty | undefined,
-  inferExprTy?: (e: TExpr) => Ty | undefined,
-): boolean {
-  for (let i = 0; i < maxIdx; i++) {
-    if (!chosen.has(i) && !isTotalExpr(rest[i], resolveTy, inferExprTy)) return false;
-  }
-  return true;
+// Test the raw endpoints before incrementing or decrementing a strict
+// endpoint. If either adjustment would overflow, the interval is empty.
+function buildUnshiftedRange(l: QExpr, loStrict: boolean, r: QExpr, hiStrict: boolean): QExpr {
+  const lo = loStrict ? qBinop("+", l, qInt("1")) : l;
+  const hi = hiStrict ? qBinop("-", r, qInt("1")) : r;
+  const range = qMethod(lo, "to", [hi]);
+  return loStrict || (hiStrict && !isLength(r)) ? qIf(qBinop("<", l, r), range, qCallGlobal("Set", [])) : range;
 }
 
-const I64_MIN = -9223372036854775808n;
-const I64_MAX = 9223372036854775807n;
-
-function qSignedInt(n: bigint): QExpr {
-  return n < 0n ? qUnop("-", qInt(String(-n))) : qInt(String(n));
-}
-
-function parseIntLit(expr: QExpr): bigint | null {
-  if (expr.kind === "int") {
-    try {
-      return BigInt(expr.value);
-    } catch {
-      return null;
-    }
-  }
-  if (expr.kind === "unop" && expr.op === "-" && expr.expr.kind === "int") {
-    try {
-      return -BigInt(expr.expr.value);
-    } catch {
-      return null;
-    }
-  }
-  return null;
-}
-
-function isAtomicBound(expr: QExpr): boolean {
-  if (
-    expr.kind === "var" ||
-    expr.kind === "global" ||
-    expr.kind === "int" ||
-    (expr.kind === "unop" && expr.op === "-" && expr.expr.kind === "int")
-  ) {
-    return true;
-  }
-  if (
-    expr.kind === "method" &&
-    (expr.method === "length" || expr.method === "size") &&
-    expr.args.length === 0 &&
-    isAtomicBound(expr.receiver)
-  ) {
-    return true;
-  }
-  return false;
-}
-
-function canIncSafely(expr: QExpr): boolean {
-  const n = parseIntLit(expr);
-  return n !== null && n < I64_MAX;
-}
-
-function canDecSafely(expr: QExpr, hiLenObj: LoweredExpr | null): boolean {
-  if (hiLenObj !== null) return true;
-  const n = parseIntLit(expr);
-  return n !== null && n > I64_MIN;
-}
-
-function buildUnshiftedRange(
-  l: QExpr,
-  loStrict: boolean,
-  u: QExpr,
-  hiStrict: boolean,
-  hiLenObj: LoweredExpr | null,
-): QExpr {
-  const loExpr = loStrict ? qBinop("+", l, qInt("1")) : l;
-  const hiExpr = hiStrict ? qBinop("-", u, qInt("1")) : u;
-  const rangeExpr = qMethod(loExpr, "to", [hiExpr]);
-  // Compare raw endpoints before `+ 1` / `- 1` on strict bounds so empty domains
-  // at `i64::MIN` (`n - 1`) or `i64::MAX` (`lo + 1`) never overflow in Rust.
-  const needsGuard =
-    (loStrict && !canIncSafely(l)) ||
-    (hiStrict && !canDecSafely(u, hiLenObj));
-  return needsGuard
-    ? qIf(qBinop("<", l, u), rangeExpr, qCallGlobal("Set", []))
-    : rangeExpr;
-}
-
-/**
- * Emit an overflow-safe, width-independent range for `lo (<=|<) v` and
- * `v + k (<=|<) r`. Never computes `r - k` when `k > 0 && r < 0` unless
- * `l < 0` and `k (<=|<) (r - l)` proves `r - k >= l >= MIN`, and folds
- * `k + 1` before subtraction when `k < 0 && r >= 0 && hiStrict` so
- * `v + (-1) < MAX` yields `MAX` without overflowing `MAX - (-1)`.
- */
 function buildShiftedRange(
-  loRaw: QExpr,
+  lo: QExpr,
   loStrict: boolean,
-  rRaw: QExpr,
-  kRaw: QExpr,
+  hi: QExpr,
+  offset: QExpr,
   hiStrict: boolean,
   binders: BinderFactory,
 ): QExpr {
-  const kLit = parseIntLit(kRaw);
-  if (kLit === 0n) {
-    return buildUnshiftedRange(loRaw, loStrict, rRaw, hiStrict, null);
+  // A nonnegative inclusive endpoint cannot underflow on subtraction.
+  if (!hiStrict && isLength(hi)) {
+    return buildUnshiftedRange(lo, loStrict, qBinop("-", hi, offset), false);
   }
-  const loLit = parseIntLit(loRaw);
-  const isZeroLo = !loStrict && loLit === 0n;
+  const inputs = [
+    { binder: binders.create("_lo"), value: lo },
+    { binder: binders.create("_hi"), value: hi },
+    { binder: binders.create("_off"), value: offset },
+  ];
+  const [l, r, k] = inputs.map(({ binder }) => qVar(binder));
+  const zero = qInt("0");
 
-  const lets: QLet[] = [];
-  let l = loRaw;
-  let r = rRaw;
-  let k = kRaw;
-  if (!isAtomicBound(l)) {
-    const b = binders.create("_lo");
-    lets.push({ binder: b, value: l });
-    l = qVar(b);
-  }
-  if (!isAtomicBound(r)) {
-    const b = binders.create("_hi");
-    lets.push({ binder: b, value: r });
-    r = qVar(b);
-  }
-  if (!isAtomicBound(k)) {
-    const b = binders.create("_off");
-    lets.push({ binder: b, value: k });
-    k = qVar(b);
-  }
+  // With k < 0, fold strictness into k before subtracting. This is safe
+  // even when r - k would exceed MAX by one but r - (k + 1) fits.
+  const adjusted = hiStrict ? qBinop("+", k, qInt("1")) : k;
+  const negative = buildUnshiftedRange(l, loStrict, qBinop("-", r, adjusted), false);
 
-  const emptySet = (): QExpr => qCallGlobal("Set", []);
-
-  // Case k > 0:
-  const buildPosK = (): QExpr => {
-    if (isZeroLo) {
-      // 0 <= v && v + k (<=|<) r  <=>  k (<=|<) r, and then r - k >= 0 (or >= 1).
-      const cmp = qBinop(hiStrict ? "<" : "<=", k, r);
-      const hiExpr = hiStrict
-        ? kLit !== null && kLit < I64_MAX
-          ? qBinop("-", r, qInt(String(kLit + 1n)))
-          : qBinop("-", qBinop("-", r, k), qInt("1"))
-        : qBinop("-", r, k);
-      return qIf(cmp, qMethod(qInt("0"), "to", [hiExpr]), emptySet());
-    }
-    const rNonNeg = buildUnshiftedRange(l, loStrict, qBinop("-", r, k), hiStrict, null);
-    if (loLit !== null && loLit >= 0n) {
-      return qIf(qBinop(">=", r, qInt("0")), rNonNeg, emptySet());
-    }
-    const loExpr = loStrict ? qBinop("+", l, qInt("1")) : l;
-    const hiExpr = hiStrict ? qBinop("-", qBinop("-", r, k), qInt("1")) : qBinop("-", r, k);
-    const negCheck = qIf(
-      qBinop(loStrict || hiStrict ? "<" : "<=", k, qBinop("-", r, l)),
-      qMethod(loExpr, "to", [hiExpr]),
-      emptySet(),
-    );
-    const rNeg =
-      loLit !== null && loLit < 0n
-        ? negCheck
-        : qIf(qBinop("<", l, qInt("0")), negCheck, emptySet());
-    return qIf(qBinop(">=", r, qInt("0")), rNonNeg, rNeg);
-  };
-
-  // Case k < 0:
-  const buildNegK = (): QExpr => {
-    const rNeg = buildUnshiftedRange(l, loStrict, qBinop("-", r, k), hiStrict, null);
-    let rNonNegUpper: QExpr;
-    if (hiStrict) {
-      if (kLit === -1n) {
-        rNonNegUpper = r;
-      } else if (kLit !== null && kLit > I64_MIN) {
-        rNonNegUpper = qBinop("-", r, qSignedInt(kLit + 1n));
-      } else {
-        rNonNegUpper = qBinop("-", r, qBinop("+", k, qInt("1")));
-      }
-    } else {
-      rNonNegUpper = qBinop("-", r, k);
-    }
-    const rNonNeg = buildUnshiftedRange(l, loStrict, rNonNegUpper, false, null);
-    return qIf(qBinop("<", r, qInt("0")), rNeg, rNonNeg);
-  };
-
-  let expr: QExpr;
-  if (kLit !== null && kLit > 0n) {
-    expr = buildPosK();
-  } else if (kLit !== null && kLit < 0n) {
-    expr = buildNegK();
-  } else {
-    expr = qIf(
-      qBinop(">", k, qInt("0")),
-      buildPosK(),
-      qIf(
-        qBinop("==", k, qInt("0")),
-        buildUnshiftedRange(l, loStrict, r, hiStrict, null),
-        buildNegK(),
-      ),
-    );
-  }
-
-  return lets.length > 0 ? qBlock(lets, expr, 6) : expr;
+  // With k >= 0, r - k cannot underflow for r >= 0. For negative r,
+  // only l < 0 and k <= r - l can admit any point. The difference
+  // of two negative endpoints fits, and this test proves r - k >= l.
+  const safe = qBinop("or", qBinop(">=", r, zero),
+    qBinop("and", qBinop("<", l, zero), qBinop("<=", k, qBinop("-", r, l))));
+  const nonnegative = buildUnshiftedRange(l, loStrict, qBinop("-", r, k), hiStrict);
+  return qBlock(inputs, qIf(qBinop("<", k, zero), negative,
+    qIf(safe, nonnegative, qCallGlobal("Set", []))), 6);
 }
 
-interface RawConjunctionResult {
-  readonly domain: LoweredExpr;
-  readonly residual: TExpr[];
-  readonly nonNegativeGuaranteed: boolean;
-  readonly indicesOf?: QExpr;
+/** Both v in C and C.has(v) / C.includes(v) produce the same domain. */
+function matchMembership(c: TExpr, v: string, ops: EnumerationOps, typeOf: (e: TExpr) => Ty | undefined) {
+  if (c.kind === "binop" && c.op === "in" && isVarNamed(c.left as TExpr, v)) {
+    const obj = c.right as TExpr;
+    if (ops.mentionsVar(obj, v)) return null;
+    const kind = typeOf(obj)?.kind;
+    return kind === "set" || kind === "map" || kind === "array" ? { obj, kind } : null;
+  }
+  if (c.kind !== "call") return null;
+  const fn = c.fn as TExpr;
+  const args = c.args as TExpr[];
+  if (fn.kind !== "field" || args.length !== 1 || !isVarNamed(args[0], v)) return null;
+  const obj = fn.obj as TExpr;
+  if (ops.mentionsVar(obj, v)) return null;
+  const kind = typeOf(obj)?.kind;
+  if (c.builtinId === "set.has" || (kind === "set" && fn.field === "has")) return { obj, kind: "set" };
+  if (c.builtinId === "map.has" || (kind === "map" && fn.field === "has")) return { obj, kind: "map" };
+  if (c.builtinId === "array.includes" || (kind === "array" && fn.field === "includes")) return { obj, kind: "array" };
+  return null;
 }
 
 function extractConjunctionDomain(
@@ -422,343 +252,117 @@ function extractConjunctionDomain(
   mode: EnumerationMode,
   ctx: LowerContext,
   ops: EnumerationOps,
-): RawConjunctionResult | null {
-  const resTy = (ty: Ty | undefined): Ty | undefined => (ops.resolveTy ? ops.resolveTy(ty) : ty);
-  const exprTy = (expr: TExpr): Ty | undefined => (ops.inferExprTy ? ops.inferExprTy(expr) : resTy(expr.ty));
-  const resolvedVTy = resTy(vTy) ?? vTy;
+): Omit<DomainPlan, "prefix"> | null {
+  const ty = ops.resolveTy?.(vTy) ?? vTy;
+  const typeOf = ops.inferExprTy ?? ((e: TExpr) => ops.resolveTy?.(e.ty) ?? e.ty);
+  const total = (e: TExpr) => isTotalExpr(e, ops.resolveTy, ops.inferExprTy);
+  const lower = (e: TExpr) => ops.lower(e, ctx);
 
-  let lo: LoweredExpr | null = null;
-  let loStrict = false;
+  // A partial expression may cross only a single total, satisfiable
+  // one-sided bound. An upper bound alone may exclude every natural.
+  const canHoistPartial = (idx: number): boolean => {
+    if (idx === 0) return true;
+    if (idx !== 1) return false;
+    const first = matchBound(rest[0], v, ops);
+    return !!first && !first.offset && (first.side === "lo" || ty.kind !== "nat") && total(first.value);
+  };
+
+  let lo: Bound | null = null;
+  let hi: Bound | null = null;
   let loIdx = -1;
-  let hi: LoweredExpr | null = null;
-  let hiOffset: LoweredExpr | null = null;
-  let hiStrict = false;
   let hiIdx = -1;
-  let hiLenObj: LoweredExpr | null = null;
-  let intrinsicNatZero = false;
-
-  let eqL: LoweredExpr | null = null;
-  let eqIdx = -1;
-
-  let collDomain: LoweredExpr | null = null;
-  let collIdx = -1;
-
-  const completeNatUpperBound = (idx: number): void => {
-    // Intrinsic `nat` zero: the first normalized upper bound completes `[0, hi']`
-    // if no lower bound has been seen yet — unless the immediately following
-    // conjunct is a total lower bound (e.g. `r <= n && n <= r` stays `n.to(n)`
-    // instead of widening to `0.to(n)`), while partial lower bounds stay residual.
-    if (lo === null && hi !== null && resolvedVTy.kind === "nat") {
-      if (idx + 1 < rest.length && isTotalLowerBound(rest[idx + 1], v, ops.mentionsVar, ops.resolveTy, ops.inferExprTy)) {
-        return;
-      }
-      lo = { expr: qInt("0"), wf: null, isTotal: true, untrusted: false };
-      intrinsicNatZero = true;
-    }
-  };
-
-  const chosenSoFar = (): Set<number> => {
-    const s = new Set<number>();
-    if (loIdx >= 0) s.add(loIdx);
-    if (hiIdx >= 0) s.add(hiIdx);
-    return s;
-  };
-
-  const canUseAt = (
-    idx: number,
-    exprs: readonly TExpr[],
-    chosen: ReadonlySet<number>,
-  ): boolean => {
-    // Obligation 2 (quantifiers): never cross an unchosen non-total conjunct before a domain bound.
-    if (mode === "quantifier" && !crossedAllTotal(rest, idx, chosen, ops.resolveTy, ops.inferExprTy)) {
-      return false;
-    }
-    // Domain safety (both obligations): never hoist a non-total domain expr past an unsafe prefix.
-    if (exprs.every(e => isTotalExpr(e, ops.resolveTy, ops.inferExprTy))) return true;
-    return canHoistNonTotalDomain(v, resolvedVTy, rest, idx, ops.mentionsVar, ops.resolveTy, ops.inferExprTy);
-  };
-
-  const lowerUpperStrict = (boundExpr: TExpr): { hi: LoweredExpr; lenObj: LoweredExpr | null } => {
-    if (boundExpr.kind === "field" && boundExpr.field === "length" && exprTy(boundExpr.obj as TExpr)?.kind === "array") {
-      const objL = ops.lower(boundExpr.obj as TExpr, ctx);
-      return {
-        hi: loweredEager(qMethod(objL.expr, "length", []), [objL]),
-        lenObj: objL,
-      };
-    }
-    return {
-      hi: ops.lower(boundExpr, ctx),
-      lenObj: null,
-    };
-  };
-
-  const arrayToSet = (arrL: LoweredExpr): LoweredExpr => {
-    const sB = ops.binders.create("_s");
-    const elB = ops.binders.create("_el");
-    return {
-      expr: qMethod(arrL.expr, "foldl", [
-        qCallGlobal("Set", []),
-        qLambda([sB, elB], qMethod(qVar(sB), "union", [qCallGlobal("Set", [qVar(elB)])])),
-      ]),
-      wf: arrL.wf,
-      isTotal: arrL.isTotal,
-      untrusted: arrL.untrusted,
-    };
-  };
-
-  const emptyChosen = new Set<number>();
-
+  let partialBound = false;
   for (let idx = 0; idx < rest.length; idx++) {
     const c = rest[idx];
-
-    // Obligation 2: once an unchosen non-total conjunct appears in `rest`, no later
-    // conjunct may be chosen as a quantifier domain bound.
-    if (mode === "quantifier" && !crossedAllTotal(rest, idx, chosenSoFar(), ops.resolveTy, ops.inferExprTy)) {
-      break;
+    // A quantifier must account for every earlier partial conjunct. An
+    // already selected endpoint may only be used with its matching bound.
+    if (mode === "quantifier" && idx > 0 && !total(rest[idx - 1])) {
+      if (idx - 1 !== loIdx && idx - 1 !== hiIdx) return null;
+      partialBound = true;
     }
 
-    // Disjunction inside a conjunction (e.g. `findContiguous` or `(i === 0 || i === 1) && ...`).
-    if (c.kind === "binop" && c.op === "||") {
-      if (mode !== "quantifier" || crossedAllTotal(rest, idx, emptyChosen, ops.resolveTy, ops.inferExprTy)) {
-        const disj = planDisjunction(v, resolvedVTy, c, mode, ctx, ops);
-        if (disj) {
-          const usable =
-            disj.domain.isTotal ||
-            canHoistNonTotalDomain(v, resolvedVTy, rest, idx, ops.mentionsVar, ops.resolveTy, ops.inferExprTy);
-          if (usable) {
-            const remaining = rest.flatMap((r, j) => (j === idx ? disj.residual : [r]));
-            return {
-              domain: disj.domain,
-              residual: remaining,
-              nonNegativeGuaranteed: disj.nonNegativeGuaranteed,
-            };
-          }
-        }
+    const bound = matchBound(c, v, ops);
+    if (bound) {
+      if (bound.side === "lo" ? lo : hi) continue;
+      if ((!total(bound.value) || (bound.offset && !total(bound.offset))) && !canHoistPartial(idx)) continue;
+      if (bound.side === "lo") {
+        lo = bound;
+        loIdx = idx;
+      } else {
+        hi = bound;
+        hiIdx = idx;
+      }
+      if (lo && hi) break;
+      if (hi && ty.kind === "nat") {
+        // Use the intrinsic zero unless the very next lower bound is total.
+        const next = idx + 1 < rest.length ? matchBound(rest[idx + 1], v, ops) : null;
+        if (next?.side !== "lo" || !total(next.value)) break;
       }
       continue;
     }
 
-    if (c.kind === "binop") {
-      const left = c.left as TExpr;
-      const right = c.right as TExpr;
-      const op = c.op as string;
-      const chosenForLo = hiIdx >= 0 ? new Set([hiIdx]) : emptyChosen;
-      const chosenForHi = loIdx >= 0 ? new Set([loIdx]) : emptyChosen;
-
-      if ((op === "===" || op === "==") && isVarNamed(left, v) && !ops.mentionsVar(right, v)) {
-        if (canUseAt(idx, [right], emptyChosen)) {
-          eqL = ops.lower(right, ctx);
-          eqIdx = idx;
-          break;
-        }
-      } else if ((op === "===" || op === "==") && isVarNamed(right, v) && !ops.mentionsVar(left, v)) {
-        if (canUseAt(idx, [left], emptyChosen)) {
-          eqL = ops.lower(left, ctx);
-          eqIdx = idx;
-          break;
-        }
-      } else if (op === "<=" && isVarNamed(right, v) && !ops.mentionsVar(left, v)) {
-        if (lo === null && canUseAt(idx, [left], chosenForLo)) {
-          lo = ops.lower(left, ctx);
-          loStrict = false;
-          loIdx = idx;
-        }
-      } else if (op === "<" && isVarNamed(right, v) && !ops.mentionsVar(left, v)) {
-        if (lo === null && canUseAt(idx, [left], chosenForLo)) {
-          lo = ops.lower(left, ctx);
-          loStrict = true;
-          loIdx = idx;
-        }
-      } else if (op === ">=" && isVarNamed(left, v) && !ops.mentionsVar(right, v)) {
-        if (lo === null && canUseAt(idx, [right], chosenForLo)) {
-          lo = ops.lower(right, ctx);
-          loStrict = false;
-          loIdx = idx;
-        }
-      } else if (op === ">" && isVarNamed(left, v) && !ops.mentionsVar(right, v)) {
-        if (lo === null && canUseAt(idx, [right], chosenForLo)) {
-          lo = ops.lower(right, ctx);
-          loStrict = true;
-          loIdx = idx;
-        }
-      } else if (op === "<" && isVarNamed(left, v) && !ops.mentionsVar(right, v)) {
-        if (hi === null && canUseAt(idx, [right], chosenForHi)) {
-          const upper = lowerUpperStrict(right);
-          hi = upper.hi;
-          hiStrict = true;
-          hiIdx = idx;
-          hiLenObj = upper.lenObj;
-          completeNatUpperBound(idx);
-        }
-      } else if (op === "<=" && isVarNamed(left, v) && !ops.mentionsVar(right, v)) {
-        if (hi === null && canUseAt(idx, [right], chosenForHi)) {
-          hi = ops.lower(right, ctx);
-          hiStrict = false;
-          hiIdx = idx;
-          completeNatUpperBound(idx);
-        }
-      } else if (op === ">" && isVarNamed(right, v) && !ops.mentionsVar(left, v)) {
-        if (hi === null && canUseAt(idx, [left], chosenForHi)) {
-          const upper = lowerUpperStrict(left);
-          hi = upper.hi;
-          hiStrict = true;
-          hiIdx = idx;
-          hiLenObj = upper.lenObj;
-          completeNatUpperBound(idx);
-        }
-      } else if (op === ">=" && isVarNamed(right, v) && !ops.mentionsVar(left, v)) {
-        if (hi === null && canUseAt(idx, [left], chosenForHi)) {
-          hi = ops.lower(left, ctx);
-          hiStrict = false;
-          hiIdx = idx;
-          completeNatUpperBound(idx);
-        }
-      } else if (
-        (op === "<=" || op === "<") &&
-        left.kind === "binop" &&
-        left.op === "+" &&
-        !ops.mentionsVar(right, v)
-      ) {
-        const ll = left.left as TExpr;
-        const lr = left.right as TExpr;
-        let offset: TExpr | null = null;
-        if (isVarNamed(ll, v) && !ops.mentionsVar(lr, v)) offset = lr;
-        else if (isVarNamed(lr, v) && !ops.mentionsVar(ll, v)) offset = ll;
-        if (offset && hi === null && canUseAt(idx, [right, offset], chosenForHi)) {
-          hi = ops.lower(right, ctx);
-          hiOffset = ops.lower(offset, ctx);
-          hiStrict = op === "<";
-          hiIdx = idx;
-          completeNatUpperBound(idx);
-        }
-      } else if (
-        (op === ">=" || op === ">") &&
-        right.kind === "binop" &&
-        right.op === "+" &&
-        !ops.mentionsVar(left, v)
-      ) {
-        const rl = right.left as TExpr;
-        const rr = right.right as TExpr;
-        let offset: TExpr | null = null;
-        if (isVarNamed(rl, v) && !ops.mentionsVar(rr, v)) offset = rr;
-        else if (isVarNamed(rr, v) && !ops.mentionsVar(rl, v)) offset = rl;
-        if (offset && hi === null && canUseAt(idx, [left, offset], chosenForHi)) {
-          hi = ops.lower(left, ctx);
-          hiOffset = ops.lower(offset, ctx);
-          hiStrict = op === ">";
-          hiIdx = idx;
-          completeNatUpperBound(idx);
-        }
-      } else if (op === "in" && isVarNamed(left, v) && !ops.mentionsVar(right, v)) {
-        if (canUseAt(idx, [right], emptyChosen)) {
-          const rTy = exprTy(right);
-          if (rTy?.kind === "set") {
-            collDomain = ops.lower(right, ctx);
-            collIdx = idx;
-            break;
-          }
-          if (rTy?.kind === "map") {
-            const m = ops.lower(right, ctx);
-            collDomain = loweredEager(qMethod(m.expr, "keys", []), [m]);
-            collIdx = idx;
-            break;
-          }
-          if (rTy?.kind === "array") {
-            collDomain = arrayToSet(ops.lower(right, ctx));
-            collIdx = idx;
-            break;
-          }
-        }
+    if (partialBound) continue;
+    const residual = () => rest.filter((_, i) => i !== idx);
+    if (c.kind === "binop" && c.op === "||") {
+      const plan = planDisjunction(v, ty, c, mode, ctx, ops);
+      if (plan && (plan.domain.isTotal || canHoistPartial(idx))) {
+        return {
+          domain: plan.domain,
+          nonNegativeGuaranteed: plan.nonNegativeGuaranteed,
+          residual: rest.flatMap((r, j) => j === idx ? plan.residual : [r]),
+        };
       }
-
-      if (lo !== null && hi !== null) break;
+      continue;
     }
 
-    if (c.kind === "call") {
-      const bid = (c as { builtinId?: string }).builtinId;
-      const fnE = c.fn as TExpr;
-      const args = c.args as TExpr[];
-      if (
-        fnE.kind === "field" &&
-        args.length === 1 &&
-        isVarNamed(args[0], v) &&
-        !ops.mentionsVar(fnE.obj as TExpr, v)
-      ) {
-        const obj = fnE.obj as TExpr;
-        const objTy = exprTy(obj);
-        const method = fnE.field as string;
-        const isSetHas = bid === "set.has" || (objTy?.kind === "set" && method === "has");
-        const isMapHas = bid === "map.has" || (objTy?.kind === "map" && method === "has");
-        const isArrInc = bid === "array.includes" || (objTy?.kind === "array" && method === "includes");
-        if ((isSetHas || isMapHas || isArrInc) && canUseAt(idx, [obj], emptyChosen)) {
-          const objL = ops.lower(obj, ctx);
-          if (isSetHas) {
-            collDomain = objL;
-            collIdx = idx;
-            break;
-          }
-          if (isMapHas) {
-            collDomain = loweredEager(qMethod(objL.expr, "keys", []), [objL]);
-            collIdx = idx;
-            break;
-          }
-          if (isArrInc) {
-            collDomain = arrayToSet(objL);
-            collIdx = idx;
-            break;
-          }
-        }
+    if (c.kind === "binop" && (c.op === "===" || c.op === "==")) {
+      const point = otherOperand(v, c.left as TExpr, c.right as TExpr, ops);
+      if (point && (total(point) || canHoistPartial(idx))) {
+        const value = lower(point);
+        const domain = loweredEager(qCallGlobal("Set", [value.expr]), [value]);
+        return { domain, residual: residual(), nonNegativeGuaranteed: false };
       }
+      continue;
     }
-  }
 
-  if (eqL !== null) {
-    const residual = rest.filter((_, i) => i !== eqIdx);
-    return {
-      domain: loweredEager(qCallGlobal("Set", [eqL.expr]), [eqL]),
-      residual,
-      nonNegativeGuaranteed: false,
-    };
-  }
-
-  if (collDomain !== null) {
-    const residual = rest.filter((_, i) => i !== collIdx);
-    return {
-      domain: collDomain,
-      residual,
-      nonNegativeGuaranteed: false,
-    };
-  }
-
-  if (lo === null && hi !== null && resolvedVTy.kind === "nat") {
-    lo = { expr: qInt("0"), wf: null, isTotal: true, untrusted: false };
-    intrinsicNatZero = true;
-  }
-
-  if (lo !== null && hi !== null) {
-    const residual = rest.filter((_, i) => i !== loIdx && i !== hiIdx);
-    const isZeroLo = !loStrict && lo.expr.kind === "int" && lo.expr.value === "0";
-    if (hiOffset === null && isZeroLo && hiStrict && hiLenObj !== null) {
-      return {
-        domain: loweredEager(qMethod(hiLenObj.expr, "indices", []), [lo, hiLenObj]),
-        residual,
-        nonNegativeGuaranteed: true,
-        indicesOf: hiLenObj.expr,
-      };
+    const member = matchMembership(c, v, ops, typeOf);
+    if (!member || (!total(member.obj) && !canHoistPartial(idx))) continue;
+    const source = lower(member.obj);
+    let domain = source;
+    if (member.kind === "map") {
+      domain = loweredEager(qMethod(source.expr, "keys", []), [source]);
+    } else if (member.kind === "array") {
+      const acc = ops.binders.create("_s");
+      const el = ops.binders.create("_el");
+      const insert = qMethod(qVar(acc), "union", [qCallGlobal("Set", [qVar(el)])]);
+      domain = loweredEager(qMethod(source.expr, "foldl", [
+        qCallGlobal("Set", []), qLambda([acc, el], insert),
+      ]), [source]);
     }
-    const domExpr =
-      hiOffset !== null
-        ? buildShiftedRange(lo.expr, loStrict, hi.expr, hiOffset.expr, hiStrict, ops.binders)
-        : buildUnshiftedRange(lo.expr, loStrict, hi.expr, hiStrict, hiLenObj);
-    const nonNeg = intrinsicNatZero || isZeroLo || (loStrict && lo.expr.kind === "int" && lo.expr.value === "0");
+    return { domain, residual: residual(), nonNegativeGuaranteed: false };
+  }
+
+  if (!hi || (!lo && ty.kind !== "nat")) return null;
+  const residual = rest.filter((_, i) => i !== loIdx && i !== hiIdx);
+  const l = lo ? lower(lo.value) : loweredAtom(qInt("0"));
+  const loStrict = lo?.strict ?? false;
+  const zero = l.expr.kind === "int" && l.expr.value === "0";
+  const upper = hi.value;
+  if (zero && !loStrict && hi.strict && !hi.offset && upper.kind === "field" &&
+      upper.field === "length" && typeOf(upper.obj as TExpr)?.kind === "array") {
+    const arr = lower(upper.obj as TExpr);
     return {
-      domain: loweredEager(domExpr, hiOffset !== null ? [lo, hi, hiOffset] : [lo, hi]),
-      residual,
-      nonNegativeGuaranteed: nonNeg,
+      domain: loweredEager(qMethod(arr.expr, "indices", []), [l, arr]),
+      residual, nonNegativeGuaranteed: true, indicesOf: arr.expr,
     };
   }
 
-  return null;
+  const r = lower(upper);
+  const k = hi.offset ? lower(hi.offset) : null;
+  const range = k
+    ? buildShiftedRange(l.expr, loStrict, r.expr, k.expr, hi.strict, ops.binders)
+    : buildUnshiftedRange(l.expr, loStrict, r.expr, hi.strict);
+  return { domain: loweredEager(range, k ? [l, r, k] : [l, r]), residual, nonNegativeGuaranteed: zero };
 }
 
 function planConjunction(
@@ -777,25 +381,12 @@ function planConjunction(
     const res = extractConjunctionDomain(v, vTy, rest, mode, ctx, ops);
     if (!res) return null;
     const prefix = res.domain.isTotal ? [] : lowerPrefixSeq(prefixExprs, ctx, ops).lowered;
-    return {
-      prefix,
-      domain: res.domain,
-      residual: res.residual,
-      nonNegativeGuaranteed: res.nonNegativeGuaranteed,
-      ...(res.indicesOf ? { indicesOf: res.indicesOf } : {}),
-    };
+    return { prefix, ...res };
   }
 
   const { lowered: prefix, afterCtx } = lowerPrefixSeq(prefixExprs, ctx, ops);
   const res = extractConjunctionDomain(v, vTy, rest, mode, afterCtx, ops);
-  if (!res) return null;
-  return {
-    prefix,
-    domain: res.domain,
-    residual: res.residual,
-    nonNegativeGuaranteed: res.nonNegativeGuaranteed,
-    ...(res.indicesOf ? { indicesOf: res.indicesOf } : {}),
-  };
+  return res ? { prefix, ...res } : null;
 }
 
 /**

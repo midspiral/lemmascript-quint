@@ -42,10 +42,10 @@ function runQuintCheck(
   t: TestContext,
   source: string,
   checks: string,
-  opts?: { backends?: ("typescript" | "rust")[] },
+  opts?: { backends?: ("typescript" | "rust")[]; emitOpts?: Parameters<typeof emitQuintFile>[2] },
 ): string {
   const { cwd, src } = fixture(t, source);
-  const qnt = emitQuintFile(loadTypedInfo(src, { bodies: true }), "item.ts");
+  const qnt = emitQuintFile(loadTypedInfo(src, { bodies: true }), "item.ts", opts?.emitOpts);
   if (!hasQuint()) {
     t.skip("Quint unavailable");
     return qnt;
@@ -1309,4 +1309,32 @@ test("guard deduplication stays fast on 200-conjunct contracts", t => {
   assert.ok(elapsedMs < 1500, `200-conjunct emission took ${elapsedMs.toFixed(1)}ms (expected <1500ms)`);
   const repDef = qnt.match(/pure def repeated200_ensures[\s\S]*?(?=\n\})/)?.[0] ?? "";
   assert.equal((repDef.match(/0 < res\.length\(\)/g) ?? []).length, 1, "repeated200 should check bounds once");
+});
+
+test("record --candidates resolves primitive alias fields without emitting string fallbacks", t => {
+  const qnt = runQuintCheck(
+    t,
+    String.raw`
+//@ type nat
+export type NatId = number;
+export type Flag = boolean;
+export interface Entry {
+  id: NatId;
+  active: Flag;
+}
+
+export function bumpEntry(e: Entry): Entry {
+  //@ ensures \result.id === e.id + 1
+  //@ ensures \result.active === !e.active
+  return { id: e.id + 1, active: !e.active };
+}
+`,
+    `
+  run primAliasRecordCandidatesTest =
+    bumpEntry_candidates({ id: 0, active: false }) == Set({ id: 1, active: true }) and
+    bumpEntry_candidates({ id: 2, active: true }) == Set({ id: 3, active: false })
+`,
+    { backends: ["typescript", "rust"], emitOpts: { candidates: ["bumpEntry"] } },
+  );
+  assert.doesNotMatch(qnt, /__other__/);
 });
