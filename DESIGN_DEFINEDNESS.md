@@ -270,18 +270,23 @@ wf            = wf(P) and (P implies (wf(D) and D.forall(v => wf(B(v)))))
 A union evaluates every operand, whereas `||` may short-circuit an entire branch.
 
 - **Results (`_valid`):**
-  - Prefer an unconditional total cover whenever a branch's domain `D` is total
-    (leaving unnecessary branch tests in `_ensures`).
+  - Prefer an unconditional total cover whenever a branch's domain `D` is both
+    total and overflow-free to construct (leaving unnecessary branch tests in
+    `_ensures`).
     *Example:* `r === 0 || (xs[0] > 0 && r === 1)` uses `{0, 1}` and lets the
     ordered `_ensures` filter return `{0}` on `[]`.
-  - Guard every **preceded or conditional** partial `_valid` domain — both
-    conjunctions with a non-empty prefix `P` or earlier conjunct (e.g.
-    `0 <= r && r === xs[0]` at index 1 → `Set()` on `[]`) and guarded
-    disjunction branches (non-empty `P`) — under full definedness
-    (`controlDep: true`) as `if (wf(P) and P and wf(D)) D else Set()` in that
-    order. On failure, only that branch contributes `Set()`.
+  - Guard every **preceded or conditional** partial `_valid` domain under full
+    definedness (`controlDep: true`) as `if (wf(P) and P and wf(D)) D else Set()`
+    in that order. On failure, only that branch contributes `Set()`.
     *Example:* `r === 0 || (flag && r === xs[0])` returns `{0}` on `([], true)`
     without crashing.
+  - Guard any **non-overflow-free** total `_valid` domain (such as `Set(k * k)`
+    or a shifted range) with its leading `v`-free prefix `P_lead` — lowered
+    under `TRUSTED_CTX` when `P_lead` is at the very start of `_ensures` (so it
+    matches `_ensures` without leaking `model_*` parameters), and under
+    `FULL_WF_CTX` otherwise.
+    *Example:* `(flag && r === k * k) || r === 0` returns `{0}` on
+    `(false, 4000000000)` without overflowing in Rust.
   - Leave an **unconditional** first-clause `_valid` domain (`P` empty,
     non-disjunction, partial source at index 0, e.g. `requires xs.length > 0;
     ensures \result === xs[0]`) unguarded under `TRUSTED_CTX`: every candidate
@@ -294,8 +299,15 @@ A union evaluates every operand, whereas `||` may short-circuit an entire branch
   - Require every branch of a non-`bool` quantifier disjunction to have a
     **total** domain `D` and **total** prefix `P` (failing closed on partial
     domains inside quantifier disjunctions, since partial hoisting would need
-    reachability across all earlier branches and outer bounds). Retain the
-    original disjunction as `residual` unless every branch is exact.
+    reachability across all earlier branches and outer bounds).
+  - Decouple **branch-construction safety** from **exactness**: guard an exact
+    branch (`residual` empty) with its full factored prefix `P`, and guard a
+    non-exact branch whose domain `D` is not overflow-free to construct with
+    its leading `v`-free prefix `P_lead` (`if (P_lead) D else Set()`), while
+    still retaining the original disjunction in `residual` unless every branch
+    has empty residual.
+    *Example:* `exists(i, (flag && i === k * k && i > 0) || i === 0)` skips
+    constructing `Set(k * k)` on `(false, 4000000000)`.
 
 ---
 
