@@ -245,6 +245,8 @@ type RawDomain =
 
 interface RawPlan {
   readonly prefix: readonly TExpr[];
+  /** Number of leading `v`-free conjuncts in `prefix` that appeared before `rest[0]`. */
+  readonly leadingPrefixLen: number;
   readonly rest: readonly TExpr[];
   readonly domain: RawDomain;
   readonly residual: readonly TExpr[];
@@ -301,7 +303,12 @@ function translateConjunction(conjuncts: readonly TExpr[], env: PlanEnv, topLeve
   const { prefixExprs, rest } = factorPrefix(
     env.v, conjuncts, env.ops.mentionsVar, env.ops.resolveTy, env.ops.inferExprTy);
   const cover = extractFirstCover(rest, env);
-  return cover ? { prefix: prefixExprs, rest, ...cover, initial: topLevel && prefixExprs.length === 0 } : null;
+  if (!cover) return null;
+  let leadingPrefixLen = 0;
+  while (leadingPrefixLen < conjuncts.length && !env.ops.mentionsVar(conjuncts[leadingPrefixLen], env.v)) {
+    leadingPrefixLen++;
+  }
+  return { prefix: prefixExprs, leadingPrefixLen, rest, ...cover, initial: topLevel && prefixExprs.length === 0 };
 }
 
 function extractFirstCover(rest: readonly TExpr[], env: PlanEnv): { domain: RawDomain; residual: readonly TExpr[] } | null {
@@ -373,7 +380,7 @@ function translateDisjunction(rest: readonly TExpr[], idx: number, env: PlanEnv)
     }
     branches.push(bp);
   }
-  return { prefix: [], rest, ...unionCover(rest, idx, branches, env), initial: false };
+  return { prefix: [], leadingPrefixLen: 0, rest, ...unionCover(rest, idx, branches, env), initial: false };
 }
 
 // ── Stage 2: Domain optimization (cheaper equivalent domain) ─
@@ -535,19 +542,68 @@ function buildShiftedRange(lo: QExpr, loStrict: boolean, hi: QExpr, offset: QExp
   return qBlock(inputs, qIf(qBinop("<", k, zero), negative, qIf(safe, nonnegative, qCallGlobal("Set", []))), 6);
 }
 
-function emitPlan(plan: RawPlan, ctx: LowerContext, env: PlanEnv): DomainPlan {
+function needsFullPrefix(plan: RawPlan, env: PlanEnv, total: boolean): boolean {
+  return env.mode === "quantifier" ? plan.residual.length === 0 : !total;
+}
+
+/** True iff constructing this domain evaluates no speculative Rust i64 arithmetic. */
+function isDomainConstructionOverflowFree(d: RawDomain, env: PlanEnv): boolean {
+  switch (d.kind) {
+    case "empty": return true;
+    case "point": return !d.guard && isOverflowFreeExpr(d.expr);
+    case "membership": return isOverflowFreeExpr(d.obj);
+    case "range":
+      return !d.hi.offset &&
+        (!d.lo || isOverflowFreeExpr(d.lo.value)) &&
+        isOverflowFreeExpr(d.hi.value);
+    case "union":
+      // Once a child is safe to construct, only a required prefix can add
+      // work. Calling prefixToGuard here would traverse the child twice.
+      return d.branches.every(b =>
+        isDomainConstructionOverflowFree(b.domain, env) &&
+        (!b.prefix.length || !needsFullPrefix(b, env, isRawDomainTotal(b.domain, env))));
+  }
+}
+
+// A later branch may never run. Only speculate simple tests whose operands
+// need no arithmetic. FULL_WF_CTX checks bounds on speculative result reads.
+function safeGuard(e: TExpr): boolean {
+  if (e.kind === "binop" &&
+      ["===", "!==", "==", "!=", "<", "<=", ">", ">=", "&&", "||", "==>", "<==>"].includes(String(e.op))) {
+    return safeGuard(e.left as TExpr) && safeGuard(e.right as TExpr);
+  }
+  if (e.kind === "unop" && e.op === "!") return safeGuard(e.expr as TExpr);
+  if (e.kind === "index") return safeGuard(e.obj as TExpr) && safeGuard(e.idx as TExpr);
+  return isOverflowFreeExpr(e);
+}
+
+function prefixToGuard(plan: RawPlan, env: PlanEnv, emittedTotal: boolean, atStart = false): readonly TExpr[] {
+  if (!plan.prefix.length || needsFullPrefix(plan, env, emittedTotal)) return plan.prefix;
+  if (!plan.leadingPrefixLen || isDomainConstructionOverflowFree(plan.domain, env)) return [];
+  // Preserve short-circuit order. Leave the first unsafe test and everything
+  // after it in the original predicate. The initial result prefix is unconditional.
+  let count = 0;
+  while (count < plan.leadingPrefixLen && (atStart || safeGuard(plan.prefix[count]))) count++;
+  return plan.prefix.slice(0, count);
+}
+
+function emitPlan(plan: RawPlan, ctx: LowerContext, env: PlanEnv, atStart = true): DomainPlan {
   if (env.mode === "result") {
-    // Under FULL_WF_CTX, controlDep is already true, so only lower `prefix`
-    // when the emitted domain is non-total and needs guarding.
-    const emitted = emitDomain(plan.domain, plan.initial, ctx, env);
-    const prefix = emitted.domain.isTotal ? [] : lowerPrefixSeq(plan.prefix, ctx, env.ops).lowered;
+    // Under FULL_WF_CTX, controlDep is already true, so only lower the prefix
+    // slice actually needed to guard a partial or non-overflow-free domain.
+    // A leading prefix on a total domain at the start of `_ensures` stays under
+    // TRUSTED_CTX so it matches `_ensures` without leaking `model_*` parameters.
+    const emitted = emitDomain(plan.domain, plan.initial, ctx, env, atStart);
+    const guardPrefix = prefixToGuard(plan, env, emitted.domain.isTotal, atStart);
+    const prefixCtx = !emitted.domain.isTotal || !atStart ? ctx : TRUSTED_CTX;
+    const prefix = guardPrefix.length > 0 ? lowerPrefixSeq(guardPrefix, prefixCtx, env.ops).lowered : [];
     return { prefix, ...emitted, residual: plan.residual };
   }
   const { lowered: prefix, afterCtx } = lowerPrefixSeq(plan.prefix, ctx, env.ops);
-  return { prefix, ...emitDomain(plan.domain, plan.initial, afterCtx, env), residual: plan.residual };
+  return { prefix, ...emitDomain(plan.domain, plan.initial, afterCtx, env, false), residual: plan.residual };
 }
 
-function emitDomain(domain: RawDomain, initial: boolean, ctx: LowerContext, env: PlanEnv): Omit<DomainPlan, "prefix" | "residual"> {
+function emitDomain(domain: RawDomain, initial: boolean, ctx: LowerContext, env: PlanEnv, atStart = false): Omit<DomainPlan, "prefix" | "residual"> {
   const { ops, ty, mode, typeOf } = env;
   const lower = (e: TExpr) => ops.lower(e, ctx);
   // In top-level `_valid` with empty prefix, a non-disjunction source at idx 0
@@ -619,13 +675,16 @@ function emitDomain(domain: RawDomain, initial: boolean, ctx: LowerContext, env:
     case "union": {
       const branchDomains: LoweredExpr[] = [];
       let allNonNeg = true;
-      for (const branch of domain.branches) {
-        const bp = emitPlan(branch, ctx, env);
+      for (let i = 0; i < domain.branches.length; i++) {
+        const branch = domain.branches[i];
+        const bp = emitPlan(branch, ctx, env, atStart && domain.srcIdx === 0 && i === 0);
         if (mode === "quantifier") {
-          branchDomains.push(bp.prefix.length > 0 && bp.residual.length === 0
-            ? loweredGuardedSet(chainLoweredAnd(bp.prefix), bp.domain) : bp.domain);
+          const guardCount = prefixToGuard(branch, env, bp.domain.isTotal).length;
+          branchDomains.push(guardCount > 0
+            ? loweredGuardedSet(chainLoweredAnd(bp.prefix.slice(0, guardCount)), bp.domain) : bp.domain);
         } else {
-          branchDomains.push(bp.domain.isTotal ? bp.domain : loweredGuardedValidSet(bp.prefix, bp.domain));
+          branchDomains.push(bp.domain.isTotal && bp.prefix.length === 0
+            ? bp.domain : loweredGuardedValidSet(bp.prefix, bp.domain));
         }
         if (!bp.nonNegativeGuaranteed) allNonNeg = false;
       }
@@ -682,5 +741,7 @@ export function planResultDomain(returnTy: Ty, ensures: readonly TExpr[], ops: E
   const env = makePlanEnv("\\result", resolvedRetTy, "result", ops);
   const plan = finalizePlan(translateConjunction(ensures.flatMap(splitAnd), env, true), FULL_WF_CTX, env);
   if (!plan) return null;
-  return plan.domain.isTotal ? plan.domain : loweredGuardedValidSet(plan.prefix, plan.domain);
+  return plan.domain.isTotal && plan.prefix.length === 0
+    ? plan.domain
+    : loweredGuardedValidSet(plan.prefix, plan.domain);
 }

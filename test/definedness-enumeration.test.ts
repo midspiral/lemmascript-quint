@@ -1958,3 +1958,238 @@ export function intCapArrayMembership(xs: number[]): boolean {
     assert.equal(res.status, 0, `differential ref vs opt (${backend}) failed:\n${res.stdout}\n${res.stderr}`);
   }
 });
+
+test("disjunction branch guarding is decoupled from exactness across quantifiers and _valid", t => {
+  const srcText = String.raw`
+export function threshold(): number {
+  //@ ensures 1 <= \result && \result <= 3
+  return 1;
+}
+export function low(x: number): number {
+  //@ requires x >= threshold()
+  //@ ensures \result === x
+  return x;
+}
+// Non-exact quantifier disjunction branches must still guard non-overflow-free domains.
+export function nonExactSquare(flag: boolean, k: number): boolean {
+  //@ ensures \result === exists(i, (flag && i === k * k && i > 0) || i === 0)
+  return true;
+}
+export function nonExactSquareGt(flag: boolean, other: boolean, k: number): boolean {
+  //@ ensures \result === exists(i, (flag && i === k * k && i > 10) || (other && i === 5))
+  return false;
+}
+export function nonExactForall(flag: boolean, k: number): boolean {
+  //@ ensures \result === forall(i, (flag && i === k * k && i > 0) || i === 0 ==> i >= 0)
+  return true;
+}
+export function nestedNonExact(flag: boolean, k: number): boolean {
+  //@ ensures \result === exists(i, (flag && ((i === k * k && i > 0) || i === 1)) || i === 0)
+  return true;
+}
+// The first branch already covers the second branch's candidate when n = -1.
+// Domain construction must not force the skipped multiplication.
+export function skippedGuard(k: number, n: number): number {
+  //@ ensures \result === 0 || (k * k > 0 && \result === n + 1)
+  return 0;
+}
+export function skippedQuantGuard(k: number, n: number): boolean {
+  //@ ensures \result === exists(i, i === 0 || (k * k > 0 && i === n + 1 && i >= 0))
+  return true;
+}
+export function skippedForallGuard(k: number, n: number): boolean {
+  //@ ensures \result === forall(i, (i === 0 || (k * k > 0 && i === n + 1 && i >= 0)) ==> i >= 0)
+  return true;
+}
+export function onlyZeroGuard(k: number, n: number): number {
+  //@ ensures !(\result < 0) && \result <= 0
+  //@ ensures \result === 0 || (k * k > 0 && \result === n + 1)
+  return 0;
+}
+export function safeFirst(flag: boolean, k: number, n: number): number {
+  //@ ensures \result === 0 || (flag && k * k > 0 && \result === n + 1)
+  return 0;
+}
+export function overflowFreeNonExact(k: number): boolean {
+  //@ ensures \result === exists(i, i === 0 || (k * k > 0 && i === 1 && i > 0))
+  return true;
+}
+export function overflowFreeRangeNonExact(k: number): boolean {
+  //@ ensures \result === exists(i, i === 0 || (k * k > 0 && 0 <= i && i <= 0 && i >= 0))
+  return true;
+}
+export function overflowFreeResultRange(k: number): number {
+  //@ ensures \result === 0 || (k * k > 0 && 0 <= \result && \result <= 0 && \result >= 0)
+  return 0;
+}
+export function shiftedNatNonExact(flag: boolean, k: number, n: number, x: number): boolean {
+  //@ ensures \result === exists(i: nat, (flag && i + k <= n && i === x) || i === 0)
+  return true;
+}
+export function nestedOverflowFreeUnion(m: number, k: number): boolean {
+  //@ ensures \result === exists(i, i === 0 || (m * m > 0 && ((k * k > 0 && i === 0 && i >= 0) || i === 0) && i >= 0))
+  return true;
+}
+export function nestedExactGuardedUnion(flag: boolean, k: number): boolean {
+  //@ ensures \result === exists(i, (flag && ((k * k > 0 && i === 1) || i === 0) && i >= 0) || i === 2)
+  return true;
+}
+export function nonExactUntrustedPrefix(xs: number[]): boolean {
+  //@ ensures forall(i, (\result && i === 0 && i >= 0) || (\result && i === 1 && i >= 0) ==> xs[0] > 0)
+  return false;
+}
+// _valid disjunctions and top-level conjunctions guard non-overflow-free domains with safe prefixes.
+export function flagOrSquare(flag: boolean, k: number): number {
+  //@ ensures (flag && \result === k * k) || \result === 0
+  return 0;
+}
+export function flagOrSquareNonExact(flag: boolean, k: number): number {
+  //@ ensures (flag && \result === k * k && \result > 0) || \result === 0
+  return 0;
+}
+export function posOrSquare(xs: number[], k: number): number {
+  //@ ensures \result === 0 || (xs[0] > 0 && \result === k * k)
+  return 0;
+}
+export function firstBranchPosOrSquare(xs: number[], k: number): number {
+  //@ requires xs.length > 0
+  //@ ensures (xs[0] > 0 && \result === k * k) || \result === 0
+  return 0;
+}
+export function precededDisjPosOrSquare(xs: number[], k: number): number {
+  //@ ensures \result >= 0
+  //@ ensures (xs[0] > 0 && \result === k * k) || \result === 0
+  return 0;
+}
+export function guardedSquare(flag: boolean, k: number): number {
+  //@ ensures flag
+  //@ ensures \result === k * k
+  return k * k;
+}
+export function lowPrefixSquare(x: number, k: number): number {
+  //@ requires x >= threshold()
+  //@ ensures low(x) > 0
+  //@ ensures \result === k * k
+  return k * k;
+}
+export function laterArithPrefix(n: number, k: number): boolean {
+  //@ ensures \result === exists(i, (i < 0 && i === k * k && n - 1 > 0) || i === 0)
+  return true;
+}
+export function resultLaterArithPrefix(n: number, k: number): number {
+  //@ ensures (\result < 0 && \result === k * k && n - 1 > 0) || \result === 0
+  return 0;
+}
+`;
+  const { cwd, src } = fixture(t, srcText);
+  const typed = loadTypedInfo(src, { bodies: true });
+  const refEmit = emitQuintWithMetadata(typed, "item.ts", { moduleName: "ref_contracts", optimizeDomains: false });
+  const optEmit = emitQuintWithMetadata(typed, "item.ts", { moduleName: "opt_contracts", optimizeDomains: true });
+  assert.deepEqual(refEmit.diagnostics, []);
+  assert.deepEqual(optEmit.diagnostics, []);
+  // Non-total leading prefix in top-level `_valid` must not leak `model_threshold`.
+  assert.equal(optEmit.emitted.parameters.lowPrefixSquare_ensures, undefined);
+  assert.equal(optEmit.emitted.parameters.lowPrefixSquare_valid, undefined);
+
+  if (!hasQuint()) {
+    t.skip("Quint unavailable");
+    return;
+  }
+  writeFileSync(path.join(cwd, "ref_contracts.qnt"), refEmit.code);
+  writeFileSync(path.join(cwd, "opt_contracts.qnt"), optEmit.code);
+  writeFileSync(
+    path.join(cwd, "disj_probe.qnt"),
+    `module disj_probe {
+  import ref_contracts as R from "./ref_contracts"
+  import opt_contracts as O from "./opt_contracts"
+
+  run disjGuardTest = and(
+    R::nonExactSquare_valid(false, 4000000000) == Set(true),
+    O::nonExactSquare_valid(false, 4000000000) == Set(true),
+    O::nonExactSquare_valid(true, 3) == Set(true),
+    O::nonExactSquareGt_valid(false, false, 4000000000) == Set(false),
+    O::nonExactSquareGt_valid(false, true, 4000000000) == Set(true),
+    O::nonExactSquareGt_valid(true, false, 3) == Set(false),
+    O::nonExactSquareGt_valid(true, false, 4) == Set(true),
+    R::nonExactForall_valid(false, 4000000000) == Set(true),
+    O::nonExactForall_valid(false, 4000000000) == Set(true),
+    R::nestedNonExact_valid(false, 4000000000) == Set(true),
+    O::nestedNonExact_valid(false, 4000000000) == Set(true),
+    R::skippedGuard_valid(4000000000, -1) == Set(0),
+    O::skippedGuard_valid(4000000000, -1) == Set(0),
+    R::skippedQuantGuard_valid(4000000000, -1) == Set(true),
+    O::skippedQuantGuard_valid(4000000000, -1) == Set(true),
+    R::skippedForallGuard_valid(4000000000, -1) == Set(true),
+    O::skippedForallGuard_valid(4000000000, -1) == Set(true),
+    R::onlyZeroGuard_valid(4000000000, 2) == Set(0),
+    O::onlyZeroGuard_valid(4000000000, 2) == Set(0),
+    O::skippedGuard_valid(1, 2) == Set(0, 3),
+    O::skippedGuard_valid(0, 2) == Set(0),
+    O::safeFirst_valid(false, 4000000000, 9223372036854775807) == Set(0),
+    O::safeFirst_valid(true, 4000000000, -1) == Set(0),
+    O::overflowFreeNonExact_valid(4000000000) == Set(true),
+    O::overflowFreeRangeNonExact_valid(4000000000) == Set(true),
+    O::overflowFreeResultRange_valid(4000000000) == Set(0),
+    R::shiftedNatNonExact_valid(false, -1, 9223372036854775807, 5) == Set(true),
+    O::shiftedNatNonExact_valid(false, -1, 9223372036854775807, 5) == Set(true),
+    O::nestedOverflowFreeUnion_valid(4000000000, 4000000000) == Set(true),
+    R::nestedExactGuardedUnion_valid(false, 4000000000) == Set(true),
+    O::nestedExactGuardedUnion_valid(false, 4000000000) == Set(true),
+    O::nonExactUntrustedPrefix_valid([]) == Set(false),
+    O::nonExactUntrustedPrefix_valid([5]) == Set(false, true),
+    R::flagOrSquare_valid(false, 4000000000) == Set(0),
+    O::flagOrSquare_valid(false, 4000000000) == Set(0),
+    O::flagOrSquare_valid(true, 3) == Set(0, 9),
+    R::flagOrSquareNonExact_valid(false, 4000000000) == Set(0),
+    O::flagOrSquareNonExact_valid(false, 4000000000) == Set(0),
+    O::flagOrSquareNonExact_valid(true, 0) == Set(0),
+    O::flagOrSquareNonExact_valid(true, 3) == Set(0, 9),
+    R::posOrSquare_valid([], 4000000000) == Set(0),
+    O::posOrSquare_valid([], 4000000000) == Set(0),
+    O::posOrSquare_valid([-1], 4000000000) == Set(0),
+    O::posOrSquare_valid([5], 3) == Set(0, 9),
+    R::firstBranchPosOrSquare_valid([-1], 4000000000) == Set(0),
+    O::firstBranchPosOrSquare_valid([-1], 4000000000) == Set(0),
+    O::firstBranchPosOrSquare_valid([5], 3) == Set(0, 9),
+    R::precededDisjPosOrSquare_valid([], 4000000000) == Set(),
+    O::precededDisjPosOrSquare_valid([], 4000000000) == Set(),
+    O::precededDisjPosOrSquare_valid([-1], 4000000000) == Set(0),
+    O::precededDisjPosOrSquare_valid([5], 3) == Set(0, 9),
+    R::guardedSquare_valid(false, 4000000000) == Set(),
+    O::guardedSquare_valid(false, 4000000000) == Set(),
+    O::guardedSquare_valid(true, 3) == Set(9),
+    O::lowPrefixSquare_valid(0, 4000000000) == Set(),
+    O::lowPrefixSquare_valid(5, 3) == Set(9),
+    O::laterArithPrefix_valid(-9223372036854775807 - 1, 3) == Set(true),
+    O::resultLaterArithPrefix_valid(-9223372036854775807 - 1, 3) == Set(0)
+  )
+}
+`,
+  );
+  for (const backend of ["typescript", "rust"] as const) {
+    const res = spawnSync("quint", ["test", "disj_probe.qnt", `--backend=${backend}`, "--seed=0x42"], {
+      cwd,
+      encoding: "utf8",
+    });
+    if (backend === "rust" && res.status !== 0 && isBackendUnavailable(res.stdout, res.stderr)) {
+      continue;
+    }
+    assert.equal(res.status, 0, `disj_probe (${backend}) failed:\n${res.stdout}\n${res.stderr}`);
+  }
+});
+
+test("nested guarded unions avoid exponential traversal", t => {
+  let guard = "i === 1";
+  for (let n = 0; n < 22; n++) guard = `(flag && (${guard}) && i >= 0) || i === 0`;
+  const { src } = fixture(t, String.raw`
+export function nested(flag: boolean): boolean {
+  //@ ensures \result === exists(i, ${guard})
+  return true;
+}
+`);
+  const typed = loadTypedInfo(src, { bodies: true });
+  const start = performance.now();
+  emitQuintFile(typed, "item.ts");
+  const elapsed = performance.now() - start;
+  assert.ok(elapsed < 1500, `22 nested unions took ${elapsed.toFixed(0)}ms to emit`);
+});
